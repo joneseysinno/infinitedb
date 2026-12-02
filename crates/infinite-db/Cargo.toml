@@ -1,0 +1,23 @@
+[package]
+name = "infinite-db"
+version = "0.5.0-alpha.1"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.85"
+description = "Durable parallel ledger of claims and their physical residence."
+license = "MIT"
+publish = false
+readme = "README.md"
+keywords = ["database", "hypergraph", "claims"]
+categories = ["database-implementations"]
+repository = "https://github.com/joneseysinno/infinitedb.git"
+
+[features]
+default = ["embedded"]
+embedded = []
+server = ["embedded"]
+reader-sdk = ["embedded"]
+
+[dependencies]
+arc-swap = "1"
+getrandom = "0.3"

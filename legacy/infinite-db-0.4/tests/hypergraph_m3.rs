@@ -114,8 +114,8 @@ fn level_of(
 }
 
 fn insert_chain(db: &InfiniteDb, edge_space: SpaceId, nodes: &[u32]) {
-    for w in nodes.windows(2) {
-        let id = w[0] as u64 * 100 + w[1] as u64;
+    for (i, w) in nodes.windows(2).enumerate() {
+        let id = (i as u64) + 1;
         let edge = directed_edge(
             id,
             "flow",

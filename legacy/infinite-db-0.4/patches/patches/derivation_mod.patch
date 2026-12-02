@@ -1,0 +1,224 @@
+--- a/src/engine/derivation/mod.rs
++++ b/src/engine/derivation/mod.rs
+@@ -73,11 +73,29 @@
+         self.watermarks.record_failure_for_session(
+             session,
+             event.source_revision,
+             error.to_string(),
+         );
++        // NOTE: deliberately does *not* retire. `watermark::tests::failure_blocks_advancement`
++        // pins that a failed derivation holds the watermark at the last successfully
++        // derived revision, which is correct for a truth database: retiring would make
++        // the watermark claim "derived rows complete through R" for a revision whose
++        // derived rows are missing, and `index_only` reads would silently be wrong.
++        // Callers that need to make progress past a failure must observe
++        // `failed_derivations()` and decide; see D-DERIV-FAIL.
+         self.stats.lock().derivation_failures += 1;
++    }
++}
++
++/// Best-effort text of a caught panic payload, for the failure record.
++fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
++    if let Some(s) = payload.downcast_ref::<&'static str>() {
++        (*s).to_string()
++    } else if let Some(s) = payload.downcast_ref::<String>() {
++        s.clone()
++    } else {
++        "non-string panic payload".to_string()
+     }
+ }
+ 
+ /// Stable 64-bit mix for hash-partitioned worker routing (deterministic across runs).
+ fn worker_index_for_edge(edge_id: HyperedgeId, worker_count: usize) -> usize {
+@@ -139,12 +157,31 @@
+             let pending_counter = Arc::clone(&pending);
+             let idle_signal = Arc::clone(&idle);
+             workers.push(thread::spawn(move || {
+                 let _shutdown = shutdown;
+                 while let Ok(event) = rx.recv() {
+-                    if let Err(e) = shared.process_event(event.clone()) {
+-                        shared.record_failure(&event, e);
++                    // A subscriber panic must not take the worker with it. An
++                    // unwinding worker never retires the revision and never
++                    // decrements `pending`, so the watermark stalls *and* the idle
++                    // condvar never fires: `sync_derivation()` then blocks forever
++                    // while the process still looks healthy. Convert the panic into
++                    // the failure path the bus already has.
++                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
++                        || shared.process_event(event.clone()),
++                    ));
++                    match outcome {
++                        Ok(Ok(())) => {}
++                        Ok(Err(e)) => shared.record_failure(&event, e),
++                        Err(payload) => shared.record_failure(
++                            &event,
++                            EngineError::InvalidSpaceConfig {
++                                message: format!(
++                                    "derivation subscriber panicked: {}",
++                                    panic_message(&payload)
++                                ),
++                            },
++                        ),
+                     }
+                     if pending_counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+                         let (lock, cvar) = &*idle_signal;
+                         cvar.notify_all();
+                         let _ = lock;
+@@ -271,10 +308,157 @@
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::infinitedb_core::address::SpaceId;
++    use crate::infinitedb_core::branch::BranchId;
++    use crate::infinitedb_core::hyperedge::{Hyperedge, HyperedgeKind};
++    use std::collections::BTreeMap;
++
++    struct PanickingSubscriber;
++    impl DerivationSubscriber for PanickingSubscriber {
++        fn derive(&self, _event: &AssertionEvent) -> Vec<HypergraphWriteRow> {
++            panic!("coordinate 304 exceeds bits_per_dim 8");
++        }
++    }
++
++    struct NullSink;
++    impl DerivationSink for NullSink {
++        fn apply_derived_rows(
++            &self,
++            _rows: Vec<HypergraphWriteRow>,
++            _source_revision: RevisionId,
++        ) -> Result<(), EngineError> {
++            Ok(())
++        }
++    }
++
++    fn edge(id: u64) -> Hyperedge {
++        Hyperedge {
++            id: HyperedgeId(id),
++            kind: HyperedgeKind::new("flow"),
++            endpoints: Vec::new(),
++            weight_milli: None,
++            metadata: BTreeMap::new(),
++            valid_from: RevisionId::legacy(1),
++            valid_to: None,
++            directionality: Default::default(),
++            authoring_frame: None,
++            computation: None,
++        }
++    }
++
++    /// A subscriber panic must not wedge the bus.
++    ///
++    /// Before this was handled, an unwinding worker never retired the revision and
++    /// never decremented `pending`, so `flush()` blocked forever on the idle condvar
++    /// while the process still looked healthy. Observed in the wild as
++    /// `hypergraph_m3` hanging indefinitely once the edge space was widened enough
++    /// for the insert itself to succeed.
++    #[test]
++    fn panicking_subscriber_does_not_wedge_the_bus() {
++        let watermarks = Arc::new(WatermarkRegistry::new());
++        watermarks.register("panicky", RevisionId::ZERO);
++        let bus = DerivationBus::new(
++            DerivationBackpressurePolicy::default(),
++            Arc::clone(&watermarks),
++            vec![Box::new(PanickingSubscriber)],
++            Arc::new(NullSink),
++        );
++
++        for id in 0..4u64 {
++            bus.submit(AssertionEvent::upsert(
++                SpaceId(1),
++                edge(id),
++                RevisionId::legacy(id + 1),
++                BranchId::MAIN,
++            ))
++            .unwrap();
++        }
++
++        // Must return. Before the fix this never did.
++        bus.flush();
++
++        let stats = bus.stats();
++        assert_eq!(
++            stats.pending_tasks, 0,
++            "pending leaked: a panicking worker skipped its decrement"
++        );
++        assert_eq!(stats.derivation_failures, 4, "failures not counted");
++        assert_eq!(
++            stats.outstanding_derivations, 4,
++            "a failed derivation holds the watermark by design; only the wedge is fixed"
++        );
++
++        let failed = bus.failed_derivations();
++        assert_eq!(failed.len(), 4, "failures not recorded for inspection");
++        assert!(
++            failed[0].error.contains("panicked"),
++            "panic text not carried into the failure record: {}",
++            failed[0].error
++        );
++        bus.shutdown();
++    }
++
++    /// An ordinary `Err` from the sink must keep the worker alive and the queue
++    /// draining. It must *not* retire the revision: holding the watermark at the
++    /// last successfully derived revision is deliberate (see
++    /// `watermark::tests::failure_blocks_advancement`), because the watermark's
++    /// contract is "derived rows are durably complete through R".
++    #[test]
++    fn failing_sink_records_but_does_not_retire() {
++        struct FailingSink;
++        impl DerivationSink for FailingSink {
++            fn apply_derived_rows(
++                &self,
++                _rows: Vec<HypergraphWriteRow>,
++                _source_revision: RevisionId,
++            ) -> Result<(), EngineError> {
++                Err(EngineError::Other {
++                    message: "sink refused".into(),
++                })
++            }
++        }
++        struct OneRowSubscriber;
++        impl DerivationSubscriber for OneRowSubscriber {
++            fn derive(&self, _event: &AssertionEvent) -> Vec<HypergraphWriteRow> {
++                vec![HypergraphWriteRow::new_row(
++                    SpaceId(1),
++                    crate::infinitedb_core::address::DimensionVector::new(vec![0, 0]),
++                    vec![1],
++                    false,
++                )]
++            }
++        }
++
++        let watermarks = Arc::new(WatermarkRegistry::new());
++        watermarks.register("failing", RevisionId::ZERO);
++        let bus = DerivationBus::new(
++            DerivationBackpressurePolicy::default(),
++            Arc::clone(&watermarks),
++            vec![Box::new(OneRowSubscriber)],
++            Arc::new(FailingSink),
++        );
++        bus.submit(AssertionEvent::upsert(
++            SpaceId(1),
++            edge(7),
++            RevisionId::legacy(9),
++            BranchId::MAIN,
++        ))
++        .unwrap();
++        bus.flush(); // must return: the queue drains even though derivation failed
++        let stats = bus.stats();
++        assert_eq!(stats.pending_tasks, 0);
++        assert_eq!(stats.derivation_failures, 1);
++        assert_eq!(bus.failed_derivations().len(), 1);
++        assert_eq!(
++            stats.outstanding_derivations, 1,
++            "a failed derivation must still hold the watermark"
++        );
++        bus.shutdown();
++    }
+ 
+     #[test]
+     fn hash_partition_is_stable() {
+         let id = HyperedgeId(42);
+         assert_eq!(

@@ -191,7 +191,7 @@ fn typed_insert_enforces_oblig_directed() {
 
     db.insert_hyperedge_typed(
         edge_space,
-        HyperedgeId(900),
+        HyperedgeId(90),
         BeamKind::BearsOn,
         eps,
         Directionality::Directed,
@@ -205,7 +205,7 @@ fn typed_insert_enforces_oblig_directed() {
     let err = db
         .insert_hyperedge_typed(
             edge_space,
-            HyperedgeId(901),
+            HyperedgeId(91),
             BeamKind::BearsOn,
             vec![
                 AdapterEndpoint::new("support", SpaceId(1), DimensionVector::new(vec![0, 0])),

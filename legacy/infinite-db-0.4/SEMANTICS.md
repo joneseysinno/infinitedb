@@ -2,6 +2,11 @@
 
 Decision records for durable architectural choices.
 
+> **0.4.1 history.** On `v0.5-dev` this file stays as the record of what 0.4.1 decided.
+> Superseded records are marked in place and are not deleted. The 0.5.0 decision record
+> is [`crates/infinite-db/SEMANTICS.md`](../../crates/infinite-db/SEMANTICS.md). The frozen
+> branch is `0.4.x` at tag `v0.4.1`.
+
 ## D-EXEC — Server request execution
 
 The TCP server MUST NOT execute `handle_request` on a tokio runtime thread. Requests are
@@ -61,15 +66,21 @@ child lacks.** Child dims > parent is rejected.
 
 ## D-T5 — Center-reservation granularity
 
+**Superseded by D-SC5** (0.5.0 storage contract): center reservation is retired as a storage invariant. The choice below is history.
+
 **Choice: all dyadic levels when policy is on.** Policy is per-space opt-in
 (`CenterReservation::Off | StructuralOnly`), default `Off`.
 
 ## D-T6 — Structural writes at reserved centers
 
+**Superseded by D-SC5** (0.5.0 storage contract): structural writes at reserved centers leave the storage core with the reader-side placement modules (D-050-7). The choice below is history.
+
 **Choice: mechanical `structural` marker on the write path;** `insert_structural` and the
 placement-mirror deriver set it; other writes at reserved centers are rejected.
 
 ## D-T7 — Normalized top-aligned curve addresses
+
+**Superseded by D-SC3 and D-050-9:** curve addresses are no longer identity. Hilbert survives only as an optional serialization order in `infinite-db-vkey`. The choice below is history.
 
 **Choice: yes.** Stored keys are top-aligned u128 curve addresses
 (`raw_index << (128 − dims·bits_per_dim)`). Construction occurs only through `CurveAddress`.
@@ -182,36 +193,52 @@ Ratio-shaped derived statistics return `VoidOr` or this error — never a defaul
 
 ## D-U1 — Universe generalizes the tower
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** every `Placement` is a `Nexus`; not every `Nexus` is a `Placement`.
 
 ## D-U2 — Naming: Constellation
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** name the emergent inter-space cluster `Constellation` (not `quadrant`).
 
 ## D-U3 — Nested zoom without hierarchy
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** a dense subgraph viewed from outside is a `Constellation`; contracting and
 re-detecting uses the same container-generic graph — no `Universe` entity variant.
 
 ## D-U4 — Nexus shape
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** `NexusEdge` is a sibling of `Hyperedge` at container granularity, with
 `weight_milli` and `valid_to` for transfer volume and transient edges.
 
 ## D-U5 — Wanderer and Ephemeris naming
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** `Wanderer` for the unhomed object; `Ephemeris` for its trajectory log.
 
 ## D-U6 — Graph storage
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** explicit Nexus rows in `NEXUS_SPACE`; placement edges projected from the
 registry only (`INV-UNI-PROJECTED`). Membership via [`is_universe_member`](crate::infinitedb_core::universe::is_universe_member).
 
 ## D-U7 — ContainerRef
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** `ContainerRef::Space | Constellation` — no `Universe` variant (D-U10).
 
 ## D-U9 — Pinned constellations
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** detection is ephemeral; durable pins are `"constellation.pin"` assertions in
 `NEXUS_SPACE`. Constellation detection uses **weighted label propagation**: each node adopts
@@ -220,10 +247,14 @@ the label of a highest-`weight_milli` neighbor (projected placement edges defaul
 
 ## D-U10 — Nesting is zoom + port
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** one ambient universe graph per database; porting imports members and pins as a
 constellation — no nested-universe registry.
 
 ## D-U13 — Universe voidness
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** `VoidState` on [`UniverseGraphView`](crate::infinitedb_core::universe::UniverseGraphView)
 (member-void); separate `is_relation_void(as_of)` for populated-but-disconnected graphs.
@@ -252,9 +283,13 @@ unclustered (`INV-EPH-UNCLUSTERED`).
 
 ## D-U8 — NexusEdge sibling type
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** `NexusEdge` mirrors hyperedge field shapes as a sibling type (not a variant).
 
 ## D-U11 — Nexus bulk transfer
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** durable `IntentOperationKind::NexusTransfer` with phases
 `Prepared → Copying → TargetSynced → SourceTombstoning → Complete`; target fsync
@@ -262,10 +297,14 @@ before source tombstoning (`INV-NEX-TRANSFER-ORDER`); idempotent target writes.
 
 ## D-U12 — Port bundle format
 
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
+
 **Choice:** self-contained `UniversePortBundle` (space configs, nexus edges, optional
 records by name); provenance encoded in ported space names; idempotent re-port via bundle hash.
 
 ## D-U13 — ratio statistics
+
+**Superseded by D-050-7:** universe, nexus, ephemeris, port and transfer leave the 0.5.0 core and stay in `legacy/` as reference for `READERS_PLAN.md`. The choice below is history.
 
 **Choice:** [`mean_eccentricity`](crate::infinitedb_core::universe::mean_eccentricity),
 [`edge_set_density`](crate::infinitedb_core::universe::edge_set_density), and

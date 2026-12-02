@@ -1,6 +1,7 @@
 [package]
-name = "infinite-db"
+name = "infinite-db-0-4-legacy"
 version = "0.4.1"
+publish = false
 authors = ["Jonesey's Innovation"]
 edition = "2024"
 rust-version = "1.85"
@@ -19,6 +20,10 @@ exclude = [
     "INFINITEDB_PLAN.md",
     "*.orig",
 ]
+
+[lib]
+name = "infinite_db"
+path = "src/lib.rs"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -121,4 +126,9 @@ required-features = ["sync"]
 
 [[example]]
 name = "quickstart"
+required-features = ["embedded"]
+
+[[bench]]
+name = "parallel"
+harness = false
 required-features = ["embedded"]

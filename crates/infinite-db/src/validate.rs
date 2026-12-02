@@ -1,0 +1,319 @@
+//! Local write validation.
+//!
+//! The signature is the invariant: a claim and an immutable catalog snapshot.
+//! No path walk, no registry scan, no existence check. Dangling endpoints are legal.
+
+use crate::catalog::{CatalogSnapshot, ChartSpec};
+use crate::claim::Claim;
+use crate::ids::{NodeId, RevisionId};
+use crate::kind::{Directionality, Polarity, KIND_CHART, KIND_JUDGMENT, KIND_PLACE};
+use crate::kind_catalog::CatalogError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidateError {
+    EmptyKind,
+    EmptyEndpointRole,
+    TooFewEndpoints,
+    PolarityOnUndirectedEdge,
+    DirectedEdgeMissingTail { tail_count: usize, head_count: usize },
+    DirectedEdgeMissingHead { tail_count: usize, head_count: usize },
+    InvalidValidityWindow { valid_from: RevisionId, valid_to: RevisionId },
+    ChartShape,
+    ChartMalformed,
+    PlaceShape,
+    PlaceKeyWithoutChart { container: NodeId },
+    PlaceLaneMismatch { expected: usize, found: u16 },
+    JudgmentShape,
+    JudgmentVerdictEmpty,
+    Computation(crate::computation::ComputationValidationError),
+    Kind(CatalogError),
+}
+
+impl std::fmt::Display for ValidateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for ValidateError {}
+
+/// Validate `claim` using only `catalog`.
+pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), ValidateError> {
+    if claim.kind().as_str().trim().is_empty() {
+        return Err(ValidateError::EmptyKind);
+    }
+    if claim.endpoints().iter().any(|ep| ep.role().as_str().trim().is_empty()) {
+        return Err(ValidateError::EmptyEndpointRole);
+    }
+    if let Some(valid_to) = claim.valid_to() {
+        if valid_to < claim.revision() {
+            return Err(ValidateError::InvalidValidityWindow {
+                valid_from: claim.revision(),
+                valid_to,
+            });
+        }
+    }
+    if let Some(computation) = &claim.provenance().computation {
+        computation
+            .validate_local()
+            .map_err(ValidateError::Computation)?;
+    }
+    catalog
+        .kinds
+        .validate_edge_directionality(claim.kind().as_str(), claim.directionality())
+        .map_err(ValidateError::Kind)?;
+
+    match claim.kind().as_str() {
+        KIND_CHART => validate_chart(claim),
+        KIND_PLACE => validate_place(claim, catalog),
+        KIND_JUDGMENT => validate_judgment(claim),
+        _ => validate_generic(claim),
+    }
+}
+
+fn validate_generic(claim: &Claim) -> Result<(), ValidateError> {
+    if claim.endpoints().is_empty() {
+        return Ok(());
+    }
+    if claim.endpoints().len() < 2 {
+        return Err(ValidateError::TooFewEndpoints);
+    }
+    polarity_matrix(claim)
+}
+
+fn polarity_matrix(claim: &Claim) -> Result<(), ValidateError> {
+    let tails = claim
+        .endpoints()
+        .iter()
+        .filter(|ep| ep.polarity() == Polarity::Tail)
+        .count();
+    let heads = claim
+        .endpoints()
+        .iter()
+        .filter(|ep| ep.polarity() == Polarity::Head)
+        .count();
+    match claim.directionality() {
+        Directionality::Undirected => {
+            if tails > 0 || heads > 0 {
+                return Err(ValidateError::PolarityOnUndirectedEdge);
+            }
+            Ok(())
+        }
+        Directionality::Directed => {
+            if tails == 0 {
+                return Err(ValidateError::DirectedEdgeMissingTail {
+                    tail_count: tails,
+                    head_count: heads,
+                });
+            }
+            if heads == 0 {
+                return Err(ValidateError::DirectedEdgeMissingHead {
+                    tail_count: tails,
+                    head_count: heads,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_chart(claim: &Claim) -> Result<(), ValidateError> {
+    if claim.endpoints().len() != 1 {
+        return Err(ValidateError::ChartShape);
+    }
+    match ChartSpec::decode(claim.payload()) {
+        Some(spec) if spec.well_formed() => Ok(()),
+        _ => Err(ValidateError::ChartMalformed),
+    }
+}
+
+fn validate_place(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), ValidateError> {
+    let tails: Vec<_> = claim
+        .endpoints()
+        .iter()
+        .filter(|ep| ep.polarity() == Polarity::Tail)
+        .collect();
+    let heads = claim
+        .endpoints()
+        .iter()
+        .filter(|ep| ep.polarity() == Polarity::Head)
+        .count();
+    if tails.len() != 1 || heads != 1 || claim.endpoints().len() != 2 {
+        return Err(ValidateError::PlaceShape);
+    }
+    if claim.directionality() != Directionality::Directed {
+        return Err(ValidateError::PlaceShape);
+    }
+    let Some(lanes) = decode_place_lanes(claim.payload()) else {
+        return Err(ValidateError::PlaceShape);
+    };
+    if let Some(lanes) = lanes {
+        let container = tails[0].node();
+        let Some(spec) = catalog.charts.get(&container) else {
+            return Err(ValidateError::PlaceKeyWithoutChart { container });
+        };
+        if usize::from(lanes) != spec.lane_count() {
+            return Err(ValidateError::PlaceLaneMismatch {
+                expected: spec.lane_count(),
+                found: lanes,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_judgment(claim: &Claim) -> Result<(), ValidateError> {
+    if claim.endpoints().len() != 1 {
+        return Err(ValidateError::JudgmentShape);
+    }
+    match decode_judgment_verdict(claim.payload()) {
+        Some(verdict) if !verdict.is_empty() => Ok(()),
+        Some(_) => Err(ValidateError::JudgmentVerdictEmpty),
+        None => Err(ValidateError::JudgmentShape),
+    }
+}
+
+/// `None` payload means the place carries no vector key.
+/// `Some(lanes)` means it does. `Err` is a malformed header, returned as `None`
+/// from this helper so the caller maps it to `PlaceShape`.
+pub fn decode_place_lanes(payload: &[u8]) -> Option<Option<u16>> {
+    match payload.first().copied() {
+        None | Some(0) if payload.len() <= 1 => Some(None),
+        Some(1) if payload.len() >= 3 => {
+            Some(Some(u16::from_le_bytes([payload[1], payload[2]])))
+        }
+        _ => None,
+    }
+}
+
+pub fn encode_place_lanes(lanes: Option<u16>) -> Vec<u8> {
+    match lanes {
+        None => vec![0],
+        Some(n) => {
+            let mut out = vec![1];
+            out.extend_from_slice(&n.to_le_bytes());
+            out
+        }
+    }
+}
+
+/// Judgment payload: u32 length, utf-8 verdict, then the subject revision `u128`.
+pub fn encode_judgment(verdict: &str, subject_revision: RevisionId) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(verdict.len() as u32).to_le_bytes());
+    out.extend_from_slice(verdict.as_bytes());
+    out.extend_from_slice(&subject_revision.stamp().pack().to_le_bytes());
+    out
+}
+
+pub fn decode_judgment_verdict(payload: &[u8]) -> Option<&str> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+    let rest = payload.get(4..)?;
+    if rest.len() < len + 16 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..len]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::ScopeCatalog;
+    use crate::claim::Endpoint;
+    use crate::ids::{NodeId, RevisionId, SpaceId};
+    use crate::kind::{Directionality, Kind, Polarity, Role, KIND_CHART, KIND_PLACE};
+
+    fn content() -> Claim {
+        Claim::new(
+            NodeId::from_raw(1),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("member"),
+        )
+    }
+
+    #[test]
+    fn dangling_endpoints_are_accepted() {
+        let missing = NodeId::from_raw(0xdead);
+        let claim = content()
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("tail"), missing).with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("head"), NodeId::from_raw(2)).with_polarity(Polarity::Head),
+            ]);
+        let catalog = ScopeCatalog::new().snapshot();
+        validate_claim(&claim, &catalog).unwrap();
+    }
+
+    #[test]
+    fn directed_edge_missing_tail_is_rejected() {
+        let claim = content()
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("h"), NodeId::from_raw(1)).with_polarity(Polarity::Head),
+                Endpoint::new(Role::new("h2"), NodeId::from_raw(2)).with_polarity(Polarity::Head),
+            ]);
+        let err = validate_claim(&claim, &ScopeCatalog::new().snapshot()).unwrap_err();
+        assert!(matches!(err, ValidateError::DirectedEdgeMissingTail { .. }));
+    }
+
+    #[test]
+    fn polarity_on_an_undirected_edge_is_rejected() {
+        let claim = content().with_endpoints(vec![
+            Endpoint::new(Role::new("a"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("b"), NodeId::from_raw(2)).with_polarity(Polarity::Neutral),
+        ]);
+        let err = validate_claim(&claim, &ScopeCatalog::new().snapshot()).unwrap_err();
+        assert_eq!(err, ValidateError::PolarityOnUndirectedEdge);
+    }
+
+    #[test]
+    fn chart_requires_one_endpoint_and_a_well_formed_spec() {
+        let spec = ChartSpec {
+            axes: vec![crate::catalog::AxisSpec { max_bits: 8 }],
+        };
+        let claim = Claim::new(
+            NodeId::from_raw(9),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new(KIND_CHART),
+        )
+        .with_endpoints(vec![Endpoint::new(Role::new("node"), NodeId::from_raw(9))])
+        .with_payload(spec.encode());
+        validate_claim(&claim, &ScopeCatalog::new().snapshot()).unwrap();
+    }
+
+    #[test]
+    fn place_key_lane_count_must_match_the_container_chart() {
+        let container = NodeId::from_raw(4);
+        let spec = ChartSpec {
+            axes: vec![
+                crate::catalog::AxisSpec { max_bits: 8 },
+                crate::catalog::AxisSpec { max_bits: 8 },
+            ],
+        };
+        let catalog = ScopeCatalog::new();
+        catalog.admit_chart(container, spec).unwrap();
+        let good = Claim::new(
+            NodeId::from_raw(5),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new(KIND_PLACE),
+        )
+        .with_directionality(Directionality::Directed)
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("container"), container).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("child"), NodeId::from_raw(6)).with_polarity(Polarity::Head),
+        ])
+        .with_payload(encode_place_lanes(Some(2)));
+        validate_claim(&good, &catalog.snapshot()).unwrap();
+        let bad = good.with_payload(encode_place_lanes(Some(1)));
+        assert!(matches!(
+            validate_claim(&bad, &catalog.snapshot()),
+            Err(ValidateError::PlaceLaneMismatch { .. })
+        ));
+    }
+}

@@ -1,0 +1,97 @@
+--- a/src/engine/write_validate.rs
++++ b/src/engine/write_validate.rs
+@@ -5,15 +5,21 @@
+     address::DimensionVector,
+     space::{CenterReservation, SpaceConfig},
+ };
+ use crate::infinitedb_index::center::dyadic_center_level;
+ 
+-/// Validate coordinates and center-reservation policy before enqueue.
+-pub fn validate_point_write(
++/// Dimensionality and coordinate-range validation only — the half of
++/// [`validate_point_write`] that protects `hilbert::encode`'s contract.
++///
++/// Split out (T5) so every write path can be guarded against reaching `encode`
++/// with an out-of-range coordinate, including replay-shaped paths
++/// (`apply_records_on_branch`: compaction, branch writes, sync apply) where the
++/// structural marker is not carried and the center-reservation half of
++/// `validate_point_write` must therefore not be applied.
++pub fn validate_point_bounds(
+     config: &SpaceConfig,
+     point: &DimensionVector,
+-    structural: bool,
+ ) -> Result<(), EngineError> {
+     if point.coords.len() != config.dims {
+         return Err(EngineError::InvalidSpaceConfig {
+             message: format!(
+                 "expected {} dimensions, got {}",
+@@ -25,17 +31,28 @@
+     let limit = 1u64.checked_shl(config.bits_per_dim).unwrap_or(u64::MAX);
+     for &c in &point.coords {
+         if c as u64 >= limit {
+             return Err(EngineError::InvalidSpaceConfig {
+                 message: format!(
+-                    "coordinate {c} exceeds bits_per_dim {} (max {})",
++                    "coordinate {c} exceeds bits_per_dim {} (max {}) in space {:?}",
+                     config.bits_per_dim,
+-                    limit - 1
++                    limit - 1,
++                    config.id
+                 ),
+             });
+         }
+     }
++    Ok(())
++}
++
++/// Validate coordinates and center-reservation policy before enqueue.
++pub fn validate_point_write(
++    config: &SpaceConfig,
++    point: &DimensionVector,
++    structural: bool,
++) -> Result<(), EngineError> {
++    validate_point_bounds(config, point)?;
+     match config.center_reservation {
+         CenterReservation::Off => {}
+         CenterReservation::StructuralOnly => {
+             let is_center = dyadic_center_level(&point.coords, config.bits_per_dim).is_some();
+             if is_center && !structural {
+@@ -56,10 +73,38 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::infinitedb_core::address::{DimensionVector, SpaceId};
+     use crate::infinitedb_core::space::{CenterReservation, SpaceConfig};
++
++    #[test]
++    fn bounds_check_is_the_same_gate_as_the_full_validator() {
++        // T5: validate_point_bounds must reject exactly what would trip
++        // hilbert::encode's assertion, independent of center-reservation policy.
++        let cfg = SpaceConfig::new(SpaceId(1), "s", 2).with_bits_per_dim(8);
++        for (coords, ok) in [
++            (vec![0u32, 0], true),
++            (vec![255, 255], true),
++            (vec![256, 0], false),
++            (vec![0, 304], false),
++        ] {
++            let pt = DimensionVector::new(coords.clone());
++            assert_eq!(
++                validate_point_bounds(&cfg, &pt).is_ok(),
++                ok,
++                "bounds check disagreed at {coords:?}"
++            );
++            assert_eq!(
++                validate_point_write(&cfg, &pt, false).is_ok(),
++                ok,
++                "full validator disagreed at {coords:?}"
++            );
++        }
++        // Wrong dimensionality is rejected by both.
++        let pt = DimensionVector::new(vec![1]);
++        assert!(validate_point_bounds(&cfg, &pt).is_err());
++    }
+ 
+     #[test]
+     fn rejects_oversized_coordinate() {
+         let cfg = SpaceConfig::new(SpaceId(1), "s", 1).with_bits_per_dim(4);
+         let pt = DimensionVector::new(vec![20]);

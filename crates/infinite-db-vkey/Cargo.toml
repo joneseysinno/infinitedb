@@ -1,0 +1,18 @@
+[package]
+name = "infinite-db-vkey"
+version = "0.5.0-alpha.1"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.85"
+description = "Axis-agnostic vector keys: bit-string lanes, encoders, trie, and serialization orders."
+license = "MIT"
+publish = false
+keywords = ["spatial", "vector", "prefix"]
+categories = ["data-structures"]
+repository = "https://github.com/joneseysinno/infinitedb.git"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

@@ -1,0 +1,279 @@
+# InfiniteDB 0.5 semantics
+
+Decision records for the 0.5.0 core. This file is the record P0 of
+`INFINITEDB_050_PLAN.md` asked for.
+
+**History.** The 0.4.1 records stay in
+[`legacy/infinite-db-0.4/SEMANTICS.md`](../../legacy/infinite-db-0.4/SEMANTICS.md).
+Superseded 0.4 records (D-T5, D-T6, D-T7, D-U*) are marked there with a
+"superseded by" line. They are not deleted. Tag `v0.4.1` and branch `0.4.x` are
+the frozen baseline (`main` @ `d193986`).
+
+**Governing documents.** `STORAGE_CONTRACT.md` wins every disagreement about what
+storage is. `IDENTITY_PLACEMENT_ORDER.md` governs identity, placement, and order,
+including §7's truth-layer protection list. `BIGRAPH_PLAN.md` is not an execution
+plan anymore; decisions it made survive here only where the contract keeps them.
+
+P0 confirmation below was made by executing the 0.5 plan: the claim-feed design is
+the contract's §7.2 text with no amendment, and the tree contains no persisted 0.4
+database to carry forward.
+
+---
+
+## Carried from the storage contract
+
+### D-SC1 — Claim shape
+
+§3 of the storage contract is the stored schema. Content records, hyperedges,
+positions, and judgments share one `Claim`. A hyperedge is a claim with endpoints.
+A content record is a claim without them.
+
+### D-SC2 — Generic tags replace per-feature fields
+
+Supersedes the codec parts of D-B16 (attachment mode) and D-B17 (region labels).
+Both become reader tags. Their semantics are unchanged and move to the higraph
+reader. Storage reserves no tag ids.
+
+### D-SC3 — Positions are vector keys; the curve is layout only
+
+Containment and box tests are per-axis prefix tests. Interleaving happens only in
+serialization order. Curve addresses are not identity.
+
+### D-SC4 — Chart blocks are trie cells
+
+Chart blocks are trie cells over vector keys, split one bit at a time on a
+per-block adaptive lane. A block descriptor is the cell key.
+
+### D-SC5 — Center reservation is retired as a storage invariant
+
+D-T5 and D-T6 used the dyadic parity property of finite Hilbert curves to keep
+hierarchy levels from colliding. Hierarchy is now carried by `place` claims and
+typed key segments, so no geometric slot is needed. The theorem stays recorded as
+history in the 0.4.1 file. Center-reservation tests are retired. The F1/F1b bug
+class is removed, not fixed.
+
+### D-SC6 — Storage-internal index list is closed
+
+The list is id, incidence, chart, judgment, and feed (§9 of the contract, feed
+included by D-SC7). Adding an index needs a decision record. No registration API
+for subscribers is exported.
+
+### D-SC7 — Claim feed
+
+**Confirmed at P0.** No amendment to the contract's §7.2 design.
+
+Storage exposes a resumable, version-vector-cursored stream of admitted claims,
+per session, in revision order. Reader indexes are hosted above storage and are
+not subscribers on the internal derivation bus. A cursor older than retention
+returns `FeedError::BehindRetention { oldest_available }` and never a partial
+stream. Storage never waits on a reader. Bootstrap is snapshot plus tail.
+
+The feed index joins the closed list. Its physical shape (a `(session, revision)`
+index versus retained sealed session-log segments) is chosen in F3 from measured
+read patterns and recorded here when that task lands. Either shape satisfies this
+decision.
+
+### D-SC8 — Other derived subscribers move to reader indexes
+
+Flow vectors, ephemeris grazes, density statistics, the edge locator, and any
+home, boundary, or enclosure index consume the claim feed. They are not storage.
+
+### D-SC9 — Tag sets are varint maps
+
+A tag set is a sorted map of `(TagId: u32, value: u64)`. Encoding is a count,
+then delta-encoded keys and values in LEB128. One canonical byte sequence per set.
+
+### D-SC10 — Vector keys are axis-agnostic bit-string prefixes
+
+Length is in bits. Each lane has a closed/open flag. Axis type is a tag interpreted
+by whoever builds keys, not by storage. Measured axes are dyadic. Structural and
+relational axes follow the data's own subdivision. Storage indexes only keys
+someone asserted. Derived keys are reader indexes on `infinite-db-vkey`.
+
+### D-SC11 — 0.5.0 is a new core, not an in-place refactor
+
+Measured on `main` @ `d193986`: 52% of `src/` is coupled to Hilbert or curve keys
+and 26% more to positional identity or the space registry, concentrated in
+`concurrent_db.rs` and `engine/query.rs`. The truth layer and the durability
+machinery are nearly uncoupled. The new core is built against the contract. The
+truth layer is transplanted. 0.4.x is frozen on a maintenance branch. The only
+permitted edits to transplanted truth-layer files are type renames forced by
+`NodeId` replacing positional identity, plus the import paths the new crate layout
+requires. Anything more needs a decision record.
+
+---
+
+## Carried from identity, placement, and order
+
+### D-ID1 — Id shape
+
+`NodeId(u128)`, random via `getrandom`. Never derived, never reused, no
+coordination, no information from the value about where the node sits.
+
+### D-ID2 — Id to block index
+
+**Provisional, confirmed as the plan's default at P0.** Per-block id filters plus
+an in-memory `NodeId → BlockId` map rebuilt on open and published with the shard
+view. R2 may change the filter kind (sorted ids or a compact hash filter) from
+P2's point-lookup numbers and must record the choice under this same id.
+
+### D-ID5 — Migration
+
+**Confirmed at P0.** No persisted 0.4 database is in this repository, and the 0.4.1
+record D-F4 already states that no pre-D-T7 persisted databases exist in any
+release. 0.5.0 refuses V4 and V5 directories with
+`StorageError::UnsupportedFormat { found, supported }` and does not write them.
+There is no offline migrator in 0.5.0. If a persisted database turns up later,
+X4 grows an offline migrator and nothing in the engine starts reading old formats.
+
+### D-ID7 — Retention granularity
+
+Compaction and retention stay at block granularity. A block is the unit that is
+kept or dropped. History that a retained block still holds remains answerable.
+
+D-ID3 (at most one containment per node per resolved frame) and D-ID6 (position is
+an ordinary assertion) are reader rules from `BIGRAPH_PLAN.md`. They are not
+storage write-validation rules. Storage accepts a second `place` claim; frames and
+the place reader report the conflict.
+
+---
+
+## Decisions of this plan
+
+### D-050-1 — Repository layout
+
+Tag `v0.4.1`. Branch `0.4.x` from it, frozen to security and data-loss fixes.
+On `v0.5-dev` the repository is a Cargo workspace:
+
+- `crates/infinite-db` — the core
+- `crates/infinite-db-vkey` — vector keys, no dependency on the core
+-   `legacy/infinite-db-0.4` — the 0.4.1 crate, moved with `git mv`, package name
+  `infinite-db-0-4-legacy` (Cargo package names cannot contain `.`; this is the
+  plan's `infinite-db-0.4-legacy`), library name still `infinite_db`,
+  `publish = false`, excluded from `default-members`
+
+Transplants are `git mv` from `legacy/` into `crates/`. `legacy/` is deleted in
+X5, before the release tag.
+
+### D-050-2 — Crate split
+
+`infinite-db` features: `embedded` (default), `server`, `reader-sdk`.
+`infinite-db-vkey`: `no_std`-friendly core, `std` default. Readers are separate
+crates later. The vkey crate is versioned with the core and usable alone.
+
+### D-050-3 — Sync ships in 0.5.1
+
+0.5.0 is embedded plus server. Sync needs Merkle leaves keyed by id and a rewrite
+of delta, outbox, and replicate around claims. `merkle.rs` and the conflict queue
+transplant in that release. Callers who need 0.4.1 replication stay on `0.4.x`.
+
+### D-050-4 — Residence engine
+
+The custom engine is transplanted: session WAL, fast segments, hot segments, NVMe
+block store, compaction. No external key-value engine in 0.5.0. Revisit only for
+reader-owned indexes.
+
+### D-050-5 — SIMD
+
+`std::arch` intrinsics behind runtime feature detection: AVX2 and BMI2 on x86_64,
+NEON on aarch64. A scalar reference for every kernel. No nightly features. GFNI is
+optional behind detection. Every SIMD kernel is tested against its scalar reference.
+
+### D-050-6 — No 0.4 API shim
+
+The 0.5 API is designed against the contract. Tests port by semantics. Their
+assertions become golden cases. The old API is not wrapped.
+
+### D-050-7 — Reader-side 0.4 modules leave the core
+
+`universe`, `universe_graph`, `nexus` (core and engine), `nexus_codec`,
+`transfer`, `port`, `ephemeris` (core and engine), `signal`, `flow_vector` (core
+and engine), `flow_vector_index`, `density_stat`, `placement_mirror`, and
+`infinitedb_core/placement` stay in `legacy/` as reference for `READERS_PLAN.md`.
+Their tests are on the reader ledger, not the core ledger. Flow vectors are ported
+once, as the F5 example of a reader index.
+
+### D-050-8 — Frame-scoped traversal stays in the core
+
+`traverse_in_frame` stays as the graph reader's reference implementation for
+0.5.0. It reads the incidence index. Moving it out is a later gate
+(`G-TRAVERSAL-READER`).
+
+### D-050-9 — Hilbert moves to vkey as a serialization order
+
+Skilling's algorithm moves into `infinite-db-vkey` as one optional block order
+(`Order::Hilbert`), beside `TrieDfs` and `Morton`. Nothing else in the core may
+call it.
+
+### D-B5 — Chart specs are immutable
+
+Confirmed for 0.5.0, closing the contract's open question. A `chart` claim is
+immutable once admitted. Re-specifying it is rejected. A different chart is a new
+node. C5 enforces this.
+
+### D-050-10 — Vector-key spill
+
+A lane's fast path is the first 64 bits of the prefix, stored in a `u64`. Bits
+past 64 are a big-endian spill (`Box<[u8]>` in memory, inline in the byte
+encoding). Spill bytes are compared only when the fast path and the overlapping
+bit length tie. Lengths 63, 64, and 65 are the boundary the tests must hit.
+
+### D-050-11 — Feed retention
+
+Default retention follows D-ID7: feed history for claims that still live in a
+retained block, expressed as a floor revision (or version vector) in the layout
+descriptor. A resume from a cursor older than that floor returns
+`FeedError::BehindRetention { oldest_available }`. There is no per-reader
+retention and no silent gap.
+
+### D-050-12 — `member` has no storage shape rule
+
+Confirmed at P0. `member`, `port`, `decomposition`, and every other structural
+kind are ordinary claims. If a storage guarantee later needs one of them, it joins
+the reserved-kind table by a decision record.
+
+### D-050-13 — Where the rebuild test runs
+
+`scripts/check.sh` runs the fixture-sized rebuild (F4). The full run on the P2
+reference dataset is X3, not every check.
+
+---
+
+## INV-PARALLEL-SCALING thresholds (P2)
+
+Measured on the machine in [`docs/baseline_0.4.1.md`](../../docs/baseline_0.4.1.md).
+A comparison on any other machine does not satisfy the gate.
+
+Absolute 0.4.1 numbers are filled in that document by the P2 criterion run. The
+gate, relative to those numbers:
+
+- At N = `available_parallelism` (32 logical processors on the recorded machine),
+  write throughput of unrelated ids must be **at least 1.00×** the 0.4.1 (a)
+  throughput. A single run in `[0.90×, 1.00×)` is not a pass; it is rerun once.
+  If the rerun is still below 1.00×, the regression is explained in a decision
+  record before any release, or the release stops.
+- Frame-query reader **p99** while those writers run must be **at most 1.25×**
+  the 0.4.1 (c) p99.
+- (b), (d), and (e) are recorded so a regression concentrated in one hot space,
+  in distant-endpoint hyperedges, or in bulk import is visible. They are not
+  separate numeric gates unless a later record says so.
+
+The id index (D-ID2) is the first place to look if point lookup disappoints.
+That disappointment is not a reason to bring positional keys back.
+
+### D-050-15 — Legacy stays complete while files are transplanted
+
+`git mv` of one source file out of `legacy/infinite-db-0.4` would delete it from the
+crate `cargo test --workspace` still builds, and would remove the baseline the
+P2 benches measure. The whole crate was `git mv`'d in P1, and that history is
+intact. Individual transplants into `crates/infinite-db` are copies, edited only
+as the contract allows (type renames, and the fields D-050-16 adds). `legacy/`
+is still deleted in X5.
+
+### D-050-16 — Matrix fields on the claim
+
+The contract's claim diagram does not list `directionality` or `valid_to`. The
+0.4.1 validation matrix needs both: directionality so "polarity on an undirected
+edge" stays a distinct error, and `valid_to` so a window that ends before the
+claim's revision is rejected locally. They are storage fields, not reader tags.
+Everything else in the diagram is unchanged.
