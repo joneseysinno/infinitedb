@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "crates/infinite-db",
     "crates/infinite-db-vkey",
+    "crates/infinite-db-reader",
 ]
 default-members = [
     "crates/infinite-db",
     "crates/infinite-db-vkey",
+    "crates/infinite-db-reader",
 ]

@@ -1,0 +1,77 @@
+[package]
+name = "infinite-db-reader"
+version = "0.1.0"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.85"
+description = "Mix-and-match readers over the InfiniteDB claim ledger."
+license = "MIT"
+publish = false
+readme = "README.md"
+keywords = ["database", "hypergraph", "graph"]
+categories = ["database-implementations"]
+
+[features]
+default = ["graph", "hyper"]
+graph = []
+hyper = []
+place = []
+bigraph = ["place", "hyper"]
+higraph = ["bigraph"]
+chart = ["dep:infinite-db-vkey"]
+analytics = []
+incremental = []
+profiles-as-claims = []
+
+[dependencies]
+infinite-db = { path = "../infinite-db", version = "0.5.0", features = ["reader-sdk"] }
+infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.5.0", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+trybuild = "1"
+
+[[test]]
+name = "families"
+required-features = ["higraph", "chart", "profiles-as-claims"]
+
+[[test]]
+name = "combinators"
+required-features = ["higraph"]
+
+[[test]]
+name = "algorithms"
+required-features = ["higraph", "chart", "analytics", "place"]
+
+[[test]]
+name = "incremental"
+required-features = ["incremental", "higraph", "chart", "place"]
+
+[[test]]
+name = "ledger"
+required-features = ["analytics", "incremental", "chart", "place", "higraph"]
+
+[[test]]
+name = "mix"
+required-features = ["higraph", "chart"]
+
+[[test]]
+name = "conflict"
+required-features = ["higraph", "place"]
+
+[[test]]
+name = "code_shape"
+required-features = ["higraph"]
+
+[[example]]
+name = "mix_and_match"
+required-features = ["higraph", "chart", "analytics"]
+
+[[example]]
+name = "ses2027_shapes"
+required-features = ["higraph", "analytics"]
+
+[[bench]]
+name = "scale"
+harness = false
+required-features = ["higraph", "incremental", "place"]

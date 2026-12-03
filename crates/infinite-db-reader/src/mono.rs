@@ -1,0 +1,141 @@
+//! Live and sealed answers (D-R7).
+//!
+//! A sealed value is constructed only from a [`SealedCut`]. Combinators join
+//! their classes: one `NeedsSeal` step seals the pipeline.
+
+use infinite_db::{NodeId, SealedCut};
+
+/// A structural answer, or a conflict the reader refuses to repair (D-R8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved<T> {
+    /// The forest (or the enclosure) had a single answer.
+    Known(T),
+    /// More than one candidate. Both writes stand.
+    Unresolved {
+        /// The node that has several parents, regions, or bindings.
+        node: NodeId,
+        /// The candidates, in id order.
+        candidates: Vec<NodeId>,
+    },
+    /// A directed cycle. `nodes` is the cycle, sorted.
+    Cycle {
+        /// Nodes on the cycle.
+        nodes: Vec<NodeId>,
+    },
+}
+
+/// An answer that may grow and does not claim absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live<T> {
+    value: T,
+}
+
+impl<T> Live<T> {
+    /// Wrap a monotone answer.
+    pub fn new(value: T) -> Self {
+        Self { value }
+    }
+
+    /// The answer.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// Unwrap the answer.
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+/// An answer fixed at a cut. There is no constructor that omits the cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed<T> {
+    value: T,
+    cut: SealedCut,
+}
+
+impl<T> Sealed<T> {
+    /// Fix `value` at `cut`.
+    pub fn new(value: T, cut: &SealedCut) -> Self {
+        Self {
+            value,
+            cut: cut.clone(),
+        }
+    }
+
+    /// The answer.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// The cut the answer was computed at.
+    pub fn cut(&self) -> &SealedCut {
+        &self.cut
+    }
+
+    /// Unwrap the answer and its cut.
+    pub fn into_parts(self) -> (T, SealedCut) {
+        (self.value, self.cut)
+    }
+
+    /// Map the answer, keeping the cut.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Sealed<U> {
+        Sealed {
+            value: f(self.value),
+            cut: self.cut,
+        }
+    }
+}
+
+/// Whether a pipeline may answer without a cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonoClass {
+    /// Adding claims never removes an element of the answer.
+    Monotone,
+    /// The answer claims absence, a partition, or a global optimum.
+    NeedsSeal,
+}
+
+impl MonoClass {
+    /// A pipeline needs a seal if either step does.
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Monotone, Self::Monotone) => Self::Monotone,
+            _ => Self::NeedsSeal,
+        }
+    }
+}
+
+/// Probe used by the compile-fail test. Calling it without a cut does not type-check.
+///
+/// ```compile_fail
+/// use infinite_db_reader::sealed_probe;
+/// fn demo() {
+///     let _ = sealed_probe();
+/// }
+/// ```
+pub fn sealed_probe(cut: &SealedCut) -> Sealed<bool> {
+    Sealed::new(true, cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infinite_db::RevisionId;
+
+    #[test]
+    fn a_sealed_value_carries_its_cut() {
+        let cut = SealedCut::at_ceiling(RevisionId::legacy(4));
+        let sealed = Sealed::new(vec![1, 2], &cut);
+        assert_eq!(sealed.value(), &vec![1, 2]);
+        assert_eq!(sealed.cut(), &cut);
+        assert_eq!(
+            MonoClass::Monotone.join(MonoClass::NeedsSeal),
+            MonoClass::NeedsSeal
+        );
+        assert_eq!(
+            MonoClass::Monotone.join(MonoClass::Monotone),
+            MonoClass::Monotone
+        );
+    }
+}

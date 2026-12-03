@@ -1,0 +1,15 @@
+error[E0061]: this function takes 1 argument but 0 arguments were supplied
+ --> tests/ui/sealed_needs_cut.rs:2:13
+  |
+2 |     let _ = infinite_db_reader::sealed_probe();
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-- argument #1 of type `&infinite_db::sealed_cut::SealedCut` is missing
+  |
+note: function defined here
+ --> src/mono.rs
+  |
+  | pub fn sealed_probe(cut: &SealedCut) -> Sealed<bool> {
+  |        ^^^^^^^^^^^^
+help: provide the argument
+  |
+2 |     let _ = infinite_db_reader::sealed_probe(/* &infinite_db::sealed_cut::SealedCut */);
+  |                                              +++++++++++++++++++++++++++++++++++++++++
