@@ -9,13 +9,20 @@ use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedError {
-    BehindRetention { oldest_available: VersionVector },
+    BehindRetention {
+        oldest_available: VersionVector,
+    },
+    /// Derivation did not apply the submitted batches before the deadline.
+    NotCaughtUp,
 }
 
 impl std::fmt::Display for FeedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FeedError::BehindRetention { .. } => f.write_str("feed cursor is behind retention"),
+            FeedError::NotCaughtUp => {
+                f.write_str("feed index did not catch up before the deadline")
+            }
         }
     }
 }
@@ -32,11 +39,7 @@ pub struct FeedStream {
 }
 
 impl FeedStream {
-    pub(crate) fn following(
-        claims: Vec<Claim>,
-        cursor: VersionVector,
-        pull: Pull,
-    ) -> Self {
+    pub(crate) fn following(claims: Vec<Claim>, cursor: VersionVector, pull: Pull) -> Self {
         Self {
             pending: claims,
             at: 0,
@@ -79,10 +82,7 @@ impl FeedStream {
         };
         let more = pull(&self.cursor);
         for claim in &more {
-            let seen = self
-                .cursor
-                .get(claim.session())
-                .unwrap_or(RevisionId::ZERO);
+            let seen = self.cursor.get(claim.session()).unwrap_or(RevisionId::ZERO);
             if claim.revision() > seen {
                 self.cursor.0.insert(claim.session(), claim.revision());
             }

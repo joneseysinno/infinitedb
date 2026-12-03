@@ -1,5 +1,8 @@
 //! G0. A commit near the end of a fill must not cost more than twice a commit
-//! near the start. Stock 0.5.0 fails this at any size that builds a tail.
+//! near the start. The bands are wide enough that a mild per-commit linear
+//! term fails the 2× check. The release gate for a real IFC file is
+//! `cargo bench --bench ifc_ingest -- <file.ifc> ...`, which asserts the same
+//! ratio on that run.
 
 use std::time::{Duration, Instant};
 
@@ -44,16 +47,32 @@ fn commit_band(sessions: usize, total: usize, batch: usize) -> (Duration, Durati
         db.commit_session_intent(session, &durable).unwrap();
         times.push(started.elapsed());
     }
-    assert!(times.len() >= 10, "need enough commits to compare fill bands");
-    let early = times[times.len() / 10];
-    let late = times[times.len() * 9 / 10];
+    assert!(
+        times.len() >= 10,
+        "need enough commits to compare fill bands"
+    );
+    let early = median_band(&times, 1, 10);
+    let late = median_band(&times, 9, 10);
     (early, late)
+}
+
+/// Median of the commits around `numer/denom` of the run, so one seal spike
+/// does not decide the ratio and a whole late band that grew still does.
+fn median_band(times: &[Duration], numer: usize, denom: usize) -> Duration {
+    let center = times.len() * numer / denom;
+    let width = (times.len() / 10).max(3);
+    let start = center.saturating_sub(width / 2);
+    let end = (start + width).min(times.len());
+    let start = end.saturating_sub(width);
+    let mut window = times[start..end].to_vec();
+    window.sort();
+    window[window.len() / 2]
 }
 
 #[test]
 fn commit_latency_at_ninety_percent_is_within_twice_ten_percent() {
     for sessions in [1usize, 2] {
-        let (early, late) = commit_band(sessions, 2_000, 100);
+        let (early, late) = commit_band(sessions, 8_000, 200);
         assert!(
             late <= early.saturating_mul(2) + Duration::from_millis(2),
             "{sessions} sessions: commit at 90% fill {late:?} exceeded 2× the commit at 10% fill {early:?}"

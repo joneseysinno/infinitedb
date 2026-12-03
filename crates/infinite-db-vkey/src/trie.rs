@@ -2,8 +2,9 @@
 //!
 //! A full cell splits by extending one lane one bit. The lane is the one with
 //! the widest occupied spread (both next-bits present, and the larger minority).
-//! A leaf's cell key is the longest common prefix of its records, so the cell
-//! is the tightest cell that contains them.
+//! A cell's key is the longest common prefix of its whole subtree: its own
+//! records and every child's key. A query prunes a cell only when that key
+//! does not overlap, which is safe because the key covers the children.
 
 use crate::key::{Lane, VectorKey};
 use crate::scalar::{common_prefix, prefix_overlap};
@@ -38,9 +39,6 @@ impl Trie {
     }
 
     pub fn insert(&mut self, key: VectorKey) {
-        if self.root.key.lanes.is_empty() {
-            self.root.key = empty_like(&key);
-        }
         insert_cell(&mut self.root, key, self.budget);
     }
 
@@ -56,6 +54,12 @@ impl Trie {
         collect(&self.root, query, &mut out);
         out
     }
+
+    /// Drop every copy of `key`. The cell covers are rebuilt so a removed key
+    /// cannot keep pruning the keys that remain.
+    pub fn remove(&mut self, key: &VectorKey) -> bool {
+        remove_cell(&mut self.root, key)
+    }
 }
 
 fn empty_like(key: &VectorKey) -> VectorKey {
@@ -67,19 +71,52 @@ fn empty_like(key: &VectorKey) -> VectorKey {
 fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
     if cell.children.is_empty() {
         let duplicate = cell.split_failed && cell.items.first().is_some_and(|item| item == &key);
+        let noted = key.clone();
         cell.items.push(key);
-        tighten_incremental(cell);
+        note(cell, &noted);
         if cell.items.len() > budget && !duplicate {
             cell.split_failed = !split(cell, budget);
         }
         return;
     }
-    if let Some(child) = cell.children.iter_mut().find(|child| child_covers(child, &key)) {
-        insert_cell(child, key, budget);
+    if let Some(index) = cell
+        .children
+        .iter()
+        .position(|child| child_covers(child, &key))
+    {
+        insert_cell(&mut cell.children[index], key, budget);
+        // A child's cover can shrink. Intersect it back into the parent so
+        // the parent key still covers that child.
+        let child_key = cell.children[index].key.clone();
+        note(cell, &child_key);
     } else {
+        let noted = key.clone();
         cell.items.push(key);
-        tighten_incremental(cell);
+        note(cell, &noted);
     }
+}
+
+fn remove_cell(cell: &mut Cell, key: &VectorKey) -> bool {
+    let before = cell.items.len();
+    cell.items.retain(|item| item != key);
+    let mut removed = cell.items.len() != before;
+    if let Some(index) = cell
+        .children
+        .iter()
+        .position(|child| child_covers(child, key))
+    {
+        if remove_cell(&mut cell.children[index], key) {
+            removed = true;
+        }
+        if cell.children[index].items.is_empty() && cell.children[index].children.is_empty() {
+            cell.children.remove(index);
+        }
+    }
+    if removed {
+        cell.split_failed = false;
+        cover(cell);
+    }
+    removed
 }
 
 fn child_covers(child: &Cell, key: &VectorKey) -> bool {
@@ -94,39 +131,46 @@ fn child_covers(child: &Cell, key: &VectorKey) -> bool {
         })
 }
 
-/// Intersect the cell key with the item just inserted. Equivalent to folding
-/// [`common_prefix`] over every item, without revisiting them.
-fn tighten_incremental(cell: &mut Cell) {
-    let Some(last) = cell.items.last() else {
-        return;
-    };
-    if cell.items.len() == 1 {
-        let mut acc = last.clone();
-        acc.lanes.iter_mut().for_each(|lane| lane.closed = false);
-        cell.key = acc;
+/// Intersect `key` into the cell cover. A cell that already covers its
+/// children stays a cover: the result is a prefix of the previous key, and
+/// of the key just noted.
+fn note(cell: &mut Cell, key: &VectorKey) {
+    if key.lanes.is_empty() {
         return;
     }
-    if let Some(prefix) = common_prefix(&cell.key, last) {
+    if cell.key.lanes.is_empty() {
+        cell.key = opened(key);
+        return;
+    }
+    if let Some(prefix) = common_prefix(&cell.key, key) {
         cell.key = VectorKey {
             lanes: prefix.lanes,
         };
     }
 }
 
-fn tighten(cell: &mut Cell) {
-    if cell.items.is_empty() {
-        return;
-    }
-    let mut acc = cell.items[0].clone();
+fn opened(key: &VectorKey) -> VectorKey {
+    let mut acc = key.clone();
     acc.lanes.iter_mut().for_each(|lane| lane.closed = false);
-    for item in cell.items.iter().skip(1) {
-        if let Some(prefix) = common_prefix(&acc, item) {
-            acc = VectorKey {
-                lanes: prefix.lanes,
-            };
-        }
+    acc
+}
+
+/// Rebuild the cover from direct items and child covers. Used after a split
+/// or a removal, where the cover may need to grow.
+fn cover(cell: &mut Cell) {
+    cell.key = VectorKey { lanes: Vec::new() };
+    let items = cell.items.clone();
+    let child_keys: Vec<VectorKey> = cell
+        .children
+        .iter()
+        .map(|child| child.key.clone())
+        .collect();
+    for item in &items {
+        note(cell, item);
     }
-    cell.key = acc;
+    for key in &child_keys {
+        note(cell, key);
+    }
 }
 
 fn split(cell: &mut Cell, budget: usize) -> bool {
@@ -152,7 +196,7 @@ fn split(cell: &mut Cell, budget: usize) -> bool {
         cell.items = rest;
         cell.items.extend(zeros);
         cell.items.extend(ones);
-        tighten(cell);
+        cover(cell);
         return false;
     }
     cell.items = rest;
@@ -164,12 +208,13 @@ fn split(cell: &mut Cell, budget: usize) -> bool {
             children: Vec::new(),
             split_failed: false,
         };
-        tighten(&mut child);
+        cover(&mut child);
         if child.items.len() > budget && !split(&mut child, budget) {
             child.split_failed = true;
         }
         cell.children.push(child);
     }
+    cover(cell);
     true
 }
 
@@ -251,13 +296,12 @@ fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
 }
 
 fn collect(cell: &Cell, query: &VectorKey, out: &mut Vec<VectorKey>) {
-    if !cell.key.lanes.is_empty() && !prefix_overlap(&cell.key, query) && !cell.items.is_empty() {
+    // The key covers the subtree, so a miss here misses every child too.
+    if !cell.key.lanes.is_empty() && !prefix_overlap(&cell.key, query) {
         return;
     }
     out.extend(matching_items(&cell.items, query));
     for child in &cell.children {
-        if child.key.lanes.is_empty() || prefix_overlap(&child.key, query) {
-            collect(child, query, out);
-        }
+        collect(child, query, out);
     }
 }

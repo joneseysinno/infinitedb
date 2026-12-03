@@ -49,8 +49,8 @@ fn eight_sessions_writing_unrelated_ids_take_no_shared_lock() {
 /// Files that may name a lock. A new file that grows a Mutex, RwLock,
 /// `.lock()`, or `unwrap_lock` fails until it is added here with a reason.
 ///
-/// `index/mod.rs` holds the derivation-thread `RwLock`. Commit sends on a
-/// channel and does not take it. `write.rs` has no lock of its own.
+/// Indexes publish through `ArcSwap`. Commit enqueues a batch and does not
+/// take a lock. `write.rs` has no lock of its own.
 const ALLOWED_LOCK_FILES: &[&str] = &[
     "lock_audit.rs",
     "session.rs",
@@ -61,7 +61,6 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "branch_overlay.rs",
     "write_queue.rs",
     "server/session.rs",
-    "index/mod.rs",
 ];
 
 #[test]

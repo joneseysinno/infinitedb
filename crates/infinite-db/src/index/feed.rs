@@ -5,6 +5,7 @@
 //! answers "claims after this version vector".
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use crate::claim::Claim;
 use crate::hlc::SessionId;
@@ -20,7 +21,9 @@ pub struct FeedEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct FeedIndex {
-    entries: BTreeMap<(u32, RevisionId), FeedEntry>,
+    /// Per session, revisions in order. A following read ranges one session
+    /// instead of scanning every retained claim.
+    by_session: BTreeMap<u32, BTreeMap<RevisionId, FeedEntry>>,
     floor: BTreeMap<u32, RevisionId>,
 }
 
@@ -39,8 +42,10 @@ impl FeedIndex {
             revision: claim.revision(),
             claim: claim.clone(),
         };
-        self.entries
-            .insert((entry.session.0, entry.revision), entry);
+        self.by_session
+            .entry(entry.session.0)
+            .or_default()
+            .insert(entry.revision, entry);
     }
 
     pub fn set_floor(&mut self, floor: &VersionVector) {
@@ -49,10 +54,11 @@ impl FeedIndex {
             .iter()
             .map(|(session, rev)| (session.0, *rev))
             .collect();
-        self.entries.retain(|(session, revision), _| {
-            self.floor
-                .get(session)
-                .is_none_or(|floor| revision > floor)
+        self.by_session.retain(|session, revisions| {
+            if let Some(floor) = self.floor.get(session) {
+                revisions.retain(|revision, _| revision > floor);
+            }
+            !revisions.is_empty()
         });
     }
 
@@ -75,9 +81,9 @@ impl FeedIndex {
             }
         }
         let mut out = Vec::new();
-        for ((session, revision), entry) in &self.entries {
+        for (session, revisions) in &self.by_session {
             let seen = cursor.get(SessionId(*session)).unwrap_or(RevisionId::ZERO);
-            if revision > &seen {
+            for (_, entry) in revisions.range((Bound::Excluded(seen), Bound::Unbounded)) {
                 out.push(entry.claim.clone());
             }
         }
@@ -87,8 +93,9 @@ impl FeedIndex {
     /// Claims the cut admits, in feed order. This is the stored feed, not a
     /// second copy rebuilt from every shard.
     pub fn admitted(&self, admits: impl Fn(&Claim) -> bool) -> Vec<Claim> {
-        self.entries
+        self.by_session
             .values()
+            .flat_map(|revisions| revisions.values())
             .map(|entry| entry.claim.clone())
             .filter(|claim| admits(claim))
             .collect()

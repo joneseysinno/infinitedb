@@ -8,11 +8,14 @@ use infinite_db::catalog::{AxisSpec, ChartSpec};
 use infinite_db::claim::Endpoint;
 use infinite_db::kind::{Directionality, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::{Claim, Database, NodeId, RevisionId, SpaceId};
-use infinite_db_vkey::key::Lane;
 use infinite_db_vkey::VectorKey;
+use infinite_db_vkey::key::Lane;
 
 fn bits(value: u16) -> Vec<bool> {
-    (0..8).rev().map(|shift| ((value >> shift) & 1) == 1).collect()
+    (0..8)
+        .rev()
+        .map(|shift| ((value >> shift) & 1) == 1)
+        .collect()
 }
 
 fn key(xs: u16, ys: u16, zs: u16) -> VectorKey {
@@ -39,7 +42,8 @@ fn place(id: u128, point: &VectorKey) -> Claim {
     .with_directionality(Directionality::Directed)
     .with_endpoints(vec![
         Endpoint::new(Role::new("container"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
-        Endpoint::new(Role::new("child"), NodeId::from_raw(id + 10_000)).with_polarity(Polarity::Head),
+        Endpoint::new(Role::new("child"), NodeId::from_raw(id + 10_000))
+            .with_polarity(Polarity::Head),
     ])
     .with_payload(payload(point))
 }
@@ -66,7 +70,11 @@ fn a_selective_cell_and_an_empty_cell_answer_within_ten_milliseconds() {
         let point = if index % 8 == 0 {
             key(0, 0, 0)
         } else {
-            key((index as u16) % 200, (index as u16) / 3, (index as u16) % 17 + 1)
+            key(
+                (index as u16) % 200,
+                (index as u16) / 3,
+                (index as u16) % 17 + 1,
+            )
         };
         claims.push(place(index + 1, &point));
     }
@@ -75,6 +83,9 @@ fn a_selective_cell_and_an_empty_cell_answer_within_ten_milliseconds() {
     db.commit_session_intent(&session, &durable).unwrap();
 
     let selective = key(0, 0, 0);
+    // Commit returns before derivation finishes. Wait so the timer covers
+    // the query, not the catch-up. Live reads do not wait on their own.
+    db.wait_indexes().unwrap();
     let started = Instant::now();
     let hits = db.chart_cell(NodeId::from_raw(1), &selective);
     let selective_elapsed = started.elapsed();

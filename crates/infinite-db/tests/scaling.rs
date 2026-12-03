@@ -47,6 +47,7 @@ fn commit(db: &Database, claims: Vec<Claim>) {
     db.import_claims(&session, claims).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
 }
 
 /// (f) N sessions assert place claims into one container.

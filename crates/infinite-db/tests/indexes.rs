@@ -10,7 +10,9 @@ use infinite_db::judgment_codec::encode_record;
 use infinite_db::kind::{Directionality, KIND_JUDGMENT, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{Claim, Database, FeedError, NodeId, Presence, RevisionId, SpaceId};
+use infinite_db::{
+    Claim, Database, EngineError, FeedError, NodeId, Presence, RevisionId, SpaceId,
+};
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
 use infinite_db_vkey::order::Order;
@@ -46,6 +48,7 @@ fn commit(db: &Database, claims: Vec<Claim>) {
     db.import_claims(&session, claims).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
 }
 
 fn admit_chart(db: &Database) {
@@ -184,6 +187,7 @@ fn a_cursor_behind_the_floor_yields_no_claims() {
             );
         }
         Ok(_) => panic!("a cursor behind retention returned claims"),
+        Err(FeedError::NotCaughtUp) => panic!("derivation did not catch up"),
     }
 }
 
@@ -193,7 +197,7 @@ fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
     let db = Database::open(dir.path()).unwrap();
     let id = NodeId::from_raw(10);
     let early = SealedCut::at_ceiling(RevisionId::legacy(1));
-    assert!(matches!(db.presence(id, &early), Presence::Void));
+    assert!(matches!(db.presence(id, &early).unwrap(), Presence::Void));
     let session = db.open_session().unwrap();
     let written = db
         .assert_claim(
@@ -203,8 +207,9 @@ fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
         .unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
     assert!(matches!(
-        db.presence(id, &SealedCut::at_ceiling(written)),
+        db.presence(id, &SealedCut::at_ceiling(written)).unwrap(),
         Presence::Present(_)
     ));
     let session = db.open_session().unwrap();
@@ -216,12 +221,13 @@ fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
         .unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
     assert!(matches!(
-        db.presence(id, &SealedCut::at_ceiling(written)),
+        db.presence(id, &SealedCut::at_ceiling(written)).unwrap(),
         Presence::Present(_)
     ));
     assert!(matches!(
-        db.presence(id, &SealedCut::at_ceiling(removed)),
+        db.presence(id, &SealedCut::at_ceiling(removed)).unwrap(),
         Presence::Tombstoned { .. }
     ));
     let _ = Duration::from_millis(1);
@@ -282,4 +288,120 @@ fn the_feed_floor_is_what_open_reads_back() {
         again.subscribe(&cursor),
         Err(FeedError::BehindRetention { .. })
     ));
+}
+
+#[test]
+fn a_replaced_place_stays_at_the_old_cut_and_leaves_the_live_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true, false])]);
+    let before = db.read().seal(Duration::from_secs(2)).unwrap();
+    commit(&db, vec![place(10, 110, &[false, true])]);
+    let old_cell = key(&[true, false]);
+    let new_cell = key(&[false, true]);
+    assert!(db.chart_cell(NodeId::from_raw(1), &old_cell).is_empty());
+    assert_eq!(
+        db.chart_cell(NodeId::from_raw(1), &new_cell),
+        vec![NodeId::from_raw(10)]
+    );
+    assert_eq!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &old_cell, &before)
+            .unwrap(),
+        vec![NodeId::from_raw(10)]
+    );
+    assert!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &new_cell, &before)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_floor_below_every_place_keeps_the_old_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true, false])]);
+    let before = db.read().seal(Duration::from_secs(2)).unwrap();
+    commit(&db, vec![place(10, 110, &[false, true])]);
+    let mut floor = VersionVector::default();
+    floor.0.insert(
+        before.vector().0.keys().next().copied().unwrap(),
+        RevisionId::ZERO,
+    );
+    db.set_feed_floor(floor).unwrap();
+    assert_eq!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &key(&[true, false]), &before)
+            .unwrap(),
+        vec![NodeId::from_raw(10)]
+    );
+}
+
+#[test]
+fn a_floor_between_place_and_replace_rejects_the_old_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true, false])]);
+    let first = db.export_claims().pop().unwrap();
+    let before = db.read().seal(Duration::from_secs(2)).unwrap();
+    commit(&db, vec![place(10, 110, &[false, true])]);
+    let mut floor = VersionVector::default();
+    floor.0.insert(first.session(), first.revision());
+    db.set_feed_floor(floor).unwrap();
+    let old_cell = key(&[true, false]);
+    let new_cell = key(&[false, true]);
+    assert!(matches!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &old_cell, &before),
+        Err(EngineError::BehindRetention { .. })
+    ));
+    assert_eq!(
+        db.chart_cell(NodeId::from_raw(1), &new_cell),
+        vec![NodeId::from_raw(10)]
+    );
+    assert!(db.chart_cell(NodeId::from_raw(1), &old_cell).is_empty());
+    let tip = db.read().seal(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &new_cell, &tip)
+            .unwrap(),
+        vec![NodeId::from_raw(10)]
+    );
+}
+
+#[test]
+fn a_floor_at_the_only_revision_empties_live_and_rejects_older_cuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true])]);
+    let claim = db.export_claims().pop().unwrap();
+    let before = db.read().seal(Duration::from_secs(2)).unwrap();
+    let mut floor = VersionVector::default();
+    floor.0.insert(claim.session(), claim.revision());
+    db.set_feed_floor(floor).unwrap();
+    assert!(db.chart_cell(NodeId::from_raw(1), &key(&[true])).is_empty());
+    assert!(matches!(
+        db.chart_cell_sealed(NodeId::from_raw(1), &key(&[true]), &before),
+        Err(EngineError::BehindRetention { .. })
+    ));
+}
+
+#[test]
+fn reopen_after_a_floor_does_not_restore_a_pruned_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true])]);
+    let claim = db.export_claims().pop().unwrap();
+    let mut floor = VersionVector::default();
+    floor.0.insert(claim.session(), claim.revision());
+    db.set_feed_floor(floor).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert!(
+        again
+            .chart_cell(NodeId::from_raw(1), &key(&[true]))
+            .is_empty()
+    );
 }

@@ -124,13 +124,13 @@ impl InfiniteDb {
         node: NodeId,
         polarity: Option<Polarity>,
         view: ReadView<'_>,
-    ) -> Vec<(NodeId, Polarity)> {
+    ) -> Result<Vec<(NodeId, Polarity)>, EngineError> {
         let mut rows = match view {
             ReadView::Live => self.inner.incident(node, polarity),
-            ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, cut),
+            ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, cut)?,
         };
         rows.sort_by_key(|(id, _)| *id);
-        rows
+        Ok(rows)
     }
 
     pub fn chart_cell(
@@ -138,11 +138,11 @@ impl InfiniteDb {
         container: NodeId,
         cell: &VectorKey,
         view: ReadView<'_>,
-    ) -> Vec<NodeId> {
-        match view {
+    ) -> Result<Vec<NodeId>, EngineError> {
+        Ok(match view {
             ReadView::Live => self.inner.chart_cell(container, cell),
-            ReadView::Sealed(cut) => self.inner.chart_cell_sealed(container, cell, cut),
-        }
+            ReadView::Sealed(cut) => self.inner.chart_cell_sealed(container, cell, cut)?,
+        })
     }
 
     pub fn chart_box(
@@ -150,14 +150,14 @@ impl InfiniteDb {
         container: NodeId,
         region: &BoxQuery,
         view: ReadView<'_>,
-    ) -> Vec<NodeId> {
-        match view {
+    ) -> Result<Vec<NodeId>, EngineError> {
+        Ok(match view {
             ReadView::Live => self.inner.chart_box(container, region),
-            ReadView::Sealed(cut) => self.inner.chart_box_sealed(container, region, cut),
-        }
+            ReadView::Sealed(cut) => self.inner.chart_box_sealed(container, region, cut)?,
+        })
     }
 
-    pub fn presence(&self, id: NodeId, cut: &SealedCut) -> Presence {
+    pub fn presence(&self, id: NodeId, cut: &SealedCut) -> Result<Presence, EngineError> {
         self.inner.presence(id, cut)
     }
 

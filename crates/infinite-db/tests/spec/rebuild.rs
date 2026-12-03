@@ -130,6 +130,7 @@ fn rebuild_matches_claims_at_a_sealed_cut() {
     .unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
     let high = db
         .export_claims()
         .iter()

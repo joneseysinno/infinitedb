@@ -142,14 +142,18 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
             }
         }
         Request::Fetch { id } => Response::Claims(db.fetch(id, ReadView::Live)),
-        Request::Incident { node, polarity } => Response::Ids(
-            db.incident(node, polarity, ReadView::Live)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect(),
-        ),
+        Request::Incident { node, polarity } => match db.incident(node, polarity, ReadView::Live) {
+            Ok(rows) => Response::Ids(rows.into_iter().map(|(id, _)| id).collect()),
+            Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
+        },
         Request::ChartCell { container, cell } => {
-            Response::Ids(db.chart_cell(container, &cell, ReadView::Live))
+            match db.chart_cell(container, &cell, ReadView::Live) {
+                Ok(ids) => Response::Ids(ids),
+                Err(crate::engine_error::EngineError::BehindRetention { .. }) => {
+                    Response::Error(ApiError::BehindRetention)
+                }
+                Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
+            }
         }
         Request::ChartBox { container, lanes } => {
             let region = BoxQuery {
@@ -162,10 +166,19 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                     })
                     .collect(),
             };
-            Response::Ids(db.chart_box(container, &region, ReadView::Live))
+            match db.chart_box(container, &region, ReadView::Live) {
+                Ok(ids) => Response::Ids(ids),
+                Err(crate::engine_error::EngineError::BehindRetention { .. }) => {
+                    Response::Error(ApiError::BehindRetention)
+                }
+                Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
+            }
         }
         Request::Presence { id, token } => match require_cut(session, token) {
-            Ok(cut) => Response::Presence(db.presence(id, &cut)),
+            Ok(cut) => match db.presence(id, &cut) {
+                Ok(presence) => Response::Presence(presence),
+                Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
+            },
             Err(response) => response,
         },
         Request::IterateKind {
@@ -198,6 +211,9 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
             Err(crate::feed::FeedError::BehindRetention { .. }) => {
                 Response::Error(ApiError::BehindRetention)
             }
+            Err(crate::feed::FeedError::NotCaughtUp) => Response::Error(ApiError::Rejected(
+                "feed index did not catch up before the deadline".into(),
+            )),
         },
         Request::Fork { name, scopes } => {
             if !session.can_manage_branches() {

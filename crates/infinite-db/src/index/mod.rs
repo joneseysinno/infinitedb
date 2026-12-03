@@ -1,9 +1,12 @@
 //! Storage-owned indexes. Rebuilt from claims. Not a reader registration list.
 //!
 //! Incidence, chart, judgment, and feed maintenance run on one derivation
-//! thread. A commit sends the batch and does not take a lock shared with
-//! writers of unrelated ids. Readers of a sealed cut wait until that thread
-//! has applied every batch submitted so far.
+//! thread. A commit enqueues the batch after the WAL and the shard publish
+//! are durable. It does not wait for derivation. The thread applies each
+//! batch to a private working copy, then publishes an `Arc` through
+//! `ArcSwap`. A live reader loads that snapshot and never waits on the
+//! writer. A sealed read waits until every submitted batch has been applied,
+//! and returns an error if the deadline passes first.
 //!
 //! ```compile_fail
 //! use infinite_db::derivation::DerivationBus;
@@ -14,15 +17,15 @@ pub mod feed;
 pub mod incidence;
 pub mod judgment;
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use infinite_db_vkey::order::Order;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
@@ -41,13 +44,12 @@ use crate::write::Database;
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
 pub const CLOSED_SUBSCRIBERS: [&str; 4] = crate::derivation::CLOSED_SUBSCRIBERS;
 
+#[derive(Clone, Default)]
 struct IndexState {
     incidence: incidence::IncidenceIndex,
     chart: chart::ChartIndex,
     judgment: judgment::JudgmentIndex,
     feed: feed::FeedIndex,
-    applied_batches: u64,
-    applied: BTreeMap<u32, RevisionId>,
 }
 
 impl IndexState {
@@ -57,8 +59,6 @@ impl IndexState {
             chart: chart::ChartIndex::from_claims(claims),
             judgment: judgment::JudgmentIndex::from_claims(claims),
             feed: feed::FeedIndex::from_claims(claims),
-            applied_batches: 0,
-            applied: BTreeMap::new(),
         }
     }
 
@@ -69,113 +69,107 @@ impl IndexState {
             self.feed.admit_one(claim);
         }
         self.judgment.admit(claims);
-        for claim in claims {
-            self.applied
-                .entry(claim.session().0)
-                .and_modify(|current| {
-                    if claim.revision() > *current {
-                        *current = claim.revision();
-                    }
-                })
-                .or_insert(claim.revision());
-        }
-        self.applied_batches = self.applied_batches.saturating_add(1);
+    }
+
+    fn set_floor(&mut self, floor: &VersionVector) {
+        self.feed.set_floor(floor);
+        self.chart.set_floor(floor);
     }
 }
 
 enum Cmd {
-    Admit(Vec<Claim>, Sender<()>),
-    Floor(VersionVector, Sender<()>),
-    Rebuild(Vec<Claim>, Sender<()>),
+    Admit(Vec<Claim>),
+    Floor(VersionVector, mpsc::Sender<()>),
+    Rebuild(Vec<Claim>, mpsc::Sender<()>),
     Shutdown,
 }
 
 pub struct Indexes {
-    state: Arc<RwLock<IndexState>>,
-    tx: Sender<Cmd>,
+    state: Arc<ArcSwap<IndexState>>,
+    tx: SyncSender<Cmd>,
     submitted: Arc<AtomicU64>,
+    applied: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Indexes {
     pub(crate) fn empty() -> Self {
-        let state = Arc::new(RwLock::new(IndexState::from_claims(&[])));
-        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(ArcSwap::from_pointee(IndexState::default()));
+        // Bounded so a writer that outruns derivation blocks instead of
+        // queueing every claim. The slot frees when the thread takes the
+        // batch, which is after the previous batch has been applied.
+        let (tx, rx) = mpsc::sync_channel(64);
         let worker_state = Arc::clone(&state);
+        let applied = Arc::new(AtomicU64::new(0));
+        let worker_applied = Arc::clone(&applied);
         let join = thread::Builder::new()
             .name("index-derive".into())
-            .spawn(move || derivation_thread(rx, worker_state))
+            .spawn(move || derivation_thread(rx, worker_state, worker_applied))
             .expect("derivation thread");
         Self {
             state,
             tx,
             submitted: Arc::new(AtomicU64::new(0)),
+            applied,
             join: Some(join),
         }
     }
 
     pub(crate) fn rebuild(&self, claims: &[Claim]) {
-        self.submit(Cmd::Rebuild(claims.to_vec(), mpsc::channel().0));
+        let (done_tx, done_rx) = mpsc::channel();
+        self.enqueue(Cmd::Rebuild(claims.to_vec(), done_tx));
+        done_rx
+            .recv()
+            .expect("derivation thread stopped before the rebuild was applied");
     }
 
+    /// Enqueue. The commit returns once the WAL and the shard publish are
+    /// durable; it does not wait for this batch to be applied.
     pub(crate) fn admit(&self, claims: &[Claim]) {
         if claims.is_empty() {
             return;
         }
-        self.submit(Cmd::Admit(claims.to_vec(), mpsc::channel().0));
+        self.enqueue(Cmd::Admit(claims.to_vec()));
     }
 
     pub(crate) fn set_floor(&self, floor: &VersionVector) {
-        self.submit(Cmd::Floor(floor.clone(), mpsc::channel().0));
+        let (done_tx, done_rx) = mpsc::channel();
+        self.enqueue(Cmd::Floor(floor.clone(), done_tx));
+        done_rx
+            .recv()
+            .expect("derivation thread stopped before the floor was applied");
     }
 
-    fn submit(&self, cmd: Cmd) {
-        let (done_tx, done_rx) = mpsc::channel();
-        let cmd = match cmd {
-            Cmd::Admit(claims, _) => Cmd::Admit(claims, done_tx),
-            Cmd::Floor(floor, _) => Cmd::Floor(floor, done_tx),
-            Cmd::Rebuild(claims, _) => Cmd::Rebuild(claims, done_tx),
-            Cmd::Shutdown => Cmd::Shutdown,
-        };
+    fn enqueue(&self, cmd: Cmd) {
         self.submitted.fetch_add(1, Ordering::Release);
         self.tx
             .send(cmd)
             .expect("derivation thread stopped before the batch was sent");
-        done_rx
-            .recv()
-            .expect("derivation thread stopped before the batch was applied");
     }
 
     /// Block until every batch submitted so far has been applied.
     /// Sealed reads use this. Live reads do not.
-    pub(crate) fn wait_caught_up(&self) {
-        let target = self.submitted.load(Ordering::Acquire);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let applied = self
-                .state
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .applied_batches;
-            if applied >= target || Instant::now() >= deadline {
-                return;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+    pub(crate) fn wait_caught_up(&self) -> Result<(), crate::engine_error::EngineError> {
+        self.wait_caught_up_for(Duration::from_secs(30))
+    }
+
+    pub(crate) fn wait_caught_up_for(
+        &self,
+        deadline: Duration,
+    ) -> Result<(), crate::engine_error::EngineError> {
+        wait_counts(&self.submitted, &self.applied, deadline)
     }
 
     pub(crate) fn persist_floor(&self, root: &Path) -> io::Result<()> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
-        write_floor(root, &state.feed.floor_vector())
+        write_floor(root, &self.load().feed.floor_vector())
     }
 
-    fn load(&self) -> std::sync::RwLockReadGuard<'_, IndexState> {
-        self.state
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+    fn load(&self) -> Arc<IndexState> {
+        self.state.load_full()
+    }
+
+    fn load_for_live_read(&self) -> Arc<IndexState> {
+        self.load()
     }
 }
 
@@ -188,47 +182,63 @@ impl Drop for Indexes {
     }
 }
 
-fn derivation_thread(rx: Receiver<Cmd>, state: Arc<RwLock<IndexState>>) {
+fn derivation_thread(
+    rx: Receiver<Cmd>,
+    published: Arc<ArcSwap<IndexState>>,
+    applied: Arc<AtomicU64>,
+) {
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
+    let mut working = IndexState::default();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
-            Cmd::Admit(claims, done) => {
-                let mut guard = state.write().unwrap_or_else(|poison| poison.into_inner());
+            Cmd::Admit(claims) => {
                 apply_bus(&mut bus, &claims);
-                guard.admit(&claims);
-                drop(guard);
-                let _ = done.send(());
+                working.admit(&claims);
+                working = publish_and_reuse(published.as_ref(), working, |state| {
+                    state.admit(&claims);
+                });
+                applied.fetch_add(1, Ordering::Release);
             }
             Cmd::Floor(floor, done) => {
-                let mut guard = state.write().unwrap_or_else(|poison| poison.into_inner());
-                guard.feed.set_floor(&floor);
-                guard.applied_batches = guard.applied_batches.saturating_add(1);
-                drop(guard);
+                working.set_floor(&floor);
+                working = publish_and_reuse(published.as_ref(), working, |state| {
+                    state.set_floor(&floor);
+                });
+                applied.fetch_add(1, Ordering::Release);
                 let _ = done.send(());
             }
             Cmd::Rebuild(claims, done) => {
-                let mut guard = state.write().unwrap_or_else(|poison| poison.into_inner());
-                let floor = guard.feed.floor_vector();
-                let batches = guard.applied_batches.saturating_add(1);
-                *guard = IndexState::from_claims(&claims);
-                guard.feed.set_floor(&floor);
-                guard.applied_batches = batches;
-                for claim in &claims {
-                    guard
-                        .applied
-                        .entry(claim.session().0)
-                        .and_modify(|current| {
-                            if claim.revision() > *current {
-                                *current = claim.revision();
-                            }
-                        })
-                        .or_insert(claim.revision());
-                }
-                drop(guard);
+                let floor = working.feed.floor_vector();
+                working = IndexState::from_claims(&claims);
+                working.set_floor(&floor);
+                working = publish_and_reuse(published.as_ref(), working, |state| {
+                    let floor = state.feed.floor_vector();
+                    *state = IndexState::from_claims(&claims);
+                    state.set_floor(&floor);
+                });
+                applied.fetch_add(1, Ordering::Release);
                 let _ = done.send(());
             }
         }
+    }
+}
+
+/// Publish `working`, then reclaim the previous snapshot when no reader holds
+/// it. Replaying the same command onto that buffer is the steady state.
+fn publish_and_reuse(
+    published: &ArcSwap<IndexState>,
+    working: IndexState,
+    replay: impl FnOnce(&mut IndexState),
+) -> IndexState {
+    let next = Arc::new(working);
+    let previous = published.swap(Arc::clone(&next));
+    match Arc::try_unwrap(previous) {
+        Ok(mut reused) => {
+            replay(&mut reused);
+            reused
+        }
+        Err(_) => (*next).clone(),
     }
 }
 
@@ -244,7 +254,7 @@ fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
 impl Database {
     pub fn incident(&self, node: NodeId, polarity: Option<Polarity>) -> Vec<(NodeId, Polarity)> {
         self.indexes
-            .load()
+            .load_for_live_read()
             .incidence
             .incident(node, polarity)
             .into_iter()
@@ -257,9 +267,10 @@ impl Database {
         node: NodeId,
         polarity: Option<Polarity>,
         cut: &SealedCut,
-    ) -> Vec<(NodeId, Polarity)> {
-        self.indexes.wait_caught_up();
-        self.indexes
+    ) -> Result<Vec<(NodeId, Polarity)>, crate::engine_error::EngineError> {
+        self.indexes.wait_caught_up()?;
+        Ok(self
+            .indexes
             .load()
             .incidence
             .incident_at(node, polarity, |session, revision| {
@@ -267,12 +278,12 @@ impl Database {
             })
             .into_iter()
             .map(|row| (row.claim, row.polarity))
-            .collect()
+            .collect())
     }
 
     pub fn chart_cell(&self, container: NodeId, cell: &VectorKey) -> Vec<NodeId> {
         self.indexes
-            .load()
+            .load_for_live_read()
             .chart
             .cell_candidates(container, cell)
             .into_iter()
@@ -285,22 +296,22 @@ impl Database {
         container: NodeId,
         cell: &VectorKey,
         cut: &SealedCut,
-    ) -> Vec<NodeId> {
-        self.indexes.wait_caught_up();
-        self.indexes
-            .load()
-            .chart
-            .cell_candidates_at(container, cell, |session, revision| {
-                cut.admits_revision(session, revision)
-            })
-            .into_iter()
-            .map(|hit| hit.claim)
-            .collect()
+    ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
+        self.indexes.wait_caught_up()?;
+        let state = self.indexes.load();
+        match state.chart.cell_candidates_at(container, cell, |session, revision| {
+            cut.admits_revision(session, revision)
+        }) {
+            Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
+            Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
+                oldest_available: oldest,
+            }),
+        }
     }
 
     pub fn chart_box(&self, container: NodeId, region: &BoxQuery) -> Vec<NodeId> {
         self.indexes
-            .load()
+            .load_for_live_read()
             .chart
             .box_candidates(container, region)
             .into_iter()
@@ -313,26 +324,29 @@ impl Database {
         container: NodeId,
         region: &BoxQuery,
         cut: &SealedCut,
-    ) -> Vec<NodeId> {
-        self.indexes.wait_caught_up();
-        self.indexes
-            .load()
-            .chart
-            .box_candidates_at(container, region, |session, revision| {
-                cut.admits_revision(session, revision)
-            })
-            .into_iter()
-            .map(|hit| hit.claim)
-            .collect()
+    ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
+        self.indexes.wait_caught_up()?;
+        let state = self.indexes.load();
+        match state.chart.box_candidates_at(container, region, |session, revision| {
+            cut.admits_revision(session, revision)
+        }) {
+            Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
+            Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
+                oldest_available: oldest,
+            }),
+        }
     }
 
     pub fn chart_block_order(&self, container: NodeId, order: Order) -> Vec<VectorKey> {
-        self.indexes.load().chart.block_order(container, order)
+        self.indexes
+            .load_for_live_read()
+            .chart
+            .block_order(container, order)
     }
 
     pub fn judgments_for(&self, node: NodeId) -> Vec<NodeId> {
         self.indexes
-            .load()
+            .load_for_live_read()
             .judgment
             .for_subject(node)
             .into_iter()
@@ -341,7 +355,7 @@ impl Database {
     }
 
     pub fn judgments_at_key(&self, key: &VectorKey) -> Vec<NodeId> {
-        let state = self.indexes.load();
+        let state = self.indexes.load_for_live_read();
         let keys = state.chart.keys_by_subject();
         state
             .judgment
@@ -352,7 +366,7 @@ impl Database {
     }
 
     pub fn judgment_subjects(&self) -> Vec<NodeId> {
-        self.indexes.load().judgment.subjects()
+        self.indexes.load_for_live_read().judgment.subjects()
     }
 
     /// Presence of a place claim id at a sealed cut. Not monotone.
@@ -363,21 +377,27 @@ impl Database {
     ///     let _ = db.presence(NodeId::from_raw(1));
     /// }
     /// ```
-    pub fn presence(&self, id: NodeId, cut: &SealedCut) -> Presence {
-        self.indexes.wait_caught_up();
+    pub fn presence(
+        &self,
+        id: NodeId,
+        cut: &SealedCut,
+    ) -> Result<Presence, crate::engine_error::EngineError> {
+        self.indexes.wait_caught_up()?;
         let history: Vec<Claim> = self
             .claims_for(id)
             .into_iter()
             .filter(|claim| cut.admits(claim))
             .collect();
-        classify_presence(&history)
+        Ok(classify_presence(&history))
     }
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {
-        let state = Arc::clone(&self.indexes.state);
+        self.indexes
+            .wait_caught_up()
+            .map_err(|_| FeedError::NotCaughtUp)?;
         let claims = {
-            let guard = state.read().unwrap_or_else(|poison| poison.into_inner());
-            match guard.feed.after(cursor) {
+            let state = self.indexes.load();
+            match state.feed.after(cursor) {
                 Ok(claims) => claims,
                 Err(oldest) => {
                     return Err(FeedError::BehindRetention {
@@ -387,18 +407,24 @@ impl Database {
             }
         };
         let cursor = advance_cursor(cursor, &claims);
-        let pull_state = Arc::clone(&state);
+        let pull_state = Arc::clone(&self.indexes.state);
+        let submitted = Arc::clone(&self.indexes.submitted);
+        let applied = Arc::clone(&self.indexes.applied);
         let pull = Box::new(move |cursor: &VersionVector| {
-            let guard = pull_state
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-            guard.feed.after(cursor).unwrap_or_default()
+            let _ = wait_counts(&submitted, &applied, Duration::from_secs(30));
+            pull_state
+                .load_full()
+                .feed
+                .after(cursor)
+                .unwrap_or_default()
         });
         Ok(FeedStream::following(claims, cursor, pull))
     }
 
     pub fn bootstrap(&self, cut: &SealedCut) -> Result<(Vec<Claim>, FeedStream), FeedError> {
-        self.indexes.wait_caught_up();
+        self.indexes
+            .wait_caught_up()
+            .map_err(|_| FeedError::NotCaughtUp)?;
         let mut snapshot = self
             .indexes
             .load()
@@ -407,6 +433,13 @@ impl Database {
         snapshot.sort_by_key(|claim| (claim.session().0, claim.revision(), claim.id()));
         let stream = self.subscribe(cut.vector())?;
         Ok((snapshot, stream))
+    }
+
+    /// Wait until every batch submitted so far has been applied to the
+    /// published indexes. Live reads do not wait on their own; sealed reads
+    /// and this helper do.
+    pub fn wait_indexes(&self) -> Result<(), crate::engine_error::EngineError> {
+        self.indexes.wait_caught_up()
     }
 
     pub fn set_feed_floor(
@@ -431,6 +464,24 @@ impl Database {
         }
         self.indexes.rebuild(&[]);
         Ok(())
+    }
+}
+
+fn wait_counts(
+    submitted: &AtomicU64,
+    applied: &AtomicU64,
+    deadline: Duration,
+) -> Result<(), crate::engine_error::EngineError> {
+    let target = submitted.load(Ordering::Acquire);
+    let deadline_at = Instant::now() + deadline;
+    loop {
+        if applied.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        if Instant::now() >= deadline_at {
+            return Err(crate::engine_error::EngineError::IndexLag);
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -501,10 +552,9 @@ pub fn brute_cell(claims: &[Claim], container: NodeId, cell: &VectorKey) -> Vec<
         .iter()
         .filter(|claim| claim.kind().as_str() == KIND_PLACE && !claim.tombstone())
         .filter(|claim| {
-            claim
-                .endpoints()
-                .iter()
-                .any(|endpoint| endpoint.polarity() == Polarity::Tail && endpoint.node() == container)
+            claim.endpoints().iter().any(|endpoint| {
+                endpoint.polarity() == Polarity::Tail && endpoint.node() == container
+            })
         })
         .filter(|claim| {
             place_key(claim.payload())
@@ -515,4 +565,131 @@ pub fn brute_cell(claims: &[Claim], container: NodeId, cell: &VectorKey) -> Vec<
     ids.sort();
     ids.dedup();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::SpaceId;
+    use crate::kind::Kind;
+    use infinite_db_vkey::VectorKey;
+
+    fn claim(id: u128, seq: u64) -> Claim {
+        Claim::new(
+            NodeId::from_raw(id),
+            RevisionId::legacy(seq),
+            SpaceId(1),
+            Kind::new("member"),
+        )
+        .with_payload(vec![id as u8])
+    }
+
+    #[test]
+    fn a_held_snapshot_stays_fixed_while_publish_advances() {
+        let indexes = Indexes::empty();
+        indexes.admit(&[claim(1, 1)]);
+        indexes.wait_caught_up().unwrap();
+        let held = indexes.load();
+        assert_eq!(held.incidence.count(NodeId::from_raw(1), None), 0);
+        assert_eq!(held.feed.after(&VersionVector::default()).unwrap().len(), 1);
+
+        indexes.admit(&[claim(2, 2)]);
+        indexes.wait_caught_up().unwrap();
+        assert_eq!(held.feed.after(&VersionVector::default()).unwrap().len(), 1);
+        assert_eq!(
+            indexes
+                .load()
+                .feed
+                .after(&VersionVector::default())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Clone fallback: a second publish while the Arc is still held must
+        // finish and leave the published tip consistent.
+        indexes.admit(&[claim(3, 3)]);
+        indexes.wait_caught_up().unwrap();
+        assert_eq!(held.feed.after(&VersionVector::default()).unwrap().len(), 1);
+        assert_eq!(
+            indexes
+                .load()
+                .feed
+                .after(&VersionVector::default())
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_large_place_batch_is_visible_after_admit() {
+        use crate::claim::Endpoint;
+        use crate::kind::{Directionality, KIND_PLACE, Polarity, Role};
+        use infinite_db_vkey::codec;
+        use infinite_db_vkey::key::Lane;
+
+        fn bits(value: u16) -> Vec<bool> {
+            (0..8)
+                .rev()
+                .map(|shift| ((value >> shift) & 1) == 1)
+                .collect()
+        }
+        fn point(xs: u16, ys: u16, zs: u16) -> VectorKey {
+            VectorKey::new(vec![
+                Lane::from_bools(&bits(xs), true),
+                Lane::from_bools(&bits(ys), true),
+                Lane::from_bools(&bits(zs), true),
+            ])
+        }
+        let selective = point(0, 0, 0);
+        let mut claims = Vec::with_capacity(4_096);
+        for index in 0..4_096u128 {
+            let key = if index % 8 == 0 {
+                selective.clone()
+            } else {
+                point(
+                    (index as u16) % 200,
+                    (index as u16) / 3,
+                    (index as u16) % 17 + 1,
+                )
+            };
+            let mut payload = vec![1];
+            payload.extend_from_slice(&3u16.to_le_bytes());
+            payload.extend_from_slice(&codec::encode(&key));
+            claims.push(
+                Claim::new(
+                    NodeId::from_raw(index + 1),
+                    RevisionId::legacy(index as u64 + 1),
+                    SpaceId(1),
+                    Kind::new(KIND_PLACE),
+                )
+                .with_directionality(Directionality::Directed)
+                .with_endpoints(vec![
+                    Endpoint::new(Role::new("container"), NodeId::from_raw(1))
+                        .with_polarity(Polarity::Tail),
+                    Endpoint::new(Role::new("child"), NodeId::from_raw(index + 10_001))
+                        .with_polarity(Polarity::Head),
+                ])
+                .with_payload(payload),
+            );
+        }
+        let indexes = Indexes::empty();
+        indexes.admit(&claims);
+        indexes.wait_caught_up().unwrap();
+        let hits = indexes
+            .load()
+            .chart
+            .cell_candidates(NodeId::from_raw(1), &selective);
+        assert_eq!(hits.len(), 512, "got {}", hits.len());
+        assert_eq!(
+            indexes
+                .load()
+                .feed
+                .after(&VersionVector::default())
+                .unwrap()
+                .len(),
+            4_096
+        );
+    }
 }

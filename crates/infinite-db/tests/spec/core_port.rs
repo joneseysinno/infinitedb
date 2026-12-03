@@ -95,6 +95,7 @@ fn commit(db: &Database, claims: Vec<Claim>) {
     db.import_claims(&session, claims).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
 }
 
 fn cut(db: &Database) -> SealedCut {
@@ -102,7 +103,7 @@ fn cut(db: &Database) -> SealedCut {
 }
 
 fn current(db: &Database, id: u128) -> Presence {
-    db.presence(NodeId::from_raw(id), &cut(db))
+    db.presence(NodeId::from_raw(id), &cut(db)).unwrap()
 }
 
 fn check() -> (

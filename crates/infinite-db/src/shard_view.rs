@@ -50,7 +50,11 @@ impl ShardView {
             .iter()
             .map(|block| block.claims.len())
             .sum::<usize>()
-            + self.segments.iter().map(|segment| segment.len()).sum::<usize>()
+            + self
+                .segments
+                .iter()
+                .map(|segment| segment.len())
+                .sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -114,6 +118,25 @@ impl ShardViewHandle {
         let mut tail_ids = Vec::with_capacity(prev.tail_ids.len() + 1);
         tail_ids.extend(prev.tail_ids.iter().cloned());
         tail_ids.push(index_segment(&segment));
+        // Log-structured: merge while the newest run is at least as large as
+        // the one before it. Point lookup then probes O(log n) maps, not one
+        // map per write group.
+        while segments.len() >= 2 {
+            let last = segments.len() - 1;
+            if segments[last].len() < segments[last - 1].len() {
+                break;
+            }
+            let right = segments.pop().expect("last segment");
+            let left = segments.pop().expect("previous segment");
+            tail_ids.pop();
+            tail_ids.pop();
+            let mut merged = Vec::with_capacity(left.len() + right.len());
+            merged.extend(left.iter().cloned());
+            merged.extend(right.iter().cloned());
+            let merged: Arc<[Claim]> = Arc::from(merged);
+            tail_ids.push(index_segment(&merged));
+            segments.push(merged);
+        }
         let view = ShardView {
             blocks: Arc::clone(&prev.blocks),
             index: Arc::clone(&prev.index),
@@ -217,6 +240,31 @@ mod tests {
         all.push(claim(3, 1_000));
         all.push(claim(3, 1_001));
         assert_scan(&handle.load(), &all);
+    }
+
+    #[test]
+    fn tail_segments_stay_logarithmic() {
+        let handle = ShardViewHandle::new();
+        let mut all = Vec::new();
+        for batch in 0..64u128 {
+            let mut segment = Vec::new();
+            for i in 0..32u128 {
+                let item = claim(batch * 32 + i, (batch * 32 + i) as u64);
+                segment.push(item.clone());
+                all.push(item);
+            }
+            handle.append_segment(segment);
+        }
+        let view = handle.load();
+        assert_eq!(view.tail_len(), all.len());
+        let segments = view.segments.len();
+        let bound = (usize::BITS - view.tail_len().leading_zeros()) as usize + 2;
+        assert!(
+            segments <= bound.max(2),
+            "{segments} segments for {} claims",
+            view.tail_len()
+        );
+        assert_scan(&view, &all);
     }
 
     fn assert_scan(view: &ShardView, all: &[Claim]) {

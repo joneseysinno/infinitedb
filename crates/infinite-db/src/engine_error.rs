@@ -8,6 +8,7 @@ use std::io;
 
 use crate::hlc::SessionId;
 use crate::hlc_clock::ClockSkewError;
+use crate::session::VersionVector;
 use crate::storage_error::StorageError;
 use crate::validate::ValidateError;
 
@@ -21,6 +22,12 @@ pub enum EngineError {
     /// A sealed cut was asked for before every pinned session had committed.
     CutNotSealed {
         lagging: Vec<SessionId>,
+    },
+    /// Derived indexes did not apply the submitted batches before the deadline.
+    IndexLag,
+    /// A sealed chart read needs a revision the feed floor already dropped.
+    BehindRetention {
+        oldest_available: VersionVector,
     },
 }
 
@@ -42,6 +49,12 @@ impl std::fmt::Display for EngineError {
                 }
                 Ok(())
             }
+            EngineError::IndexLag => {
+                f.write_str("derived indexes did not catch up before the deadline")
+            }
+            EngineError::BehindRetention { .. } => {
+                f.write_str("sealed chart cut is behind retention")
+            }
         }
     }
 }
@@ -52,7 +65,10 @@ impl std::error::Error for EngineError {
             EngineError::Validation(err) => Some(err),
             EngineError::Clock(err) => Some(err),
             EngineError::Io(err) => Some(err),
-            EngineError::Intent(_) | EngineError::CutNotSealed { .. } => None,
+            EngineError::Intent(_)
+            | EngineError::CutNotSealed { .. }
+            | EngineError::IndexLag
+            | EngineError::BehindRetention { .. } => None,
             EngineError::Storage(err) => Some(err),
         }
     }

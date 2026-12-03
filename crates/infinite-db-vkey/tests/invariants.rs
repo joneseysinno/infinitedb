@@ -234,6 +234,109 @@ fn trie_cells_are_exact_and_match_a_brute_force_filter() {
 }
 
 #[test]
+fn trie_candidates_equal_brute_force_in_file_order_and_at_both_budgets() {
+    use infinite_db_vkey::trie::Trie;
+    // File order, not sorted order: a short key lands on an internal cell
+    // after the long keys have split. Budgets 64 and 1,024 are the ones the
+    // castle run missed matches at.
+    let mut keys = Vec::new();
+    for index in 0..240u16 {
+        let x = index % 37;
+        let y = (index / 3) % 37;
+        let z = (index.wrapping_mul(7)) % 37;
+        keys.push(lane_key(&[byte_bits(x), byte_bits(y), byte_bits(z)]));
+    }
+    keys.push(lane_key(&[
+        String::from("1"),
+        String::from("0"),
+        String::from("1"),
+    ]));
+    keys.push(lane_key(&[
+        String::from("0"),
+        String::from("11"),
+        String::from(""),
+    ]));
+    let queries = [
+        lane_key(&[String::from("000"), String::from("0"), String::from("1")]),
+        lane_key(&[String::from("1"), String::from("0"), String::from("")]),
+        lane_key(&[String::from(""), String::from(""), String::from("")]),
+        keys[3].clone(),
+        keys[80].clone(),
+    ];
+    for budget in [64usize, 1_024] {
+        for order in [Order::TrieDfs, Order::Pessimal] {
+            let mut arranged = keys.clone();
+            if order == Order::Pessimal {
+                arranged.reverse();
+            }
+            let mut trie = Trie::new(budget);
+            for key in &arranged {
+                trie.insert(key.clone());
+            }
+            for query in &queries {
+                assert_same_candidates(&trie, &arranged, query, budget);
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_a_key_drops_it_and_keeps_every_other_candidate() {
+    use infinite_db_vkey::scalar::prefix_overlap;
+    use infinite_db_vkey::trie::Trie;
+    let keys: Vec<_> = (0..80u16)
+        .map(|index| lane_key(&[byte_bits(index % 19), byte_bits(index / 5)]))
+        .collect();
+    let mut trie = Trie::new(8);
+    for key in &keys {
+        trie.insert(key.clone());
+    }
+    for key in keys.iter().step_by(2) {
+        assert!(trie.remove(key));
+    }
+    let kept: Vec<_> = keys.iter().skip(1).step_by(2).cloned().collect();
+    let query = lane_key(&[String::from("01"), String::from("")]);
+    let mut from_trie = trie.candidates(&query);
+    let mut brute: Vec<_> = kept
+        .iter()
+        .filter(|key| prefix_overlap(key, &query))
+        .cloned()
+        .collect();
+    from_trie.sort_by_key(infinite_db_vkey::codec::encode);
+    brute.sort_by_key(infinite_db_vkey::codec::encode);
+    assert_eq!(from_trie, brute);
+}
+
+fn byte_bits(value: u16) -> String {
+    (0..6)
+        .rev()
+        .map(|shift| if (value >> shift) & 1 == 1 { '1' } else { '0' })
+        .collect()
+}
+
+fn lane_key(lanes: &[String]) -> VectorKey {
+    VectorKey::new(lanes.iter().map(|bits| lane(bits, true)).collect())
+}
+
+fn assert_same_candidates(
+    trie: &infinite_db_vkey::trie::Trie,
+    keys: &[VectorKey],
+    query: &VectorKey,
+    budget: usize,
+) {
+    use infinite_db_vkey::scalar::prefix_overlap;
+    let mut from_trie = trie.candidates(query);
+    let mut brute: Vec<_> = keys
+        .iter()
+        .filter(|key| prefix_overlap(key, query))
+        .cloned()
+        .collect();
+    from_trie.sort_by_key(infinite_db_vkey::codec::encode);
+    brute.sort_by_key(infinite_db_vkey::codec::encode);
+    assert_eq!(from_trie, brute, "budget {budget} query {query:?}");
+}
+
+#[test]
 fn anisotropic_data_splits_the_long_axis() {
     use infinite_db_vkey::trie::Trie;
     let mut trie = Trie::new(1);

@@ -16,8 +16,8 @@ use infinite_db::catalog::{AxisSpec, ChartSpec};
 use infinite_db::claim::Endpoint;
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
 use infinite_db::{Claim, Database, NodeId, OpenOptions, RevisionId, SpaceId};
-use infinite_db_vkey::key::Lane;
 use infinite_db_vkey::VectorKey;
+use infinite_db_vkey::key::Lane;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -37,7 +37,10 @@ fn main() {
     }
     let path = &args[0];
     let sessions: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let limit: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let limit: usize = args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
     let batch: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1_000);
     let reader = args.get(4).is_some_and(|s| s != "0");
     let shards: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
@@ -46,8 +49,27 @@ fn main() {
     let claims = parse_step(&text, limit, places);
     println!("parsed {} claims from {path}", claims.len());
     let started = Instant::now();
-    ingest(&claims, sessions, batch, shards, reader, places);
+    let times = ingest(&claims, sessions, batch, shards, reader, places);
     println!("ingested in {:?}", started.elapsed());
+    if times.len() >= 10 {
+        let early = median_band(&times, 1, 10);
+        let late = median_band(&times, 9, 10);
+        assert!(
+            late <= early.saturating_mul(2) + Duration::from_millis(2),
+            "release gate failed: commit at 90% fill {late:?} exceeded 2× the commit at 10% fill {early:?}"
+        );
+    }
+}
+
+fn median_band(times: &[Duration], numer: usize, denom: usize) -> Duration {
+    let center = times.len() * numer / denom;
+    let width = (times.len() / 10).max(3);
+    let start = center.saturating_sub(width / 2);
+    let end = (start + width).min(times.len());
+    let start = end.saturating_sub(width);
+    let mut window = times[start..end].to_vec();
+    window.sort();
+    window[window.len() / 2]
 }
 
 fn session_widths() -> Vec<usize> {
@@ -69,8 +91,8 @@ fn measure(
 ) -> (Duration, Duration, usize) {
     let claims: Vec<Claim> = (1..=total as u128).map(synthetic).collect();
     let times = ingest(&claims, sessions, batch, shards, false, false);
-    let early = times[times.len() / 10];
-    let late = times[times.len() * 9 / 10];
+    let early = median_band(&times, 1, 10);
+    let late = median_band(&times, 9, 10);
     (early, late, claims.len())
 }
 
@@ -132,7 +154,10 @@ fn ingest(
         times.push(started.elapsed());
     }
     if env::var("SKIP_SEALED").ok().as_deref() != Some("1") && places {
-        let _ = db.presence(NodeId::from_raw(1), &infinite_db::SealedCut::at_ceiling(RevisionId::legacy(1)));
+        let _ = db.presence(
+            NodeId::from_raw(1),
+            &infinite_db::SealedCut::at_ceiling(RevisionId::legacy(1)),
+        );
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(handle) = reader_thread {
@@ -150,9 +175,13 @@ fn synthetic(id: u128) -> Claim {
     )
     .with_directionality(Directionality::Directed)
     .with_endpoints(vec![
-        Endpoint::new(Role::new("self"), NodeId::from_raw(splitmix(id))).with_polarity(Polarity::Tail),
-        Endpoint::new(Role::new("ref"), NodeId::from_raw(splitmix(id.wrapping_add(1))))
-            .with_polarity(Polarity::Head),
+        Endpoint::new(Role::new("self"), NodeId::from_raw(splitmix(id)))
+            .with_polarity(Polarity::Tail),
+        Endpoint::new(
+            Role::new("ref"),
+            NodeId::from_raw(splitmix(id.wrapping_add(1))),
+        )
+        .with_polarity(Polarity::Head),
     ])
     .with_payload(format!("#{id}").into_bytes())
 }
@@ -204,9 +233,8 @@ fn parse_step(text: &str, limit: usize, places: bool) -> Vec<Claim> {
         let kind = std::str::from_utf8(&bytes[type_start..index]).unwrap_or("entity");
         let args = take_args(bytes, &mut index);
         let id = NodeId::from_raw(splitmix(step as u128));
-        let mut endpoints = vec![
-            Endpoint::new(Role::new("self"), id).with_polarity(Polarity::Tail),
-        ];
+        let mut endpoints =
+            vec![Endpoint::new(Role::new("self"), id).with_polarity(Polarity::Tail)];
         for reference in step_refs(&args) {
             endpoints.push(
                 Endpoint::new(Role::new("ref"), NodeId::from_raw(splitmix(reference)))
@@ -214,9 +242,7 @@ fn parse_step(text: &str, limit: usize, places: bool) -> Vec<Claim> {
             );
         }
         if endpoints.len() == 1 {
-            endpoints.push(
-                Endpoint::new(Role::new("ref"), id).with_polarity(Polarity::Head),
-            );
+            endpoints.push(Endpoint::new(Role::new("ref"), id).with_polarity(Polarity::Head));
         }
         let point = if places && kind == "IfcCartesianPoint" {
             point_key(&args)
@@ -295,7 +321,9 @@ fn step_refs(args: &str) -> Vec<u128> {
             while index < bytes.len() && bytes[index].is_ascii_digit() {
                 index += 1;
             }
-            if let Ok(value) = std::str::from_utf8(&bytes[start..index]).unwrap_or("").parse::<u128>()
+            if let Ok(value) = std::str::from_utf8(&bytes[start..index])
+                .unwrap_or("")
+                .parse::<u128>()
             {
                 refs.push(value);
             }
@@ -327,7 +355,10 @@ fn point_key(args: &str) -> Option<VectorKey> {
         .take(3)
         .map(|value| {
             let bits = (value.clamp(0.0, 1.0) * 65535.0) as u16;
-            let flags: Vec<bool> = (0..16).rev().map(|shift| (bits >> shift) & 1 == 1).collect();
+            let flags: Vec<bool> = (0..16)
+                .rev()
+                .map(|shift| (bits >> shift) & 1 == 1)
+                .collect();
             Lane::from_bools(&flags, true)
         })
         .collect();
@@ -346,8 +377,11 @@ fn place_claim(id: u128, key: VectorKey) -> Claim {
     .with_directionality(Directionality::Directed)
     .with_endpoints(vec![
         Endpoint::new(Role::new("container"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
-        Endpoint::new(Role::new("child"), NodeId::from_raw(splitmix(id.wrapping_add(9))))
-            .with_polarity(Polarity::Head),
+        Endpoint::new(
+            Role::new("child"),
+            NodeId::from_raw(splitmix(id.wrapping_add(9))),
+        )
+        .with_polarity(Polarity::Head),
     ])
     .with_payload(payload)
 }

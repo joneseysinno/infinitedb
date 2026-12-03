@@ -75,6 +75,8 @@ pub fn seal_vector(
     loop {
         let lagging = lagging_sessions(db, wanted);
         if lagging.is_empty() {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            db.indexes.wait_caught_up_for(remaining)?;
             return Ok(SealedCut {
                 vector: wanted.clone(),
                 ceiling: None,

@@ -84,6 +84,7 @@ fn seed() -> (tempfile::TempDir, Database) {
     db.import_claims(&session, claims).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.wait_indexes().unwrap();
     (dir, db)
 }
 
