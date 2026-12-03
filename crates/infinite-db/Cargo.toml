@@ -46,3 +46,7 @@ required-features = ["server"]
 [[example]]
 name = "flow_vector_reader"
 required-features = ["reader-sdk"]
+
+[[bench]]
+name = "ifc_ingest"
+harness = false

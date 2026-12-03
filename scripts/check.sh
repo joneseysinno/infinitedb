@@ -65,3 +65,32 @@ done < <(awk -F'|' '
 if [[ "$missing" -ne 0 ]]; then
   exit 1
 fi
+
+# A core spec row whose body is a single function call is an alias, not a test.
+python - <<'PY'
+import re
+from pathlib import Path
+root = Path("crates/infinite-db/tests/spec")
+call = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\([^;]*\);\s*$")
+bad = []
+for path in root.rglob("*.rs"):
+    text = path.read_text(encoding="utf-8")
+    for match in re.finditer(r"#\[test\]\s*fn\s+([A-Za-z0-9_]+)\s*\(\s*\)\s*\{", text):
+        start = match.end()
+        depth = 1
+        i = start
+        while i < len(text) and depth:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        body = text[start:i-1].strip()
+        if call.match(body):
+            bad.append(f"{path}:{match.group(1)}")
+if bad:
+    print("spec test body is a single call:", file=__import__("sys").stderr)
+    print("\n".join(bad), file=__import__("sys").stderr)
+    raise SystemExit(1)
+print("spec tests have no single-call bodies")
+PY

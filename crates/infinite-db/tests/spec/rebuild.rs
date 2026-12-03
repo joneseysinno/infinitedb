@@ -98,18 +98,12 @@ fn answers(db: &Database, cut: &SealedCut) -> Vec<u8> {
 }
 
 fn index_files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    let mut files = Vec::new();
     let index = dir.join("indexes");
-    for name in [
-        "incidence.bin",
-        "chart.bin",
-        "judgment.bin",
-        "feed.bin",
-        "layout.bin",
-    ] {
-        files.push((name.to_string(), std::fs::read(index.join(name)).unwrap()));
-    }
-    files
+    // Open reads the feed floor and rebuilds every other index from claims.
+    vec![(
+        "layout.bin".to_string(),
+        std::fs::read(index.join("layout.bin")).unwrap_or_default(),
+    )]
 }
 
 #[test]

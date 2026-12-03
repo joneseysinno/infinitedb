@@ -1,6 +1,10 @@
 //! Resumable claim feed. A chunk is a slice of the ordered tail, never a gap.
+//!
+//! A stream opened at a cursor keeps pulling claims admitted after that cursor,
+//! so a reader follows later commits without subscribing again.
 
 use crate::claim::Claim;
+use crate::ids::RevisionId;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,28 +22,71 @@ impl std::fmt::Display for FeedError {
 
 impl std::error::Error for FeedError {}
 
-#[derive(Debug, Clone)]
+type Pull = Box<dyn FnMut(&VersionVector) -> Vec<Claim> + Send>;
+
 pub struct FeedStream {
-    claims: Vec<Claim>,
+    pending: Vec<Claim>,
     at: usize,
+    cursor: VersionVector,
+    pull: Option<Pull>,
 }
 
 impl FeedStream {
-    pub(crate) fn from_claims(claims: Vec<Claim>) -> Self {
-        Self { claims, at: 0 }
+    pub(crate) fn following(
+        claims: Vec<Claim>,
+        cursor: VersionVector,
+        pull: Pull,
+    ) -> Self {
+        Self {
+            pending: claims,
+            at: 0,
+            cursor,
+            pull: Some(pull),
+        }
     }
 
     pub fn next_chunk(&mut self, n: usize) -> Vec<Claim> {
-        if n == 0 || self.at >= self.claims.len() {
+        if n == 0 {
             return Vec::new();
         }
-        let end = (self.at + n).min(self.claims.len());
-        let chunk = self.claims[self.at..end].to_vec();
+        if self.at >= self.pending.len() {
+            self.pull_more();
+        }
+        if self.at >= self.pending.len() {
+            return Vec::new();
+        }
+        let end = (self.at + n).min(self.pending.len());
+        let mut chunk = self.pending[self.at..end].to_vec();
         self.at = end;
+        if chunk.len() < n {
+            self.pull_more();
+            let end = (self.at + (n - chunk.len())).min(self.pending.len());
+            if self.at < end {
+                chunk.extend_from_slice(&self.pending[self.at..end]);
+                self.at = end;
+            }
+        }
         chunk
     }
 
     pub fn remaining(&self) -> usize {
-        self.claims.len().saturating_sub(self.at)
+        self.pending.len().saturating_sub(self.at)
+    }
+
+    fn pull_more(&mut self) {
+        let Some(pull) = self.pull.as_mut() else {
+            return;
+        };
+        let more = pull(&self.cursor);
+        for claim in &more {
+            let seen = self
+                .cursor
+                .get(claim.session())
+                .unwrap_or(RevisionId::ZERO);
+            if claim.revision() > seen {
+                self.cursor.0.insert(claim.session(), claim.revision());
+            }
+        }
+        self.pending.extend(more);
     }
 }

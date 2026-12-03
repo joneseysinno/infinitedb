@@ -13,18 +13,25 @@ pub struct IncidenceRow {
     pub polarity: Polarity,
     pub space: SpaceId,
     pub revision: RevisionId,
+    pub session: crate::hlc::SessionId,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
     by_node: BTreeMap<NodeId, Vec<IncidenceRow>>,
+    /// Claim → nodes that hold one of its rows. Removal touches those nodes only.
+    by_claim: BTreeMap<NodeId, Vec<NodeId>>,
+    /// Every admitted revision, oldest first. Live queries keep the latest.
+    revisions: BTreeMap<NodeId, Vec<(RevisionId, crate::hlc::SessionId, bool)>>,
 }
 
 impl IncidenceIndex {
     pub fn from_claims(claims: &[Claim]) -> Self {
         let mut index = Self::default();
-        for claim in latest_live(claims) {
-            index.insert_claim(claim);
+        let mut ordered: Vec<&Claim> = claims.iter().collect();
+        ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
+        for claim in ordered {
+            index.admit_one(claim);
         }
         index
     }
@@ -34,10 +41,42 @@ impl IncidenceIndex {
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
-        self.remove_claim(claim.id());
+        self.revisions.entry(claim.id()).or_default().push((
+            claim.revision(),
+            claim.session(),
+            claim.tombstone(),
+        ));
         if !claim.tombstone() {
             self.insert_claim(claim);
         }
+    }
+
+    /// Rows visible at `cut`. The latest admitted revision of each claim wins,
+    /// including a tombstone, so a past cut still sees the revision it admits.
+    pub fn incident_at(
+        &self,
+        node: NodeId,
+        polarity: Option<Polarity>,
+        admits: impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
+    ) -> Vec<IncidenceRow> {
+        let Some(rows) = self.by_node.get(&node) else {
+            return Vec::new();
+        };
+        let mut chosen: BTreeMap<NodeId, RevisionId> = BTreeMap::new();
+        for row in rows {
+            if chosen.contains_key(&row.claim) {
+                continue;
+            }
+            let Some(visible) = self.latest_admitted(row.claim, &admits) else {
+                continue;
+            };
+            chosen.insert(row.claim, visible);
+        }
+        rows.iter()
+            .filter(|row| chosen.get(&row.claim) == Some(&row.revision))
+            .filter(|row| polarity.is_none_or(|want| row.polarity == want))
+            .cloned()
+            .collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &IncidenceRow> {
@@ -49,6 +88,7 @@ impl IncidenceIndex {
             .get(&node)
             .into_iter()
             .flatten()
+            .filter(|row| self.latest_live(row.claim) == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .cloned()
             .collect()
@@ -60,43 +100,57 @@ impl IncidenceIndex {
 
     fn insert_claim(&mut self, claim: &Claim) {
         for endpoint in claim.endpoints() {
-            self.by_node
-                .entry(endpoint.node())
-                .or_default()
-                .push(IncidenceRow {
-                    node: endpoint.node(),
+                let node = endpoint.node();
+                self.by_node.entry(node).or_default().push(IncidenceRow {
+                    node,
                     claim: claim.id(),
                     polarity: endpoint.polarity(),
                     space: claim.scope(),
                     revision: claim.revision(),
+                    session: claim.session(),
                 });
-        }
-    }
-
-    fn remove_claim(&mut self, id: NodeId) {
-        for rows in self.by_node.values_mut() {
-            rows.retain(|row| row.claim != id);
-        }
-        self.by_node.retain(|_, rows| !rows.is_empty());
-    }
-}
-
-fn latest_live(claims: &[Claim]) -> Vec<&Claim> {
-    let mut latest: BTreeMap<NodeId, &Claim> = BTreeMap::new();
-    for claim in claims {
-        latest
-            .entry(claim.id())
-            .and_modify(|current| {
-                if claim.revision() > current.revision() {
-                    *current = claim;
+                let nodes = self.by_claim.entry(claim.id()).or_default();
+                if !nodes.contains(&node) {
+                    nodes.push(node);
                 }
-            })
-            .or_insert(claim);
+        }
     }
-    latest
-        .into_values()
-        .filter(|claim| !claim.tombstone())
-        .collect()
+
+    fn latest_live(&self, id: NodeId) -> Option<RevisionId> {
+        let (revision, _session, tombstone) = self.revisions.get(&id)?.last()?;
+        if *tombstone { None } else { Some(*revision) }
+    }
+
+    fn latest_admitted(
+        &self,
+        id: NodeId,
+        admits: &impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
+    ) -> Option<RevisionId> {
+        let (revision, _session, tombstone) = self
+            .revisions
+            .get(&id)?
+            .iter()
+            .rev()
+            .find(|(revision, session, _)| admits(*session, *revision))?;
+        if *tombstone { None } else { Some(*revision) }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn remove_claim(&mut self, id: NodeId) {
+        let Some(nodes) = self.by_claim.remove(&id) else {
+            return;
+        };
+        for node in nodes {
+            let Some(rows) = self.by_node.get_mut(&node) else {
+                continue;
+            };
+            rows.retain(|row| row.claim != id);
+            if rows.is_empty() {
+                self.by_node.remove(&node);
+            }
+        }
+        self.revisions.remove(&id);
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +190,33 @@ mod tests {
         assert_eq!(index.count(hub, Some(Polarity::Tail)), 80);
         assert_eq!(index.count(hub, Some(Polarity::Head)), 40);
         assert_eq!(index.incident(hub, Some(Polarity::Tail)).len(), 80);
+    }
+
+    #[test]
+    fn removal_touches_only_the_claim_s_nodes() {
+        let mut index = IncidenceIndex::from_claims(&[directed(1, 2, 3), directed(4, 5, 6)]);
+        index.remove_claim(NodeId::from_raw(1));
+        assert_eq!(index.count(NodeId::from_raw(2), None), 0);
+        assert_eq!(index.count(NodeId::from_raw(5), None), 1);
+    }
+
+    #[test]
+    fn a_past_cut_still_sees_the_revision_it_admits() {
+        let live = directed(1, 2, 3);
+        let dead = live
+            .clone()
+            .at_revision(RevisionId::legacy(2))
+            .with_tombstone(true);
+        let index = IncidenceIndex::from_claims(&[live, dead]);
+        let rows = index.incident_at(NodeId::from_raw(2), None, |_session, revision| {
+            revision <= RevisionId::legacy(1)
+        });
+        assert_eq!(rows.len(), 1);
+        assert!(
+            index
+                .incident_at(NodeId::from_raw(2), None, |_session, _revision| true)
+                .is_empty()
+        );
     }
 
     #[test]

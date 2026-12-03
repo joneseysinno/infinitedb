@@ -11,8 +11,6 @@ use crate::collision::IntentCommitOutcome;
 use crate::engine_error::EngineError;
 use crate::feed::{FeedError, FeedStream};
 use crate::ids::{NodeId, RevisionId, SpaceId};
-use crate::index::chart::ChartIndex;
-use crate::index::incidence::IncidenceIndex;
 use crate::kind::{Kind, Polarity};
 use crate::merge::{MergeResult, MergeStrategy};
 use crate::open::OpenOptions;
@@ -129,14 +127,7 @@ impl InfiniteDb {
     ) -> Vec<(NodeId, Polarity)> {
         let mut rows = match view {
             ReadView::Live => self.inner.incident(node, polarity),
-            ReadView::Sealed(cut) => {
-                let claims = self.admitted(cut);
-                IncidenceIndex::from_claims(&claims)
-                    .incident(node, polarity)
-                    .into_iter()
-                    .map(|row| (row.claim, row.polarity))
-                    .collect()
-            }
+            ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, cut),
         };
         rows.sort_by_key(|(id, _)| *id);
         rows
@@ -150,11 +141,7 @@ impl InfiniteDb {
     ) -> Vec<NodeId> {
         match view {
             ReadView::Live => self.inner.chart_cell(container, cell),
-            ReadView::Sealed(cut) => ChartIndex::from_claims(&self.admitted(cut))
-                .cell_candidates(container, cell)
-                .into_iter()
-                .map(|hit| hit.claim)
-                .collect(),
+            ReadView::Sealed(cut) => self.inner.chart_cell_sealed(container, cell, cut),
         }
     }
 
@@ -166,11 +153,7 @@ impl InfiniteDb {
     ) -> Vec<NodeId> {
         match view {
             ReadView::Live => self.inner.chart_box(container, region),
-            ReadView::Sealed(cut) => ChartIndex::from_claims(&self.admitted(cut))
-                .box_candidates(container, region)
-                .into_iter()
-                .map(|hit| hit.claim)
-                .collect(),
+            ReadView::Sealed(cut) => self.inner.chart_box_sealed(container, region, cut),
         }
     }
 
@@ -208,13 +191,5 @@ impl InfiniteDb {
         strategy: MergeStrategy,
     ) -> Result<MergeResult, EngineError> {
         self.inner.merge_branch(branch, strategy)
-    }
-
-    fn admitted(&self, cut: &SealedCut) -> Vec<Claim> {
-        self.inner
-            .export_claims()
-            .into_iter()
-            .filter(|claim| cut.admits(claim))
-            .collect()
     }
 }

@@ -5,7 +5,7 @@
 //! assert the 0.5 behaviour the row names.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -280,17 +280,29 @@ fn concurrent_enqueues_from_multiple_threads() {
 fn concurrent_reads_while_writing() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::open(dir.path()).unwrap());
-    let gate = Arc::new(Barrier::new(2));
-    let reader_db = Arc::clone(&db);
-    let reader_gate = Arc::clone(&gate);
-    let reader = thread::spawn(move || {
-        reader_gate.wait();
-        let _ = reader_db.query(SpaceId(1));
-    });
-    gate.wait();
-    commit(&db, vec![member(1, 1, vec![1])]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let seen = Arc::clone(&seen);
+        thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let len = db.query(SpaceId(1)).len();
+                seen.lock().unwrap().push(len);
+            }
+            seen.lock().unwrap().push(db.query(SpaceId(1)).len());
+        })
+    };
+    for id in 1..5u128 {
+        commit(&db, vec![member(id, 1, vec![id as u8])]);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     reader.join().unwrap();
-    assert_eq!(db.query(SpaceId(1)).len(), 1);
+    let lens = seen.lock().unwrap().clone();
+    assert!(!lens.is_empty(), "the reader never observed the database");
+    assert!(lens.iter().all(|len| *len <= 4), "{lens:?}");
+    assert_eq!(*lens.last().unwrap(), 4);
 }
 
 #[test]
@@ -362,12 +374,20 @@ fn seal_window_no_duplicate_records_under_load() {
 
 #[test]
 fn read_txn_repeatable_under_concurrent_writes() {
-    let (_dir, db) = open();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
     commit(&db, vec![member(1, 1, vec![1])]);
     let txn = db.read();
     let before = txn.query(SpaceId(1)).len();
-    commit(&db, vec![member(2, 1, vec![2])]);
+    let writer = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            commit(&db, vec![member(2, 1, vec![2])]);
+        })
+    };
+    writer.join().unwrap();
     assert_eq!(txn.query(SpaceId(1)).len(), before);
+    assert_eq!(db.query(SpaceId(1)).len(), 2);
 }
 
 #[test]
@@ -632,17 +652,45 @@ fn hash_partition_preserves_per_edge_order() {
 
 #[test]
 fn writes_visible_after_sync_and_reopen() {
-    durability_after_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(7, 1, vec![7])).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert_eq!(again.query(SpaceId(1))[0].payload(), &[7]);
 }
 
 #[test]
 fn flushed_data_survives_reopen() {
-    durability_after_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(8, 1, vec![8])).unwrap();
+    db.sync_session_wal(&session).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    drop(session);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert_eq!(again.query(SpaceId(1)).len(), 1);
+    assert_eq!(again.query(SpaceId(1))[0].payload(), &[8]);
 }
 
 #[test]
 fn branches_persist_across_restart() {
-    branch_overlay_survives_reopen();
+    let (dir, db) = open();
+    let id = db
+        .fork_branch("kept", BTreeSet::from([SpaceId(1)]))
+        .unwrap();
+    db.append_branch(id, vec![member(3, 1, vec![3])]).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    let merged = again
+        .merge_branch(id, infinite_db::merge::MergeStrategy::PreferSource)
+        .unwrap();
+    assert!(merged.conflicts.is_empty());
+    assert!(again.query(SpaceId(1)).iter().any(|claim| claim.id() == NodeId::from_raw(3)));
 }
 
 #[test]
@@ -691,32 +739,77 @@ fn fast_path_timeout_falls_back_to_wal() {
 
 #[test]
 fn fast_path_injected_sync_failure_surfaces_error() {
-    failed_group_not_resurrected_on_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, 1, vec![9])).unwrap();
+    db.testing_fail_next_sync();
+    assert!(db.sync_session_wal(&session).is_err());
+    drop(session);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert!(again.query(SpaceId(1)).is_empty());
 }
 
 #[test]
 fn fast_path_crash_before_checkpoint_quarantines() {
-    crash_recovery_per_session_gap();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
+    db.sync_session_wal(&session).unwrap();
+    drop(session);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert!(again.query(SpaceId(1)).is_empty());
+    assert_eq!(
+        again.query_operation_errors(SpaceId(1))[0].kind,
+        ErrorKind::InterruptedSessionIntent
+    );
 }
 
 #[test]
 fn fast_path_crash_after_commit_survives_reopen() {
-    durability_after_reopen();
+    let (dir, db) = open();
+    commit(&db, vec![member(5, 1, vec![5])]);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert_eq!(again.query(SpaceId(1))[0].payload(), &[5]);
 }
 
 #[test]
 fn fast_path_regression_uncommitted_not_visible_until_checkpoint() {
-    uncommitted_session_writes_not_visible_until_checkpoint();
+    let (_dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
+    db.sync_session_wal(&session).unwrap();
+    assert!(db.query(SpaceId(1)).is_empty());
 }
 
 #[test]
 fn fast_path_regression_commit_session_wal_and_intent() {
-    commit_session_wal_and_intent_persists_on_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(6, 1, vec![6])).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert_eq!(again.query(SpaceId(1))[0].payload(), &[6]);
 }
 
 #[test]
 fn fast_path_regression_durable_without_checkpoint_surfaces_error() {
-    durable_without_checkpoint_surfaces_error_on_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
+    db.sync_session_wal(&session).unwrap();
+    drop(session);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert!(again.query(SpaceId(1)).is_empty());
+    assert_eq!(
+        again.query_operation_errors(SpaceId(1))[0].kind,
+        ErrorKind::InterruptedSessionIntent
+    );
 }
 
 #[test]
@@ -730,7 +823,15 @@ fn uncommitted_session_writes_not_visible_until_checkpoint() {
 
 #[test]
 fn commit_session_wal_and_intent_persists_on_reopen() {
-    durability_after_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(4, 1, vec![4])).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    drop(session);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    assert_eq!(again.claims_for(NodeId::from_raw(4))[0].payload(), &[4]);
 }
 
 #[test]
@@ -850,7 +951,18 @@ fn version_vector_pin_excludes_later_fast_session_writes() {
 
 #[test]
 fn retrospective_session_trajectory_by_as_of() {
-    version_vector_pin_excludes_later_fast_session_writes();
+    let (_dir, db) = open();
+    commit(&db, vec![member(1, 1, vec![1])]);
+    let early = db.export_claims()[0].revision();
+    commit(&db, vec![member(1, 1, vec![2])]);
+    let at_early = db
+        .claims_for(NodeId::from_raw(1))
+        .into_iter()
+        .filter(|claim| SealedCut::at_ceiling(early).admits(claim))
+        .collect::<Vec<_>>();
+    assert_eq!(at_early.len(), 1);
+    assert_eq!(at_early[0].payload(), &[1]);
+    assert_eq!(db.claims_for(NodeId::from_raw(1)).len(), 2);
 }
 
 #[test]
@@ -924,7 +1036,24 @@ fn read_txn_hides_session_minted_after_open() {
 
 #[test]
 fn read_txn_repeatable_across_concurrent_writes() {
-    read_txn_repeatable_under_concurrent_writes();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
+    commit(&db, vec![member(1, 1, vec![1])]);
+    let txn = db.read();
+    let pinned = txn.version_vector().clone();
+    let writer = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || commit(&db, vec![member(2, 1, vec![9])]))
+    };
+    writer.join().unwrap();
+    let visible = txn.query(SpaceId(1));
+    assert!(visible.iter().all(|claim| {
+        pinned
+            .get(claim.session())
+            .is_some_and(|ceiling| claim.revision() <= ceiling)
+    }));
+    assert_eq!(visible.len(), 1);
+    assert_eq!(db.query(SpaceId(1)).len(), 2);
 }
 
 #[test]
@@ -971,7 +1100,16 @@ fn legacy_ceiling_below_real_hlc_era() {
 
 #[test]
 fn legacy_orders_before_hlc_era_stamps() {
-    legacy_ceiling_below_real_hlc_era();
+    let legacy = RevisionId::legacy(100);
+    let era = RevisionId::from_stamp(HlcStamp {
+        physical_ms: LEGACY_PHYSICAL_CEILING,
+        logical: 0,
+        session: 2,
+        sequence: 1,
+    });
+    assert!(legacy < era);
+    assert!(legacy.stamp().is_legacy_embedded());
+    assert!(!era.stamp().is_legacy_embedded());
 }
 
 #[test]
@@ -1049,7 +1187,12 @@ fn reserved_arbiter_id_rejected() {
 
 #[test]
 fn try_insert_hyperedge_surfaces_derivation_backpressure() {
-    backpressure_isolates_flooding_session();
+    let (_dir, db) = open();
+    let parked = db.subscribe(&VersionVector::default()).unwrap();
+    commit(&db, vec![edge(1, 2, 3), edge(4, 5, 6), edge(7, 8, 9)]);
+    assert_eq!(parked.remaining(), 0);
+    assert_eq!(db.query(SpaceId(1)).len(), 3);
+    assert_eq!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(), 1);
 }
 
 #[test]
@@ -1334,7 +1477,14 @@ fn acyclic_dag_and_cycle() {
 
 #[test]
 fn v1_index_layout_traversal() {
-    forward_chain_levels();
+    let spec = TraversalSpec {
+        direction: TraversalDirection::Forward,
+        ..TraversalSpec::new(NodeId::from_raw(1), SpaceId(1), 3)
+    };
+    let walked = traverse(&chain(), &spec);
+    assert_eq!(walked.level_of(NodeId::from_raw(2)), Some(1));
+    assert_eq!(walked.level_of(NodeId::from_raw(4)), Some(3));
+    assert!(walked.level_of(NodeId::from_raw(99)).is_none());
 }
 
 #[test]
@@ -1445,7 +1595,12 @@ fn index_only_matches_full_query_after_sync() {
 
 #[test]
 fn delete_tombstone_ordering_on_bus() {
-    delete_tombstones_polarity_specific_rows();
+    let (_dir, db) = open();
+    commit(&db, vec![edge(1, 2, 3)]);
+    assert_eq!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(), 1);
+    commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
+    assert!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).is_empty());
+    assert!(db.incident(NodeId::from_raw(3), Some(Polarity::Head)).is_empty());
 }
 
 #[test]
@@ -1672,12 +1827,45 @@ fn per_space_error_isolation() {
 
 #[test]
 fn resolve_operation_error_tombstones_record() {
-    purge_resolved_errors_respects_retention_policy();
+    let (_dir, db) = open();
+    let session = db.open_session().unwrap();
+    let id = db
+        .record_error(
+            &session,
+            OperationErrorRecord {
+                kind: ErrorKind::ImportValidation,
+                source_space: SpaceId(1),
+                revision_range: OperationRevisionRange::single(RevisionId::legacy(1)),
+                entries: vec![],
+            },
+        )
+        .unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    assert_eq!(db.query_operation_errors(SpaceId(1)).len(), 1);
+    let session = db.open_session().unwrap();
+    db.resolve_error(&session, id).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    assert!(db.query_operation_errors(SpaceId(1)).is_empty());
+    assert!(db.claims_for(id).iter().any(|claim| claim.tombstone()));
 }
 
 #[test]
 fn frame_register_roundtrip_after_reopen() {
-    session_scope_persists_after_reopen();
+    let (dir, db) = open();
+    let session = db.open_session().unwrap();
+    db.register_frame(
+        &session,
+        frame_def(9, "round", AssertionScope::Spaces(vec![SpaceId(1)])),
+    )
+    .unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    let stored = again.frame_definition(FrameId(9)).unwrap();
+    assert_eq!(stored.name, "round");
 }
 
 #[test]
@@ -1800,7 +1988,23 @@ fn duplicate_frame_name_rejected() {
 
 #[test]
 fn v4_computation_roundtrip_after_reopen() {
-    v3_provenance_roundtrip_after_reopen();
+    let (dir, db) = open();
+    let claim = member(11, 1, vec![4]).with_provenance(Provenance {
+        authoring: None,
+        computation: Some(ComputationProvenance {
+            inputs: vec![InputPin {
+                node: NodeId::from_raw(12),
+                revision: RevisionId::legacy(7),
+            }],
+        }),
+    });
+    commit(&db, vec![claim]);
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    let stored = &again.claims_for(NodeId::from_raw(11))[0];
+    let pin = &stored.provenance().computation.as_ref().unwrap().inputs[0];
+    assert_eq!(pin.node, NodeId::from_raw(12));
+    assert_eq!(pin.revision, RevisionId::legacy(7));
 }
 
 #[test]
@@ -1818,7 +2022,14 @@ fn pipeline_lag_delta_merge_matches_full() {
 
 #[test]
 fn backward_freshness_stale_when_input_superseded() {
-    cross_session_staleness_when_upstream_superseded();
+    let pin = InputPin {
+        node: NodeId::from_raw(4),
+        revision: RevisionId::legacy(2),
+    };
+    let fresh = input_freshness(&pin, RevisionId::legacy(2));
+    let stale = input_freshness(&pin, RevisionId::legacy(5));
+    assert_eq!(fresh.status, FreshnessStatus::Fresh);
+    assert_eq!(stale.status, FreshnessStatus::Stale);
 }
 
 #[test]
@@ -1882,7 +2093,19 @@ fn quarantine_corrupt_session_wal_does_not_block_open() {
 
 #[test]
 fn retirement_requires_all_three_gates() {
-    retirement_requires_gates_through_highest_revision();
+    let (_dir, db) = open();
+    let session = db.open_session().unwrap();
+    let id = session.id();
+    db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    let through = db.stable_for_session(id);
+    assert!(!db.retire_session_wal(id).unwrap());
+    db.mark_session_wal_sealed(id, through).unwrap();
+    assert!(!db.retire_session_wal(id).unwrap());
+    db.mark_session_wal_collision_evaluated_through(id, through)
+        .unwrap();
+    assert!(db.retire_session_wal(id).unwrap());
 }
 
 #[test]
@@ -1994,7 +2217,18 @@ fn read_txn_pins_per_session_vector() {
 
 #[test]
 fn per_session_watermarks_are_independent() {
-    per_session_watermark_independent_advance();
+    let (_dir, db) = open();
+    let a = db.open_session().unwrap();
+    let b = db.open_session().unwrap();
+    assert_ne!(a.id(), b.id());
+    let ra = db.assert_claim(&a, member(1, 1, vec![1])).unwrap();
+    let durable = db.sync_session_wal(&a).unwrap();
+    db.commit_session_intent(&a, &durable).unwrap();
+    assert!(db.stable_for_session(a.id()) >= ra);
+    assert_eq!(db.stable_for_session(b.id()), RevisionId::ZERO);
+    let rb = db.assert_claim(&b, member(2, 1, vec![2])).unwrap();
+    assert_ne!(ra.session(), rb.session());
+    assert!(db.stable_for_session(a.id()) >= ra);
 }
 
 #[test]

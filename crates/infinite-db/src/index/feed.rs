@@ -49,6 +49,11 @@ impl FeedIndex {
             .iter()
             .map(|(session, rev)| (session.0, *rev))
             .collect();
+        self.entries.retain(|(session, revision), _| {
+            self.floor
+                .get(session)
+                .is_none_or(|floor| revision > floor)
+        });
     }
 
     pub fn floor_vector(&self) -> VersionVector {
@@ -77,5 +82,15 @@ impl FeedIndex {
             }
         }
         Ok(out)
+    }
+
+    /// Claims the cut admits, in feed order. This is the stored feed, not a
+    /// second copy rebuilt from every shard.
+    pub fn admitted(&self, admits: impl Fn(&Claim) -> bool) -> Vec<Claim> {
+        self.entries
+            .values()
+            .map(|entry| entry.claim.clone())
+            .filter(|claim| admits(claim))
+            .collect()
     }
 }

@@ -68,8 +68,11 @@ impl ShardState {
     }
 
     pub fn push_all(&mut self, claims: Vec<Claim>) {
-        self.tail.extend(claims);
-        self.publish();
+        if claims.is_empty() {
+            return;
+        }
+        self.tail.extend(claims.clone());
+        self.view.append_segment(claims);
     }
 
     pub fn should_seal(&self) -> bool {
@@ -104,7 +107,7 @@ impl ShardState {
     }
 
     fn publish(&self) {
-        self.view.publish(&self.blocks, &self.tail);
+        self.view.publish_full(&self.blocks, self.tail.claims());
     }
 }
 

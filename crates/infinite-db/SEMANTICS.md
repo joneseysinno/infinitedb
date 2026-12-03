@@ -272,7 +272,9 @@ crate `cargo test --workspace` still builds, and would remove the baseline the
 P2 benches measure. The whole crate was `git mv`'d in P1, and that history is
 intact. Individual transplants into `crates/infinite-db` are copies, edited only
 as the contract allows (type renames, and the fields D-050-16 adds). X5 removed `legacy/`. The frozen 0.4.1 tree, including the criterion harness,
-is branch `0.4.x` at tag `v0.4.1`.
+lives on branch `0.4.x` at tag `v0.4.1`. Both refs are the commit `main` already
+held (`d193986`). They were missing from the remote at review time and are
+published there now. Publishing them does not create a measured 0.4.1 denominator.
 
 ### D-050-16 — Matrix fields on the claim
 
@@ -288,10 +290,14 @@ Everything else in the diagram is unchanged.
 criterion sample was captured on the reference machine, so INV-PARALLEL-SCALING
 cannot be evaluated as a ratio. This release does not claim the ratio passed.
 It is not blocked on a ratio that has no denominator, and it is blocked from
-stating a pass. The 0.4 harness stays on branch `0.4.x` at tag `v0.4.1`.
+stating a pass. Publishing `0.4.x` and `v0.4.1` does not by itself create the
+denominator: both harnesses have to be run on the P2 machine and the 0.4.1
+numbers pasted into the baseline document.
 
-0.5 scenarios (f) and (g) are correctness tests in `tests/scaling.rs`: eight
-sessions placing into one container, and a 1,024-node re-place committed as one
-batch while a reader scans chart candidates. They do not stand in for the
-missing throughput numbers. A later run that pastes 0.4.1 samples into the
-baseline document is what makes the ratio computable.
+The 0.5.0 review (see `INFINITEDB_050_REVIEW.md`) found that D-050-17 had been
+used to waive the gate rather than measure it. That waiver still stands. Scenarios
+(f) and (g) in `tests/scaling.rs` are correctness tests (eight sessions placing
+into one container, and a 1,024-node re-place). `benches/ifc_ingest.rs` and
+`tests/scale_gate.rs` are a different gate: per-commit latency at 90% fill must
+stay within twice the latency at 10% fill, which is the O(N²) check the small
+scenarios could not see. None of those is an INV-PARALLEL-SCALING pass.

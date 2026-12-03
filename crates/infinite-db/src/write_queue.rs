@@ -219,12 +219,16 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
         let (group, barrier) =
             drain_write_group(&rx, cmd, interval, MAX_GROUP_FRAMES, MAX_GROUP_BYTES);
         let mut failed: Option<io::Error> = None;
+        let mut accepted = Vec::with_capacity(group.claims.len());
         for claim in group.claims {
             if let Err(err) = write_claim(&mut file, &claim) {
                 failed = Some(err);
                 break;
             }
-            state.push_all(vec![claim]);
+            accepted.push(claim);
+        }
+        if !accepted.is_empty() {
+            state.push_all(accepted);
         }
         if failed.is_none() && state.should_seal() {
             if let Err(err) = state.seal(&mut file) {

@@ -19,6 +19,9 @@ struct Cell {
     key: VectorKey,
     items: Vec<VectorKey>,
     children: Vec<Cell>,
+    /// The last split could not separate these items. Identical keys must not
+    /// retry that split on every insert.
+    split_failed: bool,
 }
 
 impl Trie {
@@ -29,6 +32,7 @@ impl Trie {
                 key: VectorKey { lanes: Vec::new() },
                 items: Vec::new(),
                 children: Vec::new(),
+                split_failed: false,
             },
         }
     }
@@ -62,24 +66,50 @@ fn empty_like(key: &VectorKey) -> VectorKey {
 
 fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
     if cell.children.is_empty() {
+        let duplicate = cell.split_failed && cell.items.first().is_some_and(|item| item == &key);
         cell.items.push(key);
-        tighten(cell);
-        if cell.items.len() > budget {
-            split(cell, budget);
+        tighten_incremental(cell);
+        if cell.items.len() > budget && !duplicate {
+            cell.split_failed = !split(cell, budget);
         }
         return;
     }
-    if let Some(child) =
-        cell.children.iter_mut().find(|child| {
-            child.key.lanes.iter().zip(key.lanes.iter()).all(|(c, k)| {
-                c.len_bits <= k.len_bits && (0..c.len_bits).all(|i| c.bit(i) == k.bit(i))
-            })
-        })
-    {
+    if let Some(child) = cell.children.iter_mut().find(|child| child_covers(child, &key)) {
         insert_cell(child, key, budget);
     } else {
         cell.items.push(key);
-        tighten(cell);
+        tighten_incremental(cell);
+    }
+}
+
+fn child_covers(child: &Cell, key: &VectorKey) -> bool {
+    child
+        .key
+        .lanes
+        .iter()
+        .zip(key.lanes.iter())
+        .all(|(cell_lane, key_lane)| {
+            cell_lane.len_bits <= key_lane.len_bits
+                && (0..cell_lane.len_bits).all(|i| cell_lane.bit(i) == key_lane.bit(i))
+        })
+}
+
+/// Intersect the cell key with the item just inserted. Equivalent to folding
+/// [`common_prefix`] over every item, without revisiting them.
+fn tighten_incremental(cell: &mut Cell) {
+    let Some(last) = cell.items.last() else {
+        return;
+    };
+    if cell.items.len() == 1 {
+        let mut acc = last.clone();
+        acc.lanes.iter_mut().for_each(|lane| lane.closed = false);
+        cell.key = acc;
+        return;
+    }
+    if let Some(prefix) = common_prefix(&cell.key, last) {
+        cell.key = VectorKey {
+            lanes: prefix.lanes,
+        };
     }
 }
 
@@ -99,9 +129,9 @@ fn tighten(cell: &mut Cell) {
     cell.key = acc;
 }
 
-fn split(cell: &mut Cell, budget: usize) {
+fn split(cell: &mut Cell, budget: usize) -> bool {
     let Some(lane) = widest_lane(cell) else {
-        return;
+        return false;
     };
     let len = cell.key.lanes[lane].len_bits;
     let mut zeros = Vec::new();
@@ -123,21 +153,24 @@ fn split(cell: &mut Cell, budget: usize) {
         cell.items.extend(zeros);
         cell.items.extend(ones);
         tighten(cell);
-        return;
+        return false;
     }
     cell.items = rest;
+    cell.split_failed = false;
     for group in [zeros, ones] {
         let mut child = Cell {
             key: empty_like(&group[0]),
             items: group,
             children: Vec::new(),
+            split_failed: false,
         };
         tighten(&mut child);
-        if child.items.len() > budget {
-            split(&mut child, budget);
+        if child.items.len() > budget && !split(&mut child, budget) {
+            child.split_failed = true;
         }
         cell.children.push(child);
     }
+    true
 }
 
 fn widest_lane(cell: &Cell) -> Option<usize> {
@@ -178,15 +211,50 @@ fn walk(cell: &Cell, out: &mut Vec<(VectorKey, Vec<VectorKey>)>) {
     }
 }
 
+fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
+    #[cfg(feature = "std")]
+    {
+        let lanes_fit = !items.is_empty()
+            && query.lane_count() > 0
+            && items
+                .iter()
+                .all(|item| item.lane_count() == query.lane_count())
+            && query.lanes.iter().all(|lane| lane.len_bits <= 64)
+            && items
+                .iter()
+                .all(|item| item.lanes.iter().all(|lane| lane.len_bits <= 64));
+        if lanes_fit {
+            let mut mask = alloc::vec![true; items.len()];
+            for lane in 0..query.lane_count() {
+                let owned: alloc::vec::Vec<_> =
+                    items.iter().map(|item| item.lanes[lane].clone()).collect();
+                let batch = crate::soa::LaneBatch::from_lanes(&owned);
+                let hit = crate::dispatch::batch_contains(&query.lanes[lane], &batch);
+                for (index, bit) in hit.into_iter().enumerate() {
+                    mask[index] &= bit;
+                }
+            }
+            let mut out = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                if mask[index] || crate::scalar::contains(item, query) {
+                    out.push(item.clone());
+                }
+            }
+            return out;
+        }
+    }
+    items
+        .iter()
+        .filter(|item| prefix_overlap(item, query))
+        .cloned()
+        .collect()
+}
+
 fn collect(cell: &Cell, query: &VectorKey, out: &mut Vec<VectorKey>) {
     if !cell.key.lanes.is_empty() && !prefix_overlap(&cell.key, query) && !cell.items.is_empty() {
         return;
     }
-    for item in &cell.items {
-        if prefix_overlap(item, query) {
-            out.push(item.clone());
-        }
-    }
+    out.extend(matching_items(&cell.items, query));
     for child in &cell.children {
         if child.key.lanes.is_empty() || prefix_overlap(&child.key, query) {
             collect(child, query, out);

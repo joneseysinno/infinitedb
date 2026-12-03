@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ pub struct Database {
     fast_path: TimedFastPathPolicy,
     stats: SessionWriteStats,
     next_snapshot: AtomicU64,
+    fail_sync: Arc<AtomicBool>,
 }
 
 pub struct ReadTxn<'a> {
@@ -73,6 +74,7 @@ impl Database {
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
+        let floor = crate::index::read_floor(&recovered.root);
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),
@@ -85,9 +87,19 @@ impl Database {
             fast_path: recovered.options.fast_path,
             stats: SessionWriteStats::default(),
             next_snapshot: AtomicU64::new(recovered.next_snapshot),
+            fail_sync: Arc::new(AtomicBool::new(false)),
         };
         db.rebuild_indexes()?;
+        if !floor.0.is_empty() {
+            db.set_feed_floor(floor)?;
+        }
         Ok(db)
+    }
+
+    /// Next `sync_session_wal` returns an I/O error. The spec fault-injection
+    /// rows use this; a caller that does not set it sees the real sync.
+    pub fn testing_fail_next_sync(&self) {
+        self.fail_sync.store(true, Ordering::SeqCst);
     }
 
     pub fn occupancy(&self) -> Vec<usize> {
@@ -239,6 +251,11 @@ impl Database {
         // The WAL fsync is the durability boundary either way. While shard
         // blocks do not exist yet, an enabled fast path records a seal and
         // still publishes through this same sync.
+        if self.fail_sync.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Io(std::io::Error::other(
+                "injected sync failure",
+            )));
+        }
         session.sync_wal()?;
         let medium = select_medium(&self.fast_path, self.fast_path.enabled, &self.stats);
         Ok(session.mark_durable(medium))
@@ -254,7 +271,14 @@ impl Database {
             .map_err(EngineError::Intent)?;
         session.append_intent(&checkpoint)?;
         session.sync_wal()?;
-        let collisions = collision::evaluate(&self.all_claims(), &claims);
+        let collisions = collision::evaluate_with(&claims, |id| {
+            let index = shard_index(id, self.shards.len());
+            self.shards[index]
+                .claims_for(id)
+                .into_iter()
+                .map(|claim| (claim.session(), claim.revision()))
+                .collect()
+        });
         let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
         for claim in &claims {
             by_shard
@@ -310,7 +334,6 @@ impl Database {
 
     fn note_indexed(&self, claims: &[Claim]) -> Result<(), EngineError> {
         self.indexes.admit(claims);
-        self.indexes.persist(&self.root)?;
         Ok(())
     }
 

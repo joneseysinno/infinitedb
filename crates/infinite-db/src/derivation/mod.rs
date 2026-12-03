@@ -1,7 +1,8 @@
 //! Closed derivation bus. Subscribers are the storage indexes and nothing else.
 //!
 //! Reader indexes are not on this bus: a slow reader must not stall a writer.
-//! Apply runs inline, in the committing session, over that session's claims.
+//! Apply runs on the single derivation thread, watermarked per session.
+//! The committing session only enqueues. It does not take the bus lock.
 
 pub(crate) mod backpressure;
 pub(crate) mod delta;

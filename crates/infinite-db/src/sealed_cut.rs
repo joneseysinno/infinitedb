@@ -41,12 +41,18 @@ impl SealedCut {
     }
 
     pub fn admits(&self, claim: &Claim) -> bool {
+        self.admits_revision(claim.session(), claim.revision())
+    }
+
+    /// Same rule as [`Self::admits`], for an index row that already stores
+    /// the session and revision.
+    pub fn admits_revision(&self, session: crate::hlc::SessionId, revision: RevisionId) -> bool {
         if let Some(ceiling) = self.ceiling {
-            return claim.revision() <= ceiling;
+            return revision <= ceiling;
         }
         self.vector
-            .get(claim.session())
-            .is_some_and(|ceiling| claim.revision() <= ceiling)
+            .get(session)
+            .is_some_and(|ceiling| revision <= ceiling)
     }
 }
 

@@ -149,9 +149,18 @@ fn the_feed_is_complete_and_a_stalled_stream_does_not_block_a_commit() {
     let mut expected: Vec<_> = db.export_claims();
     expected.sort_by_key(|claim| (claim.session().0, claim.revision(), claim.id()));
     assert_eq!(got, expected);
-    let parked = db.subscribe(&VersionVector::default()).unwrap();
+    let mut parked = db.subscribe(&VersionVector::default()).unwrap();
     commit(&db, vec![place(12, 112, &[true, true])]);
     assert_eq!(parked.remaining(), expected.len());
+    let mut followed = Vec::new();
+    loop {
+        let chunk = parked.next_chunk(8);
+        if chunk.is_empty() {
+            break;
+        }
+        followed.extend(chunk);
+    }
+    assert_eq!(followed.len(), expected.len() + 1);
     assert_eq!(db.export_claims().len(), 3);
 }
 
@@ -253,4 +262,24 @@ fn a_judgment_is_found_by_subject_and_by_the_subjects_place_key() {
     assert_eq!(db.judgments_for(child), vec![NodeId::from_raw(20)]);
     let found = db.judgments_at_key(&key(&[true, false]));
     assert_eq!(found, vec![NodeId::from_raw(20)]);
+}
+
+#[test]
+fn the_feed_floor_is_what_open_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true])]);
+    let claim = db.export_claims().pop().unwrap();
+    let mut floor = VersionVector::default();
+    floor.0.insert(claim.session(), claim.revision());
+    db.set_feed_floor(floor).unwrap();
+    drop(db);
+    let again = Database::open(dir.path()).unwrap();
+    let mut cursor = VersionVector::default();
+    cursor.0.insert(claim.session(), RevisionId::ZERO);
+    assert!(matches!(
+        again.subscribe(&cursor),
+        Err(FeedError::BehindRetention { .. })
+    ));
 }

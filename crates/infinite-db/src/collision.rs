@@ -26,14 +26,26 @@ pub struct IntentCommitOutcome {
 /// Report ids that `incoming` shares with `existing` or with an earlier member
 /// of `incoming`. The first sighting of an id is not a collision.
 pub fn evaluate(existing: &[Claim], incoming: &[Claim]) -> Vec<CollisionEvaluation> {
+    evaluate_with(incoming, |id| {
+        existing
+            .iter()
+            .filter(|claim| claim.id() == id)
+            .map(|claim| (claim.session(), claim.revision()))
+            .collect()
+    })
+}
+
+/// Same report as [`evaluate`], loading prior revisions per id.
+/// Callers pass a shard lookup so a commit does not clone the database.
+pub fn evaluate_with(
+    incoming: &[Claim],
+    mut existing: impl FnMut(NodeId) -> Vec<(SessionId, RevisionId)>,
+) -> Vec<CollisionEvaluation> {
     let mut seen: BTreeMap<NodeId, Vec<(SessionId, RevisionId)>> = BTreeMap::new();
-    for claim in existing {
-        seen.entry(claim.id())
-            .or_default()
-            .push((claim.session(), claim.revision()));
-    }
     let mut out = Vec::new();
     for claim in incoming {
+        seen.entry(claim.id())
+            .or_insert_with(|| existing(claim.id()));
         let prior = seen.get(&claim.id()).cloned().unwrap_or_default();
         if !prior.is_empty() {
             let mut hits = prior;
