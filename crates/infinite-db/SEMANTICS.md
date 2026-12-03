@@ -301,3 +301,38 @@ into one container, and a 1,024-node re-place). `benches/ifc_ingest.rs` and
 `tests/scale_gate.rs` are a different gate: per-commit latency at 90% fill must
 stay within twice the latency at 10% fill, which is the O(N²) check the small
 scenarios could not see. None of those is an INV-PARALLEL-SCALING pass.
+`tests/reader_clone_gate.rs` is the live-reader gate from the 5f5a0f8 retest:
+one reader, caught-up time at most 1.5× the no-reader run, derivation within
+1s of the last commit. `benches/castle_threaded.rs` is that measurement on an
+IFC file. `synthetic:N` runs it without one.
+
+### D-050-18 — Live index reads lag commits
+
+Derivation of incidence, chart, judgment, and the feed runs on one thread.
+`commit` returns when the session WAL and the shard publish are durable. It
+does not wait for that thread.
+
+- `fetch` reads the shards. It does not lag.
+- `incident`, `chart_cell`, `chart_box`, judgment lookup, and `subscribe` on
+  a live view may miss a write whose `commit` has already returned. The same
+  calls on a sealed cut wait until derivation has applied every batch the cut
+  admits. That wait is read-your-writes. The wait returns an error at its
+  deadline instead of an empty answer.
+- Wire `Commit` is the same boundary. A following `Incident` or chart read on
+  that connection can miss the batch. Seal, then pass the cut token. This
+  repository does not contain Bion. A caller that treated 0.4 read-after-Commit
+  as an index guarantee has to seal.
+
+**INV-WRITE-LOCAL, amended.** No write path takes a lock shared with writers
+of unrelated ids. A single bounded `sync_channel` into the one derivation
+thread is allowed. It is not a lock. When derivation falls behind, the bound
+applies backpressure to every writer, including writers of unrelated ids.
+Per-shard derivation queues are not in 0.5.0. `tests/lock_gate.rs` still
+fails a shared lock. It does not scan for channels. This record is the
+exception, not a second allow-list.
+
+### D-050-19 — 0.5.0 ships with X2 and X3 open
+
+X2, the INV-PARALLEL-SCALING ratio, stays waived by D-050-17. X3 (full-dataset
+rebuild, physical independence, and order-cost) has fixture-sized coverage
+only. Both stay open in 0.5.0. The release does not claim either one passed.

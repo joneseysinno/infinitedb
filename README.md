@@ -22,3 +22,6 @@ Replication is 0.5.1. This release does not migrate 0.4 databases.
 
 `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
 are the workspace gate, together with `scripts/check.sh`.
+
+Live index reads are eventually consistent with `commit`. `fetch` is not.
+Seal for read-your-writes.

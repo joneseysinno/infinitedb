@@ -2,8 +2,16 @@
 
 ## 0.5.0
 
-A new core against the storage contract. 0.4.1 stays on branch `0.4.x` at tag
-`v0.4.1`. There is no automatic migration of a 0.4 directory.
+A new core against the storage contract. For an application, 0.5.0 stores and
+serves claims. It does not include the 0.4 place forest, zoom, higraph
+interpretation, or sync. Those stay readers or 0.5.1. crates.io's latest
+`infinite-db` before this release is 0.4.0. Tag `v0.4.1` was not published
+there. 0.4.1 stays on branch `0.4.x` at tag `v0.4.1`. There is no automatic
+migration of a 0.4 directory.
+
+Live index reads (`incident`, chart, judgments, `subscribe`) are eventually
+consistent with `commit`. `fetch` is not. Seal for read-your-writes. See
+D-050-18.
 
 ### Breaking
 

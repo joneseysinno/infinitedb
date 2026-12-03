@@ -1,6 +1,9 @@
 //! INV-WRITE-LOCAL. Eight sessions writing unrelated ids must not record a
 //! shared lock acquisition. Every Mutex, RwLock, and unwrap_lock in `src/`
 //! is either on the allow-list or the test fails.
+//!
+//! The shared derivation channel is the exception in D-050-18. This test
+//! does not scan for channels.
 
 use std::thread;
 

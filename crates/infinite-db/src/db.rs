@@ -117,8 +117,10 @@ impl InfiniteDb {
         Ok(claims)
     }
 
-    /// Claims that name `node`, id-sorted. A sealed view is rebuilt from the
-    /// claims that cut admits, not from the live index.
+    /// Claims that name `node`, id-sorted. A live view reads the index
+    /// snapshot and can lag a commit that has already returned. A sealed
+    /// view waits until derivation has applied that cut, then reads the
+    /// same index. It is not rebuilt by scanning the admitted claims.
     pub fn incident(
         &self,
         node: NodeId,

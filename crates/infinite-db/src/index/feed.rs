@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use imbl::OrdMap;
+
 use crate::claim::Claim;
 use crate::hlc::SessionId;
 use crate::ids::RevisionId;
@@ -22,8 +24,9 @@ pub struct FeedEntry {
 #[derive(Debug, Clone, Default)]
 pub struct FeedIndex {
     /// Per session, revisions in order. A following read ranges one session
-    /// instead of scanning every retained claim.
-    by_session: BTreeMap<u32, BTreeMap<RevisionId, FeedEntry>>,
+    /// instead of scanning every retained claim. The maps share structure, so
+    /// publishing a snapshot does not copy the claims.
+    by_session: OrdMap<u32, OrdMap<RevisionId, FeedEntry>>,
     floor: BTreeMap<u32, RevisionId>,
 }
 
@@ -54,12 +57,23 @@ impl FeedIndex {
             .iter()
             .map(|(session, rev)| (session.0, *rev))
             .collect();
-        self.by_session.retain(|session, revisions| {
-            if let Some(floor) = self.floor.get(session) {
-                revisions.retain(|revision, _| revision > floor);
+        let mut kept = OrdMap::new();
+        for (session, revisions) in &self.by_session {
+            let mut session_kept = OrdMap::new();
+            for (revision, entry) in revisions {
+                let dropped = self
+                    .floor
+                    .get(session)
+                    .is_some_and(|floor_rev| revision <= floor_rev);
+                if !dropped {
+                    session_kept.insert(*revision, entry.clone());
+                }
             }
-            !revisions.is_empty()
-        });
+            if !session_kept.is_empty() {
+                kept.insert(*session, session_kept);
+            }
+        }
+        self.by_session = kept;
     }
 
     pub fn floor_vector(&self) -> VersionVector {
@@ -74,10 +88,10 @@ impl FeedIndex {
     /// `Err` when `cursor` is older than the retention floor. No partial list.
     pub fn after(&self, cursor: &VersionVector) -> Result<Vec<Claim>, VersionVector> {
         for (session, revision) in &cursor.0 {
-            if let Some(floor) = self.floor.get(&session.0)
-                && revision < floor
-            {
-                return Err(self.floor_vector());
+            if let Some(floor) = self.floor.get(&session.0) {
+                if revision < floor {
+                    return Err(self.floor_vector());
+                }
             }
         }
         let mut out = Vec::new();

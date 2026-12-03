@@ -6,9 +6,14 @@
 //! records and every child's key. A query prunes a cell only when that key
 //! does not overlap, which is safe because the key covers the children.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
+
 use crate::key::{Lane, VectorKey};
 use crate::scalar::{common_prefix, prefix_overlap};
 
+/// `Clone` shares the node tree. A later insert or remove copies the path it
+/// changes and leaves the previous tree in place.
 #[derive(Clone, Debug)]
 pub struct Trie {
     budget: usize,
@@ -18,11 +23,19 @@ pub struct Trie {
 #[derive(Clone, Debug)]
 struct Cell {
     key: VectorKey,
-    items: Vec<VectorKey>,
-    children: Vec<Cell>,
+    items: Arc<Vec<VectorKey>>,
+    children: Arc<Vec<Cell>>,
     /// The last split could not separate these items. Identical keys must not
     /// retry that split on every insert.
     split_failed: bool,
+}
+
+fn items_mut(cell: &mut Cell) -> &mut Vec<VectorKey> {
+    Arc::make_mut(&mut cell.items)
+}
+
+fn children_mut(cell: &mut Cell) -> &mut Vec<Cell> {
+    Arc::make_mut(&mut cell.children)
 }
 
 impl Trie {
@@ -31,8 +44,8 @@ impl Trie {
             budget: budget.max(1),
             root: Cell {
                 key: VectorKey { lanes: Vec::new() },
-                items: Vec::new(),
-                children: Vec::new(),
+                items: Arc::new(Vec::new()),
+                children: Arc::new(Vec::new()),
                 split_failed: false,
             },
         }
@@ -72,7 +85,7 @@ fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
     if cell.children.is_empty() {
         let duplicate = cell.split_failed && cell.items.first().is_some_and(|item| item == &key);
         let noted = key.clone();
-        cell.items.push(key);
+        items_mut(cell).push(key);
         note(cell, &noted);
         if cell.items.len() > budget && !duplicate {
             cell.split_failed = !split(cell, budget);
@@ -84,32 +97,40 @@ fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
         .iter()
         .position(|child| child_covers(child, &key))
     {
-        insert_cell(&mut cell.children[index], key, budget);
+        insert_cell(&mut children_mut(cell)[index], key, budget);
         // A child's cover can shrink. Intersect it back into the parent so
         // the parent key still covers that child.
         let child_key = cell.children[index].key.clone();
         note(cell, &child_key);
     } else {
         let noted = key.clone();
-        cell.items.push(key);
+        items_mut(cell).push(key);
         note(cell, &noted);
     }
 }
 
 fn remove_cell(cell: &mut Cell, key: &VectorKey) -> bool {
-    let before = cell.items.len();
-    cell.items.retain(|item| item != key);
-    let mut removed = cell.items.len() != before;
-    if let Some(index) = cell
-        .children
-        .iter()
-        .position(|child| child_covers(child, key))
-    {
-        if remove_cell(&mut cell.children[index], key) {
+    let items = items_mut(cell);
+    let before = items.len();
+    items.retain(|item| item != key);
+    let mut removed = items.len() != before;
+    // A cover widens as keys arrive, so a sibling that does not hold `key`
+    // can be the first child whose cover matches. Visit every match.
+    let mut index = 0;
+    while index < cell.children.len() {
+        if !child_covers(&cell.children[index], key) {
+            index += 1;
+            continue;
+        }
+        if remove_cell(&mut children_mut(cell)[index], key) {
             removed = true;
         }
-        if cell.children[index].items.is_empty() && cell.children[index].children.is_empty() {
-            cell.children.remove(index);
+        let empty =
+            cell.children[index].items.is_empty() && cell.children[index].children.is_empty();
+        if empty {
+            children_mut(cell).remove(index);
+        } else {
+            index += 1;
         }
     }
     if removed {
@@ -159,13 +180,13 @@ fn opened(key: &VectorKey) -> VectorKey {
 /// or a removal, where the cover may need to grow.
 fn cover(cell: &mut Cell) {
     cell.key = VectorKey { lanes: Vec::new() };
-    let items = cell.items.clone();
+    let items = Arc::clone(&cell.items);
     let child_keys: Vec<VectorKey> = cell
         .children
         .iter()
         .map(|child| child.key.clone())
         .collect();
-    for item in &items {
+    for item in items.iter() {
         note(cell, item);
     }
     for key in &child_keys {
@@ -181,7 +202,7 @@ fn split(cell: &mut Cell, budget: usize) -> bool {
     let mut zeros = Vec::new();
     let mut ones = Vec::new();
     let mut rest = Vec::new();
-    for item in cell.items.drain(..) {
+    for item in items_mut(cell).drain(..) {
         if item.lanes[lane].len_bits <= len {
             rest.push(item);
             continue;
@@ -193,33 +214,33 @@ fn split(cell: &mut Cell, budget: usize) -> bool {
         }
     }
     if zeros.is_empty() || ones.is_empty() {
-        cell.items = rest;
-        cell.items.extend(zeros);
-        cell.items.extend(ones);
+        let items = items_mut(cell);
+        *items = rest;
+        items.extend(zeros);
+        items.extend(ones);
         cover(cell);
         return false;
     }
-    cell.items = rest;
+    cell.items = Arc::new(rest);
     cell.split_failed = false;
     for group in [zeros, ones] {
         let mut child = Cell {
             key: empty_like(&group[0]),
-            items: group,
-            children: Vec::new(),
+            items: Arc::new(group),
+            children: Arc::new(Vec::new()),
             split_failed: false,
         };
         cover(&mut child);
         if child.items.len() > budget && !split(&mut child, budget) {
             child.split_failed = true;
         }
-        cell.children.push(child);
+        children_mut(cell).push(child);
     }
     cover(cell);
     true
 }
 
 fn widest_lane(cell: &Cell) -> Option<usize> {
-    let items = &cell.items;
     let lanes = cell.key.lane_count();
     if lanes == 0 {
         return None;
@@ -229,7 +250,7 @@ fn widest_lane(cell: &Cell) -> Option<usize> {
         let len = cell.key.lanes[lane].len_bits;
         let mut zeros = 0;
         let mut ones = 0;
-        for item in items {
+        for item in cell.items.iter() {
             if item.lanes[lane].len_bits <= len {
                 continue;
             }
@@ -249,9 +270,9 @@ fn widest_lane(cell: &Cell) -> Option<usize> {
 
 fn walk(cell: &Cell, out: &mut Vec<(VectorKey, Vec<VectorKey>)>) {
     if !cell.items.is_empty() {
-        out.push((cell.key.clone(), cell.items.clone()));
+        out.push((cell.key.clone(), cell.items.as_ref().clone()));
     }
-    for child in &cell.children {
+    for child in cell.children.iter() {
         walk(child, out);
     }
 }
@@ -300,8 +321,8 @@ fn collect(cell: &Cell, query: &VectorKey, out: &mut Vec<VectorKey>) {
     if !cell.key.lanes.is_empty() && !prefix_overlap(&cell.key, query) {
         return;
     }
-    out.extend(matching_items(&cell.items, query));
-    for child in &cell.children {
+    out.extend(matching_items(&cell.items[..], query));
+    for child in cell.children.iter() {
         collect(child, query, out);
     }
 }

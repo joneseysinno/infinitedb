@@ -691,7 +691,12 @@ fn branches_persist_across_restart() {
         .merge_branch(id, infinite_db::merge::MergeStrategy::PreferSource)
         .unwrap();
     assert!(merged.conflicts.is_empty());
-    assert!(again.query(SpaceId(1)).iter().any(|claim| claim.id() == NodeId::from_raw(3)));
+    assert!(
+        again
+            .query(SpaceId(1))
+            .iter()
+            .any(|claim| claim.id() == NodeId::from_raw(3))
+    );
 }
 
 #[test]
@@ -1193,7 +1198,10 @@ fn try_insert_hyperedge_surfaces_derivation_backpressure() {
     commit(&db, vec![edge(1, 2, 3), edge(4, 5, 6), edge(7, 8, 9)]);
     assert_eq!(parked.remaining(), 0);
     assert_eq!(db.query(SpaceId(1)).len(), 3);
-    assert_eq!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(), 1);
+    assert_eq!(
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(),
+        1
+    );
 }
 
 #[test]
@@ -1598,10 +1606,19 @@ fn index_only_matches_full_query_after_sync() {
 fn delete_tombstone_ordering_on_bus() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3)]);
-    assert_eq!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(), 1);
+    assert_eq!(
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(),
+        1
+    );
     commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
-    assert!(db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).is_empty());
-    assert!(db.incident(NodeId::from_raw(3), Some(Polarity::Head)).is_empty());
+    assert!(
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail))
+            .is_empty()
+    );
+    assert!(
+        db.incident(NodeId::from_raw(3), Some(Polarity::Head))
+            .is_empty()
+    );
 }
 
 #[test]

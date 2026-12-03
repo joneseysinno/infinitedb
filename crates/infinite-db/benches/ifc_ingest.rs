@@ -244,7 +244,7 @@ fn parse_step(text: &str, limit: usize, places: bool) -> Vec<Claim> {
         if endpoints.len() == 1 {
             endpoints.push(Endpoint::new(Role::new("ref"), id).with_polarity(Polarity::Head));
         }
-        let point = if places && kind == "IfcCartesianPoint" {
+        let point = if places && kind.eq_ignore_ascii_case("IfcCartesianPoint") {
             point_key(&args)
         } else {
             None
@@ -368,6 +368,8 @@ fn point_key(args: &str) -> Option<VectorKey> {
 fn place_claim(id: u128, key: VectorKey) -> Claim {
     let mut payload = infinite_db::validate::encode_place_lanes(Some(3));
     payload.extend_from_slice(&infinite_db_vkey::codec::encode(&key));
+    // A separate id space: entity ids are splitmix(#n) of small integers too.
+    let id = id | (1u128 << 62);
     Claim::new(
         NodeId::from_raw(splitmix(id)),
         RevisionId::ZERO,

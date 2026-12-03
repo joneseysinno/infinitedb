@@ -1,6 +1,9 @@
 //! Dyadic measured axes. A key is a pure function of the value and the axis.
 //! Refining `max_bits` appends bits and does not change the ones already written.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::Lane;
 
 #[derive(Clone, Copy, Debug)]

@@ -10,6 +10,8 @@ cargo test -p infinite-db --offline --features server --test server_executor --t
 cargo clippy -p infinite-db --all-targets --offline --features server -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+cargo test -p infinite-db --release --offline --test reader_clone_gate -- --ignored --test-threads=1
 
 ledger="docs/spec_ledger.md"
 if [[ ! -f "$ledger" ]]; then

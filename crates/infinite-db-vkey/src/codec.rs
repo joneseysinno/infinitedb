@@ -1,5 +1,8 @@
 //! Length-prefixed lane encoding. Spill bytes are inline.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::{Lane, VectorKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

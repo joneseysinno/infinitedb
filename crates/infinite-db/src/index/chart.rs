@@ -6,8 +6,9 @@
 //! follows the feed floor: revisions at or below the floor are dropped, and
 //! a cut that would need one of those revisions returns BehindRetention.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use imbl::{OrdMap, OrdSet, Vector};
 use infinite_db_vkey::codec;
 use infinite_db_vkey::order::{Order, sort_cells};
 use infinite_db_vkey::scalar::{intersects_box, prefix_overlap};
@@ -36,16 +37,16 @@ struct ContainerChart {
     /// Live keys only. A re-place or tombstone drops a key once nothing
     /// current still uses it.
     trie: Trie,
-    latest: BTreeMap<NodeId, ChartHit>,
-    by_key: BTreeMap<Vec<u8>, Vec<NodeId>>,
-    known: BTreeSet<Vec<u8>>,
+    latest: OrdMap<NodeId, ChartHit>,
+    by_key: OrdMap<Vec<u8>, Vector<NodeId>>,
+    known: OrdSet<Vec<u8>>,
     /// Keys retained above the floor. Old cuts answer from this.
     history_trie: Trie,
-    ever_by_key: BTreeMap<Vec<u8>, Vec<NodeId>>,
+    ever_by_key: OrdMap<Vec<u8>, Vector<NodeId>>,
     /// Revisions oldest-first. `None` is a tombstone.
-    history: BTreeMap<NodeId, Vec<(RevisionId, SessionId, Option<ChartHit>)>>,
+    history: OrdMap<NodeId, Vec<(RevisionId, SessionId, Option<ChartHit>)>>,
     /// Claims that lost at least one revision to the floor.
-    truncated: BTreeSet<NodeId>,
+    truncated: OrdSet<NodeId>,
     /// Newest revision admitted in this container, per session.
     frontier: BTreeMap<u32, RevisionId>,
 }
@@ -54,13 +55,13 @@ impl ContainerChart {
     fn new() -> Self {
         Self {
             trie: Trie::new(64),
-            latest: BTreeMap::new(),
-            by_key: BTreeMap::new(),
-            known: BTreeSet::new(),
+            latest: OrdMap::new(),
+            by_key: OrdMap::new(),
+            known: OrdSet::new(),
             history_trie: Trie::new(64),
-            ever_by_key: BTreeMap::new(),
-            history: BTreeMap::new(),
-            truncated: BTreeSet::new(),
+            ever_by_key: OrdMap::new(),
+            history: OrdMap::new(),
+            truncated: OrdSet::new(),
             frontier: BTreeMap::new(),
         }
     }
@@ -109,7 +110,7 @@ fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
 
 #[derive(Clone, Debug, Default)]
 pub struct ChartIndex {
-    by_container: BTreeMap<NodeId, ContainerChart>,
+    by_container: OrdMap<NodeId, ContainerChart>,
     floor: VersionVector,
 }
 
@@ -149,10 +150,11 @@ impl ChartIndex {
             .latest
             .get(&claim.id())
             .is_some_and(|old| new_key.as_ref() == Some(&old.key));
-        if let Some(old) = bucket.latest.remove(&claim.id())
-            && !keep_live_key
-        {
-            detach_live(bucket, claim.id(), &old.key);
+        // The removal runs either way; only the detach depends on the flag.
+        if let Some(old) = bucket.latest.remove(&claim.id()) {
+            if !keep_live_key {
+                detach_live(bucket, claim.id(), &old.key);
+            }
         }
         if claim.tombstone() {
             bucket.history.entry(claim.id()).or_default().push((
@@ -185,14 +187,18 @@ impl ChartIndex {
             bucket.history_trie.insert(hit.key.clone());
         }
         let ever = bucket.ever_by_key.entry(encoded.clone()).or_default();
-        if !ever.contains(&hit.claim) {
-            ever.push(hit.claim);
+        if !ever.iter().any(|id| *id == hit.claim) {
+            ever.push_back(hit.claim);
         }
         if !keep_live_key {
-            if bucket.known.insert(encoded.clone()) {
+            if bucket.known.insert(encoded.clone()).is_none() {
                 bucket.trie.insert(hit.key.clone());
             }
-            bucket.by_key.entry(encoded).or_default().push(hit.claim);
+            bucket
+                .by_key
+                .entry(encoded)
+                .or_default()
+                .push_back(hit.claim);
         }
         bucket.history.entry(hit.claim).or_default().push((
             hit.revision,
@@ -241,18 +247,23 @@ impl ChartIndex {
                             rebuilt.history_trie.insert(hit.key.clone());
                         }
                         let ever = rebuilt.ever_by_key.entry(encoded).or_default();
-                        if !ever.contains(&claim_id) {
-                            ever.push(claim_id);
+                        if !ever.iter().any(|id| *id == claim_id) {
+                            ever.push_back(claim_id);
                         }
                     }
                 }
-                if let Some((_, _, Some(hit))) = retained.iter().rev().find(|(_, _, hit)| hit.is_some())
+                if let Some((_, _, Some(hit))) =
+                    retained.iter().rev().find(|(_, _, hit)| hit.is_some())
                 {
                     let encoded = codec::encode(&hit.key);
-                    if rebuilt.known.insert(encoded.clone()) {
+                    if rebuilt.known.insert(encoded.clone()).is_none() {
                         rebuilt.trie.insert(hit.key.clone());
                     }
-                    rebuilt.by_key.entry(encoded).or_default().push(claim_id);
+                    rebuilt
+                        .by_key
+                        .entry(encoded)
+                        .or_default()
+                        .push_back(claim_id);
                     rebuilt.latest.insert(claim_id, hit.clone());
                 }
                 rebuilt.history.insert(claim_id, retained);
@@ -343,11 +354,10 @@ impl ChartIndex {
             else {
                 continue;
             };
-            if let Some(hit) = hit.clone()
-                && hit.revision == *revision
-                && (prefix_overlap(cell, &hit.key) || prefix_overlap(&hit.key, cell))
-            {
-                out.push(hit);
+            if let Some(hit) = hit.clone() {
+                if hit.revision == *revision && prefix_overlap(cell, &hit.key) {
+                    out.push(hit);
+                }
             }
         }
         out.sort_by_key(|hit| hit.claim);
@@ -370,7 +380,7 @@ impl ChartIndex {
                 let Some(hit) = bucket.latest.get(id) else {
                     continue;
                 };
-                if keep(hit) && (prefix_overlap(cell, &hit.key) || prefix_overlap(&hit.key, cell)) {
+                if keep(hit) && prefix_overlap(cell, &hit.key) {
                     out.push(hit.clone());
                 }
             }
@@ -416,10 +426,10 @@ impl ChartIndex {
             else {
                 continue;
             };
-            if let Some(hit) = hit.clone()
-                && intersects_box(&hit.key, region)
-            {
-                out.push(hit);
+            if let Some(hit) = hit.clone() {
+                if intersects_box(&hit.key, region) {
+                    out.push(hit);
+                }
             }
         }
         out.sort_by_key(|hit| hit.claim);
@@ -516,7 +526,8 @@ mod tests {
         )
         .with_directionality(Directionality::Directed)
         .with_endpoints(vec![
-            Endpoint::new(Role::new("container"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("container"), NodeId::from_raw(1))
+                .with_polarity(Polarity::Tail),
             Endpoint::new(Role::new("child"), NodeId::from_raw(id + 10_000))
                 .with_polarity(Polarity::Head),
         ])

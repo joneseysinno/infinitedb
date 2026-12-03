@@ -4,6 +4,9 @@
 //! calls this. Unequal lane lengths are padded to the longest lane, at most
 //! 32 bits, which is the compact-Hilbert path used for block ordering.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::VectorKey;
 
 pub fn rank(key: &VectorKey) -> u128 {

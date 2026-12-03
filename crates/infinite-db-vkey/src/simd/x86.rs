@@ -1,5 +1,8 @@
 //! AVX2 batch containment. Each result equals [`crate::soa::fast_contains`].
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::Lane;
 use crate::soa::LaneBatch;
 

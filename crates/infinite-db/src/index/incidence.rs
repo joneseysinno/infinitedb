@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use imbl::{OrdMap, Vector};
+
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::Polarity;
@@ -18,11 +20,11 @@ pub struct IncidenceRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
-    by_node: BTreeMap<NodeId, Vec<IncidenceRow>>,
+    by_node: OrdMap<NodeId, Vector<IncidenceRow>>,
     /// Claim → nodes that hold one of its rows. Removal touches those nodes only.
-    by_claim: BTreeMap<NodeId, Vec<NodeId>>,
+    by_claim: OrdMap<NodeId, Vec<NodeId>>,
     /// Every admitted revision, oldest first. Live queries keep the latest.
-    revisions: BTreeMap<NodeId, Vec<(RevisionId, crate::hlc::SessionId, bool)>>,
+    revisions: OrdMap<NodeId, Vec<(RevisionId, crate::hlc::SessionId, bool)>>,
 }
 
 impl IncidenceIndex {
@@ -37,7 +39,7 @@ impl IncidenceIndex {
     }
 
     pub fn record(&mut self, row: IncidenceRow) {
-        self.by_node.entry(row.node).or_default().push(row);
+        self.by_node.entry(row.node).or_default().push_back(row);
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
@@ -63,7 +65,7 @@ impl IncidenceIndex {
             return Vec::new();
         };
         let mut chosen: BTreeMap<NodeId, RevisionId> = BTreeMap::new();
-        for row in rows {
+        for row in rows.iter() {
             if chosen.contains_key(&row.claim) {
                 continue;
             }
@@ -87,7 +89,7 @@ impl IncidenceIndex {
         self.by_node
             .get(&node)
             .into_iter()
-            .flatten()
+            .flat_map(|rows| rows.iter())
             .filter(|row| self.latest_live(row.claim) == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .cloned()
@@ -100,8 +102,11 @@ impl IncidenceIndex {
 
     fn insert_claim(&mut self, claim: &Claim) {
         for endpoint in claim.endpoints() {
-                let node = endpoint.node();
-                self.by_node.entry(node).or_default().push(IncidenceRow {
+            let node = endpoint.node();
+            self.by_node
+                .entry(node)
+                .or_default()
+                .push_back(IncidenceRow {
                     node,
                     claim: claim.id(),
                     polarity: endpoint.polarity(),
@@ -109,10 +114,10 @@ impl IncidenceIndex {
                     revision: claim.revision(),
                     session: claim.session(),
                 });
-                let nodes = self.by_claim.entry(claim.id()).or_default();
-                if !nodes.contains(&node) {
-                    nodes.push(node);
-                }
+            let nodes = self.by_claim.entry(claim.id()).or_default();
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
         }
     }
 

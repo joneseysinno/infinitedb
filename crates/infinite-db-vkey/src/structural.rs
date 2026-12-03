@@ -1,6 +1,9 @@
 //! Structural codes. A child's code is its ordinal at a fixed width.
 //! Appending another child does not change a sibling's code.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::Lane;
 
 pub fn ordinal_code(ordinal: u32, width_bits: u16) -> Lane {

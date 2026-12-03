@@ -326,9 +326,9 @@ impl Database {
             self.watermarks.retire_failed(revision, err.to_string());
             return Err(err.into());
         }
+        self.note_indexed(&[indexed])?;
         self.watermarks.retire(revision);
         self.watermarks.note_legacy_revision(revision)?;
-        self.note_indexed(&[indexed])?;
         Ok(revision)
     }
 

@@ -57,6 +57,9 @@ db.commit(&session)?;
 ```
 
 `presence` and iteration by kind take a sealed cut. A live fetch does not.
+Live index reads (`incident`, chart, judgments, subscribe) are eventually
+consistent: they can miss a write whose `commit` has already returned. Seal
+for read-your-writes.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

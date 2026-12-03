@@ -66,14 +66,14 @@ impl ComputationProvenance {
     ) -> Result<(), ComputationValidationError> {
         self.validate_local()?;
         for (index, pin) in self.inputs.iter().enumerate() {
-            if let Some(found) = observed(pin.node)
-                && found != pin.revision
-            {
-                return Err(ComputationValidationError::InputRevisionMismatch {
-                    index,
-                    expected: pin.revision,
-                    observed: found,
-                });
+            if let Some(found) = observed(pin.node) {
+                if found != pin.revision {
+                    return Err(ComputationValidationError::InputRevisionMismatch {
+                        index,
+                        expected: pin.revision,
+                        observed: found,
+                    });
+                }
             }
         }
         Ok(())

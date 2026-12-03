@@ -1,5 +1,9 @@
 //! The wire request set. Every call is the embedded surface, plus a cut token
-//! where the embedded method takes a [`SealedCut`].
+//! where the embedded method takes a [`SealedCut`](crate::SealedCut).
+//!
+//! `Commit` means the batch is durable. A following `Incident` or chart read
+//! on the same connection can still miss it. Seal, then pass the cut token,
+//! for read-your-writes. `Fetch` does not lag. See D-050-18.
 
 use std::time::Duration;
 

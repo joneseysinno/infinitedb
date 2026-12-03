@@ -5,7 +5,9 @@ use std::path::Path;
 
 #[test]
 fn spec_tests_are_not_single_call_aliases() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("spec");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("spec");
     let mut aliases = Vec::new();
     for entry in std::fs::read_dir(&root).unwrap() {
         let path = entry.unwrap().path();
@@ -68,10 +70,16 @@ fn matching_brace(bytes: &[u8], start: usize) -> usize {
 
 fn is_single_call(body: &str) -> bool {
     let mut chars = body.chars().peekable();
-    if !chars.peek().is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_') {
+    if !chars
+        .peek()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+    {
         return false;
     }
-    while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+    while chars
+        .peek()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+    {
         chars.next();
     }
     if chars.next() != Some('(') {

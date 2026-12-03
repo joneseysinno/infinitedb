@@ -4,9 +4,11 @@
 //! thread. A commit enqueues the batch after the WAL and the shard publish
 //! are durable. It does not wait for derivation. The thread applies each
 //! batch to a private working copy, then publishes an `Arc` through
-//! `ArcSwap`. A live reader loads that snapshot and never waits on the
-//! writer. A sealed read waits until every submitted batch has been applied,
-//! and returns an error if the deadline passes first.
+//! `ArcSwap`. The maps and the chart trie share structure, so that publish
+//! does not copy the claims. A live reader loads that snapshot and never
+//! waits on the writer. A sealed read waits until every submitted batch has
+//! been applied, and returns an error if the deadline passes first.
+//! Live index reads can lag a commit that has already returned. See D-050-18.
 //!
 //! ```compile_fail
 //! use infinite_db::derivation::DerivationBus;
@@ -19,9 +21,9 @@ pub mod judgment;
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -195,16 +197,12 @@ fn derivation_thread(
             Cmd::Admit(claims) => {
                 apply_bus(&mut bus, &claims);
                 working.admit(&claims);
-                working = publish_and_reuse(published.as_ref(), working, |state| {
-                    state.admit(&claims);
-                });
+                publish(published.as_ref(), &working);
                 applied.fetch_add(1, Ordering::Release);
             }
             Cmd::Floor(floor, done) => {
                 working.set_floor(&floor);
-                working = publish_and_reuse(published.as_ref(), working, |state| {
-                    state.set_floor(&floor);
-                });
+                publish(published.as_ref(), &working);
                 applied.fetch_add(1, Ordering::Release);
                 let _ = done.send(());
             }
@@ -212,11 +210,7 @@ fn derivation_thread(
                 let floor = working.feed.floor_vector();
                 working = IndexState::from_claims(&claims);
                 working.set_floor(&floor);
-                working = publish_and_reuse(published.as_ref(), working, |state| {
-                    let floor = state.feed.floor_vector();
-                    *state = IndexState::from_claims(&claims);
-                    state.set_floor(&floor);
-                });
+                publish(published.as_ref(), &working);
                 applied.fetch_add(1, Ordering::Release);
                 let _ = done.send(());
             }
@@ -224,22 +218,9 @@ fn derivation_thread(
     }
 }
 
-/// Publish `working`, then reclaim the previous snapshot when no reader holds
-/// it. Replaying the same command onto that buffer is the steady state.
-fn publish_and_reuse(
-    published: &ArcSwap<IndexState>,
-    working: IndexState,
-    replay: impl FnOnce(&mut IndexState),
-) -> IndexState {
-    let next = Arc::new(working);
-    let previous = published.swap(Arc::clone(&next));
-    match Arc::try_unwrap(previous) {
-        Ok(mut reused) => {
-            replay(&mut reused);
-            reused
-        }
-        Err(_) => (*next).clone(),
-    }
+/// Publish a snapshot that shares unchanged structure with `working`.
+fn publish(published: &ArcSwap<IndexState>, working: &IndexState) {
+    published.store(Arc::new(working.clone()));
 }
 
 fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
@@ -299,9 +280,11 @@ impl Database {
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
-        match state.chart.cell_candidates_at(container, cell, |session, revision| {
-            cut.admits_revision(session, revision)
-        }) {
+        match state
+            .chart
+            .cell_candidates_at(container, cell, |session, revision| {
+                cut.admits_revision(session, revision)
+            }) {
             Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
@@ -327,9 +310,11 @@ impl Database {
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
-        match state.chart.box_candidates_at(container, region, |session, revision| {
-            cut.admits_revision(session, revision)
-        }) {
+        match state
+            .chart
+            .box_candidates_at(container, region, |session, revision| {
+                cut.admits_revision(session, revision)
+            }) {
             Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
@@ -425,11 +410,7 @@ impl Database {
         self.indexes
             .wait_caught_up()
             .map_err(|_| FeedError::NotCaughtUp)?;
-        let mut snapshot = self
-            .indexes
-            .load()
-            .feed
-            .admitted(|claim| cut.admits(claim));
+        let mut snapshot = self.indexes.load().feed.admitted(|claim| cut.admits(claim));
         snapshot.sort_by_key(|claim| (claim.session().0, claim.revision(), claim.id()));
         let stream = self.subscribe(cut.vector())?;
         Ok((snapshot, stream))
@@ -556,10 +537,7 @@ pub fn brute_cell(claims: &[Claim], container: NodeId, cell: &VectorKey) -> Vec<
                 endpoint.polarity() == Polarity::Tail && endpoint.node() == container
             })
         })
-        .filter(|claim| {
-            place_key(claim.payload())
-                .is_some_and(|key| prefix_overlap(cell, &key) || prefix_overlap(&key, cell))
-        })
+        .filter(|claim| place_key(claim.payload()).is_some_and(|key| prefix_overlap(cell, &key)))
         .map(Claim::id)
         .collect();
     ids.sort();

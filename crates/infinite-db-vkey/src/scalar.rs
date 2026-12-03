@@ -1,5 +1,8 @@
 //! Scalar kernels. Every SIMD kernel is checked against these.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::{Lane, VectorKey};
 
 /// `query` contains `candidate` when, on every lane, `query`'s bits are a
@@ -115,6 +118,14 @@ pub fn common_prefix(left: &VectorKey, right: &VectorKey) -> Option<CommonPrefix
     Some(CommonPrefix { lanes, min_len })
 }
 
+/// Two cells intersect when, on every lane, one lane is a prefix of the other.
+/// The direction may differ from lane to lane: `(1111/4, ε)` and `(1/1, 1/1)`
+/// intersect although neither key contains the other.
 pub fn prefix_overlap(left: &VectorKey, right: &VectorKey) -> bool {
-    contains(left, right) || contains(right, left)
+    left.lane_count() == right.lane_count()
+        && left
+            .lanes
+            .iter()
+            .zip(right.lanes.iter())
+            .all(|(a, b)| lane_contains(a, b) || lane_contains(b, a))
 }

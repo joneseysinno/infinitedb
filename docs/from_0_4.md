@@ -1,6 +1,12 @@
 # From 0.4
 
-0.5.0 is a new database, not a wrapper around 0.4.1.
+0.5.0 is a new database, not a wrapper around 0.4. 0.5.0 alone does less for
+an application than 0.4: there is no place forest, zoom, higraph, or sync.
+crates.io's published `infinite-db` before this release is 0.4.0. Read this
+as the move from 0.4.0 (crates.io) or 0.4.1 (git tag `v0.4.1`).
+
+Live index reads are eventually consistent with `commit`. Seal for
+read-your-writes. `fetch` observes a committed claim without sealing.
 
 Open a directory with `InfiniteDb::open`. Assert claims on a `WriteSession`,
 then `commit`. A claim is invisible until that commit. Reopen reads it back

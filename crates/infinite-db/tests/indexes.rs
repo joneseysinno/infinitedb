@@ -10,9 +10,7 @@ use infinite_db::judgment_codec::encode_record;
 use infinite_db::kind::{Directionality, KIND_JUDGMENT, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{
-    Claim, Database, EngineError, FeedError, NodeId, Presence, RevisionId, SpaceId,
-};
+use infinite_db::{Claim, Database, EngineError, FeedError, NodeId, Presence, RevisionId, SpaceId};
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
 use infinite_db_vkey::order::Order;

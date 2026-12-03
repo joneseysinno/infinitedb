@@ -24,6 +24,7 @@ arc-swap = "1"
 blake3 = "1"
 crossbeam-channel = { version = "0.5", optional = true }
 getrandom = "0.3"
+imbl = "6"
 infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.5.0" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
 
@@ -49,4 +50,8 @@ required-features = ["reader-sdk"]
 
 [[bench]]
 name = "ifc_ingest"
+harness = false
+
+[[bench]]
+name = "castle_threaded"
 harness = false

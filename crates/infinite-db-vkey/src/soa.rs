@@ -1,5 +1,8 @@
 //! Struct-of-arrays batch layout: one array per lane field, across many keys.
 
+#[allow(unused_imports)]
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+
 use crate::key::Lane;
 
 #[derive(Clone, Debug)]

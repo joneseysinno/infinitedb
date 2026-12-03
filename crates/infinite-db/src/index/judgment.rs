@@ -1,7 +1,7 @@
 //! Judgments by subject id. The subject's place key is resolved from the chart
 //! index at read time, so a later move does not leave a stale join.
 
-use std::collections::BTreeMap;
+use imbl::{OrdMap, Vector};
 
 use infinite_db_vkey::VectorKey;
 
@@ -19,7 +19,7 @@ pub struct JudgmentHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct JudgmentIndex {
-    by_subject: BTreeMap<NodeId, Vec<JudgmentHit>>,
+    by_subject: OrdMap<NodeId, Vector<JudgmentHit>>,
 }
 
 impl JudgmentIndex {
@@ -50,7 +50,7 @@ impl JudgmentIndex {
         if claim.tombstone() {
             return;
         }
-        bucket.push(JudgmentHit {
+        bucket.push_back(JudgmentHit {
             claim: claim.id(),
             subject: SubjectPin {
                 node: endpoint.node(),
@@ -60,7 +60,11 @@ impl JudgmentIndex {
     }
 
     pub fn for_subject(&self, node: NodeId) -> Vec<JudgmentHit> {
-        let mut hits = self.by_subject.get(&node).cloned().unwrap_or_default();
+        let mut hits: Vec<JudgmentHit> = self
+            .by_subject
+            .get(&node)
+            .map(|bucket| bucket.iter().cloned().collect())
+            .unwrap_or_default();
         hits.sort_by_key(|hit| hit.claim);
         hits
     }
