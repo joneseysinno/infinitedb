@@ -21,6 +21,11 @@ pub struct ComputationProvenance {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputationValidationError {
     EmptyInputs,
+    InputRevisionMismatch {
+        index: usize,
+        expected: RevisionId,
+        observed: RevisionId,
+    },
 }
 
 impl std::fmt::Display for ComputationValidationError {
@@ -29,6 +34,14 @@ impl std::fmt::Display for ComputationValidationError {
             ComputationValidationError::EmptyInputs => {
                 f.write_str("computation inputs cannot be empty")
             }
+            ComputationValidationError::InputRevisionMismatch {
+                index,
+                expected,
+                observed,
+            } => write!(
+                f,
+                "computation input {index} revision mismatch: expected {expected}, observed {observed}"
+            ),
         }
     }
 }
@@ -43,5 +56,26 @@ impl ComputationProvenance {
         } else {
             Ok(())
         }
+    }
+
+    /// Pins must name a revision that was actually admitted. A missing node is
+    /// still legal (INV-DANGLING-LEGAL); a present node at a different revision is not.
+    pub fn validate_lineage(
+        &self,
+        observed: impl Fn(NodeId) -> Option<RevisionId>,
+    ) -> Result<(), ComputationValidationError> {
+        self.validate_local()?;
+        for (index, pin) in self.inputs.iter().enumerate() {
+            if let Some(found) = observed(pin.node)
+                && found != pin.revision
+            {
+                return Err(ComputationValidationError::InputRevisionMismatch {
+                    index,
+                    expected: pin.revision,
+                    observed: found,
+                });
+            }
+        }
+        Ok(())
     }
 }

@@ -4,6 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+cargo test -p infinite-db --offline --test spec rebuild
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 

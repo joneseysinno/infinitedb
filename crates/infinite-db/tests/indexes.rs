@@ -1,0 +1,256 @@
+//! Closed indexes: incidence, chart, judgment, and the claim feed.
+
+use std::time::Duration;
+
+use infinite_db::catalog::{AxisSpec, ChartSpec};
+use infinite_db::claim::Endpoint;
+use infinite_db::index::brute_cell;
+use infinite_db::judgment::{ArbiterId, JudgmentId, JudgmentRecord, JudgmentVerdict, SubjectPin};
+use infinite_db::judgment_codec::encode_record;
+use infinite_db::kind::{Directionality, KIND_JUDGMENT, KIND_PLACE, Kind, Polarity, Role};
+use infinite_db::sealed_cut::SealedCut;
+use infinite_db::session::VersionVector;
+use infinite_db::{Claim, Database, FeedError, NodeId, Presence, RevisionId, SpaceId};
+use infinite_db_vkey::VectorKey;
+use infinite_db_vkey::key::Lane;
+use infinite_db_vkey::order::Order;
+use infinite_db_vkey::scalar::{BoxQuery, LaneSpan};
+
+fn key(bits: &[bool]) -> VectorKey {
+    VectorKey::new(vec![Lane::from_bools(bits, true)])
+}
+
+fn place_payload(bits: &[bool]) -> Vec<u8> {
+    let mut payload = infinite_db::validate::encode_place_lanes(Some(1));
+    payload.extend_from_slice(&infinite_db_vkey::codec::encode(&key(bits)));
+    payload
+}
+
+fn place(id: u128, child: u128, bits: &[bool]) -> Claim {
+    Claim::new(
+        NodeId::from_raw(id),
+        RevisionId::ZERO,
+        SpaceId(1),
+        Kind::new(KIND_PLACE),
+    )
+    .with_directionality(Directionality::Directed)
+    .with_endpoints(vec![
+        Endpoint::new(Role::new("container"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
+        Endpoint::new(Role::new("child"), NodeId::from_raw(child)).with_polarity(Polarity::Head),
+    ])
+    .with_payload(place_payload(bits))
+}
+
+fn commit(db: &Database, claims: Vec<Claim>) {
+    let session = db.open_session().unwrap();
+    db.import_claims(&session, claims).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+}
+
+fn admit_chart(db: &Database) {
+    db.catalog()
+        .admit_chart(
+            NodeId::from_raw(1),
+            ChartSpec {
+                axes: vec![AxisSpec { max_bits: 8 }],
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn chart_candidates_match_an_independent_scan_and_ignore_block_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(
+        &db,
+        vec![
+            place(10, 110, &[true, false, true]),
+            place(11, 111, &[true, false, false]),
+            place(12, 112, &[false, true]),
+        ],
+    );
+    let cell = key(&[true, false]);
+    let from_index = db.chart_cell(NodeId::from_raw(1), &cell);
+    let from_scan = brute_cell(&db.export_claims(), NodeId::from_raw(1), &cell);
+    assert_eq!(from_index, from_scan);
+    assert!(from_index.windows(2).all(|pair| pair[0] <= pair[1]));
+    let hilbert = db.chart_block_order(NodeId::from_raw(1), Order::Hilbert);
+    let pessimal = db.chart_block_order(NodeId::from_raw(1), Order::Pessimal);
+    assert_ne!(hilbert, pessimal);
+    assert_eq!(
+        db.chart_cell(NodeId::from_raw(1), &cell),
+        from_index,
+        "changing block order does not change the answer"
+    );
+    let region = BoxQuery {
+        lanes: vec![LaneSpan {
+            lo_bits: 0,
+            hi_bits: u64::MAX,
+            len_bits: 1,
+        }],
+    };
+    let boxed = db.chart_box(NodeId::from_raw(1), &region);
+    assert!(boxed.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+#[test]
+fn appending_a_live_claim_only_grows_the_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    let edge = |id, tail, head| {
+        Claim::new(
+            NodeId::from_raw(id),
+            RevisionId::ZERO,
+            SpaceId(1),
+            Kind::new("flow"),
+        )
+        .with_directionality(Directionality::Directed)
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("n"), NodeId::from_raw(tail)).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("n"), NodeId::from_raw(head)).with_polarity(Polarity::Head),
+        ])
+    };
+    commit(&db, vec![edge(2, 200, 201), place(10, 110, &[true])]);
+    let hub = NodeId::from_raw(200);
+    let before_edges: Vec<_> = db
+        .incident(hub, Some(Polarity::Tail))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let query = VectorKey::new(vec![Lane::from_bools(&[true], false)]);
+    let before_cells = db.chart_cell(NodeId::from_raw(1), &query);
+    commit(&db, vec![edge(3, 200, 202), place(11, 111, &[true, false])]);
+    let after_edges: Vec<_> = db
+        .incident(hub, Some(Polarity::Tail))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let after_cells = db.chart_cell(NodeId::from_raw(1), &query);
+    assert!(before_edges.iter().all(|id| after_edges.contains(id)));
+    assert!(before_cells.iter().all(|id| after_cells.contains(id)));
+    assert!(after_edges.len() > before_edges.len());
+    assert!(after_cells.len() > before_cells.len());
+}
+
+#[test]
+fn the_feed_is_complete_and_a_stalled_stream_does_not_block_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true]), place(11, 111, &[false])]);
+    let mut stream = db.subscribe(&VersionVector::default()).unwrap();
+    let mut got = stream.next_chunk(1);
+    let rest = stream.next_chunk(10);
+    got.extend(rest);
+    let mut expected: Vec<_> = db.export_claims();
+    expected.sort_by_key(|claim| (claim.session().0, claim.revision(), claim.id()));
+    assert_eq!(got, expected);
+    let parked = db.subscribe(&VersionVector::default()).unwrap();
+    commit(&db, vec![place(12, 112, &[true, true])]);
+    assert_eq!(parked.remaining(), expected.len());
+    assert_eq!(db.export_claims().len(), 3);
+}
+
+#[test]
+fn a_cursor_behind_the_floor_yields_no_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    commit(&db, vec![place(10, 110, &[true])]);
+    let claim = db.export_claims().pop().unwrap();
+    let mut floor = VersionVector::default();
+    floor.0.insert(claim.session(), claim.revision());
+    db.set_feed_floor(floor.clone()).unwrap();
+    let mut cursor = VersionVector::default();
+    cursor.0.insert(claim.session(), RevisionId::ZERO);
+    match db.subscribe(&cursor) {
+        Err(FeedError::BehindRetention { oldest_available }) => {
+            assert_eq!(
+                oldest_available.get(claim.session()),
+                floor.get(claim.session())
+            );
+        }
+        Ok(_) => panic!("a cursor behind retention returned claims"),
+    }
+}
+
+#[test]
+fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let id = NodeId::from_raw(10);
+    let early = SealedCut::at_ceiling(RevisionId::legacy(1));
+    assert!(matches!(db.presence(id, &early), Presence::Void));
+    let session = db.open_session().unwrap();
+    let written = db
+        .assert_claim(
+            &session,
+            Claim::new(id, RevisionId::ZERO, SpaceId(1), Kind::new("member")).with_payload(vec![1]),
+        )
+        .unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    assert!(matches!(
+        db.presence(id, &SealedCut::at_ceiling(written)),
+        Presence::Present(_)
+    ));
+    let session = db.open_session().unwrap();
+    let removed = db
+        .assert_claim(
+            &session,
+            Claim::new(id, RevisionId::ZERO, SpaceId(1), Kind::new("member")).with_tombstone(true),
+        )
+        .unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    assert!(matches!(
+        db.presence(id, &SealedCut::at_ceiling(written)),
+        Presence::Present(_)
+    ));
+    assert!(matches!(
+        db.presence(id, &SealedCut::at_ceiling(removed)),
+        Presence::Tombstoned { .. }
+    ));
+    let _ = Duration::from_millis(1);
+}
+
+#[test]
+fn a_judgment_is_found_by_subject_and_by_the_subjects_place_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    admit_chart(&db);
+    let child = NodeId::from_raw(110);
+    commit(&db, vec![place(10, 110, &[true, false])]);
+    let placed = db.export_claims()[0].revision();
+    let record = JudgmentRecord {
+        id: JudgmentId(1),
+        arbiter: ArbiterId(11),
+        subject: SubjectPin {
+            node: child,
+            revision: placed,
+        },
+        verdict: JudgmentVerdict::Pass,
+        rationale: None,
+        authoring_frame: None,
+    };
+    commit(
+        &db,
+        vec![
+            Claim::new(
+                NodeId::from_raw(20),
+                RevisionId::ZERO,
+                SpaceId(1),
+                Kind::new(KIND_JUDGMENT),
+            )
+            .with_endpoints(vec![Endpoint::new(Role::new("subject"), child)])
+            .with_payload(encode_record(&record)),
+        ],
+    );
+    assert_eq!(db.judgments_for(child), vec![NodeId::from_raw(20)]);
+    let found = db.judgments_at_key(&key(&[true, false]));
+    assert_eq!(found, vec![NodeId::from_raw(20)]);
+}

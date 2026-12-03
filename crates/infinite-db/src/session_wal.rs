@@ -1,0 +1,416 @@
+//! Per-session write-ahead log (`sessions/{session_id}.wal`).
+//!
+//! Frame layout matches 0.4.1: magic, a committed-length header, then
+//! length + payload + blake3. Payloads are claim bytes or an intent
+//! checkpoint. Hilbert `WalEntry` values are not stored.
+//!
+//! Replay reads only up to the committed length, so a crash between append
+//! and `sync_group` loses the tail. A checksum mismatch is corruption.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::claim::Claim;
+use crate::claim_codec::{decode_claim, encode_claim};
+use crate::hlc::{HlcStamp, SessionId};
+use crate::ids::RevisionId;
+use crate::intent::{IntentCheckpoint, IntentOperationKind};
+use crate::lock_audit::{LockSite, note_lock};
+
+const MAGIC: &[u8; 8] = b"IDB_SWAL";
+pub const HEADER_LEN: u64 = (MAGIC.len() + 8) as u64;
+
+const TAG_CLAIM: u8 = 1;
+const TAG_INTENT: u8 = 2;
+
+/// Fail the next [`SessionWalWriter::sync_group`] once, when armed.
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_SYNC: AtomicBool = AtomicBool::new(false);
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_SYNC_ARMED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionWalFrame {
+    Claim(Claim),
+    Intent(IntentCheckpoint),
+}
+
+pub struct SessionWalWriter {
+    session: SessionId,
+    path: PathBuf,
+    file: File,
+    committed_len: u64,
+    pending_bytes: u64,
+}
+
+impl SessionWalWriter {
+    pub fn open(root: &Path, session: SessionId) -> io::Result<Self> {
+        let dir = root.join("sessions");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.wal", session.0));
+        Self::open_at_path(session, path)
+    }
+
+    fn open_at_path(session: SessionId, path: PathBuf) -> io::Result<Self> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let committed_len = if path.metadata()?.len() == 0 {
+            file.write_all(MAGIC)?;
+            file.write_all(&HEADER_LEN.to_le_bytes())?;
+            file.sync_all()?;
+            HEADER_LEN
+        } else {
+            read_header(&mut file, &path)?
+        };
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            session,
+            path,
+            file,
+            committed_len,
+            pending_bytes: 0,
+        })
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_len
+    }
+
+    pub fn append_claim(&mut self, claim: &Claim) -> io::Result<usize> {
+        note_lock(LockSite::SessionWal);
+        let mut payload = Vec::with_capacity(1 + 64);
+        payload.push(TAG_CLAIM);
+        payload.extend_from_slice(&encode_claim(claim));
+        self.append_payload(&payload)
+    }
+
+    pub fn append_intent(&mut self, checkpoint: &IntentCheckpoint) -> io::Result<usize> {
+        note_lock(LockSite::SessionWal);
+        self.append_payload(&encode_intent(checkpoint))
+    }
+
+    fn append_payload(&mut self, payload: &[u8]) -> io::Result<usize> {
+        let len = payload.len() as u64;
+        let checksum = blake3::hash(payload);
+        self.file.write_all(&len.to_le_bytes())?;
+        self.file.write_all(payload)?;
+        self.file.write_all(checksum.as_bytes())?;
+        let added = 8 + payload.len() + 32;
+        self.pending_bytes = self.pending_bytes.saturating_add(added as u64);
+        Ok(added)
+    }
+
+    /// Fsync and publish the durable length. Injected failures leave the
+    /// header where the caller last observed it.
+    pub fn sync_group(&mut self) -> io::Result<()> {
+        if TEST_FAIL_SESSION_WAL_SYNC_ARMED.load(Ordering::SeqCst)
+            && TEST_FAIL_SESSION_WAL_SYNC.swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected session wal fsync failure"));
+        }
+        self.committed_len = self.committed_len.saturating_add(self.pending_bytes);
+        self.pending_bytes = 0;
+        self.file.sync_all()?;
+        self.write_committed_len_header()
+    }
+
+    /// Drop an uncommitted tail and publish `len` as the durable boundary.
+    pub fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)?;
+        self.committed_len = len;
+        self.pending_bytes = 0;
+        self.write_committed_len_header()?;
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    fn write_committed_len_header(&mut self) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        self.file.write_all(&self.committed_len.to_le_bytes())?;
+        self.file.sync_all()?;
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+}
+
+pub struct SessionWalReader {
+    session: SessionId,
+    path: PathBuf,
+}
+
+impl SessionWalReader {
+    pub fn open(root: &Path, session: SessionId) -> io::Result<Self> {
+        let path = root.join("sessions").join(format!("{}.wal", session.0));
+        Ok(Self { session, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    pub fn read_committed_claims(&self) -> io::Result<Vec<Claim>> {
+        Ok(self
+            .read_committed_frames()?
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SessionWalFrame::Claim(claim) => Some(claim),
+                SessionWalFrame::Intent(_) => None,
+            })
+            .collect())
+    }
+
+    pub fn read_committed_frames(&self) -> io::Result<Vec<SessionWalFrame>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut file = File::open(&self.path)?;
+        let durable_len = read_header(&mut file, &self.path)?;
+        read_frames_up_to(&mut file, durable_len)
+    }
+}
+
+pub fn list_session_wal_ids(root: &Path) -> io::Result<Vec<SessionId>> {
+    let dir = root.join("sessions");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if let Some(stem) = text.strip_suffix(".wal") {
+            if let Ok(id) = stem.parse::<u32>() {
+                ids.push(SessionId(id));
+            }
+        }
+    }
+    ids.sort_by_key(|session| session.0);
+    Ok(ids)
+}
+
+fn read_header(file: &mut File, path: &Path) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("session wal magic mismatch at {}", path.display()),
+        ));
+    }
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    Ok(u64::from_le_bytes(len_buf))
+}
+
+fn read_frames_up_to(file: &mut File, end_offset: u64) -> io::Result<Vec<SessionWalFrame>> {
+    file.seek(SeekFrom::Start(HEADER_LEN))?;
+    let mut out = Vec::new();
+    let mut len_buf = [0u8; 8];
+    loop {
+        if file.stream_position()? >= end_offset {
+            break;
+        }
+        match file.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err),
+        }
+        let len = u64::from_le_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        let mut checksum = [0u8; 32];
+        file.read_exact(&mut payload)?;
+        file.read_exact(&mut checksum)?;
+        if blake3::hash(&payload).as_bytes() != &checksum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session wal frame checksum mismatch",
+            ));
+        }
+        out.push(decode_payload(&payload)?);
+    }
+    Ok(out)
+}
+
+fn encode_intent(checkpoint: &IntentCheckpoint) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 32 + 1 + 4);
+    out.push(TAG_INTENT);
+    out.extend_from_slice(&checkpoint.first_revision.stamp().pack().to_le_bytes());
+    out.extend_from_slice(&checkpoint.last_revision.stamp().pack().to_le_bytes());
+    match checkpoint.kind {
+        IntentOperationKind::General => out.push(1),
+        IntentOperationKind::Insert => out.push(2),
+        IntentOperationKind::HypergraphWrite => out.push(3),
+        IntentOperationKind::Custom(id) => {
+            out.push(4);
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_payload(payload: &[u8]) -> io::Result<SessionWalFrame> {
+    let (tag, rest) = payload
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty session wal payload"))?;
+    match *tag {
+        TAG_CLAIM => {
+            let claim = decode_claim(rest)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            Ok(SessionWalFrame::Claim(claim))
+        }
+        TAG_INTENT => decode_intent(rest),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown session wal tag {other}"),
+        )),
+    }
+}
+
+fn decode_intent(bytes: &[u8]) -> io::Result<SessionWalFrame> {
+    if bytes.len() < 33 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated intent checkpoint",
+        ));
+    }
+    let first = RevisionId::from_stamp(HlcStamp::unpack(u128::from_le_bytes(
+        bytes[0..16].try_into().unwrap(),
+    )));
+    let last = RevisionId::from_stamp(HlcStamp::unpack(u128::from_le_bytes(
+        bytes[16..32].try_into().unwrap(),
+    )));
+    let kind = match bytes[32] {
+        1 => IntentOperationKind::General,
+        2 => IntentOperationKind::Insert,
+        3 => IntentOperationKind::HypergraphWrite,
+        4 => {
+            if bytes.len() < 37 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated custom intent kind",
+                ));
+            }
+            IntentOperationKind::Custom(u32::from_le_bytes(bytes[33..37].try_into().unwrap()))
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown intent kind {other}"),
+            ));
+        }
+    };
+    Ok(SessionWalFrame::Intent(IntentCheckpoint::new(
+        first, last, kind,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{NodeId, SpaceId};
+    use crate::kind::Kind;
+
+    fn sample(session: u32, seq: u32) -> Claim {
+        Claim::new(
+            NodeId::from_raw(1),
+            RevisionId::from_stamp(HlcStamp {
+                physical_ms: 1,
+                logical: 0,
+                session,
+                sequence: seq,
+            }),
+            SpaceId(1),
+            Kind::new("member"),
+        )
+        .with_payload(vec![9])
+    }
+
+    #[test]
+    fn roundtrip_committed_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = SessionId(3);
+        let mut wal = SessionWalWriter::open(dir.path(), sid).unwrap();
+        wal.append_claim(&sample(3, 1)).unwrap();
+        wal.sync_group().unwrap();
+        let claims = SessionWalReader::open(dir.path(), sid)
+            .unwrap()
+            .read_committed_claims()
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].revision().session(), sid.0);
+        assert_eq!(claims[0].payload(), &[9]);
+    }
+
+    #[test]
+    fn uncommitted_frames_are_not_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = SessionId(4);
+        let mut wal = SessionWalWriter::open(dir.path(), sid).unwrap();
+        wal.append_claim(&sample(4, 1)).unwrap();
+        let claims = SessionWalReader::open(dir.path(), sid)
+            .unwrap()
+            .read_committed_claims()
+            .unwrap();
+        assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn failed_sync_truncates_the_uncommitted_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = SessionId(5);
+        let mut wal = SessionWalWriter::open(dir.path(), sid).unwrap();
+        let durable = wal.committed_bytes();
+        wal.append_claim(&sample(5, 1)).unwrap();
+        TEST_FAIL_SESSION_WAL_SYNC_ARMED.store(true, Ordering::SeqCst);
+        TEST_FAIL_SESSION_WAL_SYNC.store(true, Ordering::SeqCst);
+        assert!(wal.sync_group().is_err());
+        TEST_FAIL_SESSION_WAL_SYNC_ARMED.store(false, Ordering::SeqCst);
+        wal.truncate_to(durable).unwrap();
+        assert!(
+            SessionWalReader::open(dir.path(), sid)
+                .unwrap()
+                .read_committed_claims()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn intent_checkpoint_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = SessionId(6);
+        let mut wal = SessionWalWriter::open(dir.path(), sid).unwrap();
+        let checkpoint = IntentCheckpoint::new(
+            RevisionId::legacy(1),
+            RevisionId::legacy(2),
+            IntentOperationKind::Insert,
+        );
+        wal.append_intent(&checkpoint).unwrap();
+        wal.sync_group().unwrap();
+        let frames = SessionWalReader::open(dir.path(), sid)
+            .unwrap()
+            .read_committed_frames()
+            .unwrap();
+        assert_eq!(frames, vec![SessionWalFrame::Intent(checkpoint)]);
+    }
+}

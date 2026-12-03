@@ -130,7 +130,9 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
     let provenance = decode_provenance(&mut cur)?;
     let valid_to = match cur.u8()? {
         0 => None,
-        1 => Some(RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(cur.u128()?))),
+        1 => Some(RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(
+            cur.u128()?,
+        ))),
         _ => return Err(ClaimCodecError::Truncated),
     };
     let tombstone = cur.u8()? != 0;

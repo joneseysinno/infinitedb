@@ -1,0 +1,83 @@
+//! Typed failures of the write path.
+//!
+//! The 0.4.1 `EngineError` also carried reader, registry, and sync failures.
+//! Those stay out of this core (D-050-6, D-050-7, D-050-3). What remains is the
+//! `try_*` surface a session write can actually return.
+
+use std::io;
+
+use crate::hlc::SessionId;
+use crate::hlc_clock::ClockSkewError;
+use crate::storage_error::StorageError;
+use crate::validate::ValidateError;
+
+#[derive(Debug)]
+pub enum EngineError {
+    Validation(ValidateError),
+    Clock(ClockSkewError),
+    Io(std::io::Error),
+    Intent(String),
+    Storage(StorageError),
+    /// A sealed cut was asked for before every pinned session had committed.
+    CutNotSealed {
+        lagging: Vec<SessionId>,
+    },
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::Validation(err) => write!(f, "claim rejected: {err}"),
+            EngineError::Clock(err) => write!(f, "{err}"),
+            EngineError::Io(err) => write!(f, "{err}"),
+            EngineError::Intent(message) => f.write_str(message),
+            EngineError::Storage(err) => write!(f, "{err}"),
+            EngineError::CutNotSealed { lagging } => {
+                write!(f, "cut not sealed; lagging sessions: ")?;
+                for (index, session) in lagging.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", session.0)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EngineError::Validation(err) => Some(err),
+            EngineError::Clock(err) => Some(err),
+            EngineError::Io(err) => Some(err),
+            EngineError::Intent(_) | EngineError::CutNotSealed { .. } => None,
+            EngineError::Storage(err) => Some(err),
+        }
+    }
+}
+
+impl From<ValidateError> for EngineError {
+    fn from(err: ValidateError) -> Self {
+        Self::Validation(err)
+    }
+}
+
+impl From<ClockSkewError> for EngineError {
+    fn from(err: ClockSkewError) -> Self {
+        Self::Clock(err)
+    }
+}
+
+impl From<io::Error> for EngineError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<StorageError> for EngineError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}

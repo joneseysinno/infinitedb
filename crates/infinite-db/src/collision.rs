@@ -1,0 +1,88 @@
+//! Intent-checkpoint collision report.
+//!
+//! A collision is a value on the success path, not a veto. Storage accepts
+//! both claims (contract §4). The 0.4.1 address key is a `NodeId` here.
+
+use std::collections::BTreeMap;
+
+use crate::claim::Claim;
+use crate::hlc::SessionId;
+use crate::ids::{NodeId, RevisionId};
+use crate::intent::IntentCheckpoint;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollisionEvaluation {
+    pub node: NodeId,
+    pub sessions: Vec<SessionId>,
+    pub revisions: Vec<RevisionId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntentCommitOutcome {
+    pub checkpoint: IntentCheckpoint,
+    pub collisions: Vec<CollisionEvaluation>,
+}
+
+/// Report ids that `incoming` shares with `existing` or with an earlier member
+/// of `incoming`. The first sighting of an id is not a collision.
+pub fn evaluate(existing: &[Claim], incoming: &[Claim]) -> Vec<CollisionEvaluation> {
+    let mut seen: BTreeMap<NodeId, Vec<(SessionId, RevisionId)>> = BTreeMap::new();
+    for claim in existing {
+        seen.entry(claim.id())
+            .or_default()
+            .push((claim.session(), claim.revision()));
+    }
+    let mut out = Vec::new();
+    for claim in incoming {
+        let prior = seen.get(&claim.id()).cloned().unwrap_or_default();
+        if !prior.is_empty() {
+            let mut hits = prior;
+            hits.push((claim.session(), claim.revision()));
+            let mut sessions: Vec<_> = hits.iter().map(|(session, _)| *session).collect();
+            sessions.sort();
+            sessions.dedup();
+            let revisions: Vec<_> = hits.iter().map(|(_, revision)| *revision).collect();
+            out.push(CollisionEvaluation {
+                node: claim.id(),
+                sessions,
+                revisions,
+            });
+        }
+        seen.entry(claim.id())
+            .or_default()
+            .push((claim.session(), claim.revision()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::SpaceId;
+    use crate::kind::Kind;
+
+    fn claim(id: u128, seq: u64) -> Claim {
+        Claim::new(
+            NodeId::from_raw(id),
+            RevisionId::legacy(seq),
+            SpaceId(1),
+            Kind::new("member"),
+        )
+    }
+
+    #[test]
+    fn the_first_write_of_an_id_is_not_a_collision() {
+        let incoming = vec![claim(1, 1)];
+        assert!(evaluate(&[], &incoming).is_empty());
+    }
+
+    #[test]
+    fn a_second_revision_is_reported_and_not_rejected() {
+        let existing = vec![claim(1, 1)];
+        let incoming = vec![claim(1, 2)];
+        let found = evaluate(&existing, &incoming);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].node, NodeId::from_raw(1));
+        assert_eq!(found[0].revisions.len(), 2);
+    }
+}

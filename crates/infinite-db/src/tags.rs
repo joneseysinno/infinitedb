@@ -160,6 +160,10 @@ mod tests {
         tags.insert(TagId(2), 1);
         tags.insert(TagId(3), 1);
         let bytes = tags.encode();
-        assert!(bytes.len() <= 7, "encoded {} bytes: {bytes:02x?}", bytes.len());
+        assert!(
+            bytes.len() <= 7,
+            "encoded {} bytes: {bytes:02x?}",
+            bytes.len()
+        );
     }
 }

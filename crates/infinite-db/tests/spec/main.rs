@@ -3,3 +3,9 @@
 
 #[path = "mod.rs"]
 mod harness;
+
+#[path = "physical_independence.rs"]
+mod physical_independence;
+
+#[path = "rebuild.rs"]
+mod rebuild;

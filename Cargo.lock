@@ -377,7 +377,10 @@ name = "infinite-db"
 version = "0.5.0-alpha.1"
 dependencies = [
  "arc-swap",
+ "blake3",
  "getrandom 0.3.4",
+ "infinite-db-vkey",
+ "tempfile",
 ]
 
 [[package]]

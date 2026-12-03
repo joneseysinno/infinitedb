@@ -172,7 +172,10 @@ impl LabelType {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
-    UnknownLabel { label_type: LabelType, label: String },
+    UnknownLabel {
+        label_type: LabelType,
+        label: String,
+    },
     DirectionalityMismatch {
         label: String,
         required: DirectionalityPolicy,

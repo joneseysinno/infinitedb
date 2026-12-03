@@ -20,4 +20,17 @@ reader-sdk = ["embedded"]
 
 [dependencies]
 arc-swap = "1"
+blake3 = "1"
 getrandom = "0.3"
+infinite-db-vkey = { path = "../infinite-db-vkey" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "reader_sdk"
+required-features = ["reader-sdk"]
+
+[[example]]
+name = "flow_vector_reader"
+required-features = ["reader-sdk"]

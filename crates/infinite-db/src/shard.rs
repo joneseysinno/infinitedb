@@ -1,0 +1,117 @@
+//! One id-hash shard: a live tail, sealed blocks, and the published view.
+//!
+//! Routing stays `hash(NodeId) mod N`. Seal and compaction run on this shard's
+//! I/O thread. Readers load the published `Arc` and do not take that thread's
+//! queue.
+
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::block::SealedBlock;
+use crate::block_codec::{self, load_shard_blocks};
+use crate::catalog::CompactionPolicy;
+use crate::claim::Claim;
+use crate::gc;
+use crate::live_tail::LiveTail;
+use crate::shard_view::ShardViewHandle;
+
+pub struct ShardState {
+    root: PathBuf,
+    shard: u16,
+    blocks: Vec<SealedBlock>,
+    tail: LiveTail,
+    next_local: u64,
+    view: Arc<ShardViewHandle>,
+    seal_claims: usize,
+    seal_bytes: usize,
+}
+
+impl ShardState {
+    pub fn open(
+        root: &Path,
+        shard: u16,
+        tail: Vec<Claim>,
+        view: Arc<ShardViewHandle>,
+        seal_claims: usize,
+        seal_bytes: usize,
+    ) -> io::Result<Self> {
+        let blocks = load_shard_blocks(root, shard)?;
+        let present: std::collections::HashSet<_> = blocks
+            .iter()
+            .flat_map(|block| block.claims.iter().map(Claim::residence_key))
+            .collect();
+        let tail = LiveTail::from_claims(
+            tail.into_iter()
+                .filter(|claim| !present.contains(&claim.residence_key()))
+                .collect(),
+        );
+        let next_local = blocks
+            .iter()
+            .map(|block| block.id.local)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let state = Self {
+            root: root.to_path_buf(),
+            shard,
+            blocks,
+            tail,
+            next_local,
+            view,
+            seal_claims: seal_claims.max(1),
+            seal_bytes: seal_bytes.max(1),
+        };
+        state.publish();
+        Ok(state)
+    }
+
+    pub fn push_all(&mut self, claims: Vec<Claim>) {
+        self.tail.extend(claims);
+        self.publish();
+    }
+
+    pub fn should_seal(&self) -> bool {
+        self.tail.should_seal(self.seal_claims, self.seal_bytes)
+    }
+
+    pub fn seal(&mut self, tail_file: &mut File) -> io::Result<()> {
+        if self.tail.is_empty() {
+            return Ok(());
+        }
+        let claims = self.tail.take();
+        let block = SealedBlock::seal(self.shard, self.next_local, claims);
+        self.next_local = self.next_local.saturating_add(1);
+        block_codec::write_block(&block_codec::block_path(&self.root, block.id), &block)?;
+        truncate_tail(tail_file)?;
+        self.blocks.push(block);
+        self.publish();
+        Ok(())
+    }
+
+    pub fn compact(&mut self, policy: CompactionPolicy, tail_file: &mut File) -> io::Result<()> {
+        self.seal(tail_file)?;
+        let rewritten =
+            crate::compaction::rewrite(&self.blocks, policy, self.shard, &mut self.next_local);
+        for block in &rewritten.blocks {
+            block_codec::write_block(&block_codec::block_path(&self.root, block.id), block)?;
+        }
+        gc::remove_blocks(&self.root, &rewritten.dropped)?;
+        self.blocks = rewritten.blocks;
+        self.publish();
+        Ok(())
+    }
+
+    fn publish(&self) {
+        self.view.publish(&self.blocks, &self.tail);
+    }
+}
+
+fn truncate_tail(file: &mut File) -> io::Result<()> {
+    file.set_len(8)?;
+    file.seek(SeekFrom::Start(8))?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
+}

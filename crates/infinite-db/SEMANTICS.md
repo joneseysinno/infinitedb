@@ -68,10 +68,15 @@ not subscribers on the internal derivation bus. A cursor older than retention
 returns `FeedError::BehindRetention { oldest_available }` and never a partial
 stream. Storage never waits on a reader. Bootstrap is snapshot plus tail.
 
-The feed index joins the closed list. Its physical shape (a `(session, revision)`
-index versus retained sealed session-log segments) is chosen in F3 from measured
-read patterns and recorded here when that task lands. Either shape satisfies this
-decision.
+The feed index joins the closed list. Its physical shape is a `(session, revision)`
+map, recorded at F3. Session WALs are truncated to the header after commit and
+again after recovery, so sealed log segments are not there to resume from. The
+ordered index is what still answers "claims after this version vector". P2
+timings were not available, so the choice is this durability constraint. The
+retention floor is a version vector on the layout descriptor (`indexes/layout.bin`);
+it does not delete claims. A cursor component older than that session's floor
+returns `FeedError::BehindRetention` and no claims. Either the index or retained
+segments would have satisfied this decision; the index is the one that can.
 
 ### D-SC8 — Other derived subscribers move to reader indexes
 
@@ -112,10 +117,12 @@ coordination, no information from the value about where the node sits.
 
 ### D-ID2 — Id to block index
 
-**Provisional, confirmed as the plan's default at P0.** Per-block id filters plus
-an in-memory `NodeId → BlockId` map rebuilt on open and published with the shard
-view. R2 may change the filter kind (sorted ids or a compact hash filter) from
-P2's point-lookup numbers and must record the choice under this same id.
+**Recorded at R2.** The per-block filter is the sorted set of `NodeId`s in the
+block. P2 did not record point-lookup timings, so a compact hash filter is not
+justified: lookup has to be exact, and the block is already sorted by
+`(id, revision)`. The in-memory map is `NodeId → BlockId`, rebuilt from those
+filters on open and replaced atomically with the shard view on seal and
+compaction.
 
 ### D-ID5 — Migration
 

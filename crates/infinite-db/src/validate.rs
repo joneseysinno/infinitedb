@@ -6,7 +6,7 @@
 use crate::catalog::{CatalogSnapshot, ChartSpec};
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId};
-use crate::kind::{Directionality, Polarity, KIND_CHART, KIND_JUDGMENT, KIND_PLACE};
+use crate::kind::{Directionality, KIND_CHART, KIND_JUDGMENT, KIND_PLACE, Polarity};
 use crate::kind_catalog::CatalogError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,14 +15,28 @@ pub enum ValidateError {
     EmptyEndpointRole,
     TooFewEndpoints,
     PolarityOnUndirectedEdge,
-    DirectedEdgeMissingTail { tail_count: usize, head_count: usize },
-    DirectedEdgeMissingHead { tail_count: usize, head_count: usize },
-    InvalidValidityWindow { valid_from: RevisionId, valid_to: RevisionId },
+    DirectedEdgeMissingTail {
+        tail_count: usize,
+        head_count: usize,
+    },
+    DirectedEdgeMissingHead {
+        tail_count: usize,
+        head_count: usize,
+    },
+    InvalidValidityWindow {
+        valid_from: RevisionId,
+        valid_to: RevisionId,
+    },
     ChartShape,
     ChartMalformed,
     PlaceShape,
-    PlaceKeyWithoutChart { container: NodeId },
-    PlaceLaneMismatch { expected: usize, found: u16 },
+    PlaceKeyWithoutChart {
+        container: NodeId,
+    },
+    PlaceLaneMismatch {
+        expected: usize,
+        found: u16,
+    },
     JudgmentShape,
     JudgmentVerdictEmpty,
     Computation(crate::computation::ComputationValidationError),
@@ -42,7 +56,11 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
     if claim.kind().as_str().trim().is_empty() {
         return Err(ValidateError::EmptyKind);
     }
-    if claim.endpoints().iter().any(|ep| ep.role().as_str().trim().is_empty()) {
+    if claim
+        .endpoints()
+        .iter()
+        .any(|ep| ep.role().as_str().trim().is_empty())
+    {
         return Err(ValidateError::EmptyEndpointRole);
     }
     if let Some(valid_to) = claim.valid_to() {
@@ -179,9 +197,7 @@ fn validate_judgment(claim: &Claim) -> Result<(), ValidateError> {
 pub fn decode_place_lanes(payload: &[u8]) -> Option<Option<u16>> {
     match payload.first().copied() {
         None | Some(0) if payload.len() <= 1 => Some(None),
-        Some(1) if payload.len() >= 3 => {
-            Some(Some(u16::from_le_bytes([payload[1], payload[2]])))
-        }
+        Some(1) if payload.len() >= 3 => Some(Some(u16::from_le_bytes([payload[1], payload[2]]))),
         _ => None,
     }
 }
@@ -224,7 +240,7 @@ mod tests {
     use crate::catalog::ScopeCatalog;
     use crate::claim::Endpoint;
     use crate::ids::{NodeId, RevisionId, SpaceId};
-    use crate::kind::{Directionality, Kind, Polarity, Role, KIND_CHART, KIND_PLACE};
+    use crate::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, Role};
 
     fn content() -> Claim {
         Claim::new(

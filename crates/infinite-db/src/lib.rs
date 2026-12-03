@@ -8,18 +8,100 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
+pub mod block;
+pub mod block_codec;
+pub mod branch;
+pub mod branch_overlay;
 pub mod catalog;
 pub mod claim;
 pub mod claim_codec;
+pub mod collision;
+pub mod compaction;
 pub mod computation;
+pub mod engine_error;
+pub mod error_kind_catalog;
+pub mod error_record;
+pub mod error_record_codec;
+pub mod feed;
+pub mod format;
+pub mod frame;
+pub mod frame_codec;
+pub mod frame_engine;
+pub mod frame_query;
+pub mod gc;
+pub mod group_commit;
 pub mod hlc;
+pub mod hlc_clock;
+pub mod id_index;
 pub mod ids;
+pub mod import;
+pub mod index;
+pub mod intent;
+pub mod io_thread;
+pub mod judgment;
+pub mod judgment_codec;
 pub mod kind;
 pub mod kind_catalog;
+pub mod live_tail;
+pub mod lock_audit;
+pub mod merge;
+pub mod open;
+pub mod persisted_counters;
 pub mod provenance;
+pub mod replication_gate;
 pub mod revision_codec;
+pub mod sealed_cut;
+pub mod session;
+pub mod session_wal;
+pub mod session_wal_store;
+pub mod shard;
+pub mod shard_view;
+pub mod snapshot;
+pub mod snapshot_store;
+pub mod staleness;
+pub mod staleness_closure;
+pub mod storage_error;
 pub mod tags;
+pub mod timed_fast_path;
+pub mod traversal;
 pub mod validate;
+pub mod void;
+pub mod watermark;
+pub mod write;
+pub mod write_queue;
+
+pub(crate) mod derivation;
+
+#[cfg(feature = "reader-sdk")]
+pub mod reader_sdk;
+
+pub use branch::BranchId;
+pub use claim::Claim;
+pub use collision::{CollisionEvaluation, IntentCommitOutcome};
+pub use engine_error::EngineError;
+pub use error_record::{
+    ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
+};
+pub use feed::{FeedError, FeedStream};
+pub use frame::{AssertionScope, FrameDefinition, OverlayPolicy};
+pub use frame_engine::ResolvedClaim;
+pub use hlc::{GLOBAL_SESSION, HlcStamp, SessionId};
+pub use ids::{NodeId, RevisionId, SpaceId};
+pub use intent::{IntentCheckpoint, IntentOperationKind};
+pub use judgment::{ArbiterId, JudgmentRecord, JudgmentVerdict, RESERVED_ARBITER_ID_THRESHOLD};
+pub use kind::Kind;
+pub use lock_audit::{local_acquisitions, reset_lock_audit, shared_acquisitions};
+pub use open::OpenOptions;
+pub use provenance::FrameId;
+pub use sealed_cut::{ReadView, SealedCut};
+pub use session::{DurableIntent, VersionVector, WriteSession};
+pub use session_wal::{SessionWalFrame, SessionWalReader};
+pub use snapshot::Snapshot;
+pub use storage_error::StorageError;
+pub use traversal::{TraversalArrival, TraversalDirection, TraversalMode, TraversalSpec};
+pub use validate::encode_place_lanes;
+pub use void::{Presence, VoidOr, VoidState};
+pub use write::{Database, ReadTxn};
 
 #[cfg(test)]
 mod tests {

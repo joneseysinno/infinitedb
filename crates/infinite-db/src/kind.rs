@@ -46,6 +46,8 @@ pub const KIND_CHART: &str = "chart";
 pub const KIND_PLACE: &str = "place";
 /// Reserved kind: a judgment. Subject pin is `(NodeId, revision)`.
 pub const KIND_JUDGMENT: &str = "judgment";
+/// Operation error record, stored in the companion error scope.
+pub const KIND_ERROR: &str = "error";
 
 /// Structural endpoint polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

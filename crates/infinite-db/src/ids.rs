@@ -107,6 +107,19 @@ impl RevisionId {
         debug_assert!(self.is_global_legacy());
         Self::legacy(self.legacy_sequence().saturating_add(1))
     }
+
+    /// Predecessor in session-0 order. `ZERO` maps to itself.
+    ///
+    /// Non-legacy stamps step the sequence component only, matching 0.4.1.
+    pub fn predecessor(self) -> Self {
+        if self.is_global_legacy() {
+            Self::legacy(self.legacy_sequence().saturating_sub(1))
+        } else {
+            let mut stamp = self.0;
+            stamp.sequence = stamp.sequence.saturating_sub(1);
+            Self(stamp)
+        }
+    }
 }
 
 impl PartialOrd for RevisionId {

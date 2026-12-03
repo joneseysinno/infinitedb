@@ -46,9 +46,9 @@ pub fn decode_revision_hlc(bytes: &[u8]) -> Result<RevisionId, io::Error> {
     }
     let mut buf = [0u8; 16];
     buf.copy_from_slice(&bytes[1..17]);
-    Ok(RevisionId::from_stamp(HlcStamp::unpack(u128::from_le_bytes(
-        buf,
-    ))))
+    Ok(RevisionId::from_stamp(HlcStamp::unpack(
+        u128::from_le_bytes(buf),
+    )))
 }
 
 #[cfg(test)]
