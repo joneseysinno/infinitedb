@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use imbl::{OrdMap, Vector};
+use super::shared_vec::SharedVec;
+use imbl::OrdMap;
 
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
@@ -20,11 +21,11 @@ pub struct IncidenceRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
-    by_node: OrdMap<NodeId, Vector<IncidenceRow>>,
+    by_node: OrdMap<NodeId, SharedVec<IncidenceRow>>,
     /// Claim → nodes that hold one of its rows. Removal touches those nodes only.
-    by_claim: OrdMap<NodeId, Vec<NodeId>>,
+    by_claim: OrdMap<NodeId, SharedVec<NodeId>>,
     /// Every admitted revision, oldest first. Live queries keep the latest.
-    revisions: OrdMap<NodeId, Vec<(RevisionId, crate::hlc::SessionId, bool)>>,
+    revisions: OrdMap<NodeId, SharedVec<(RevisionId, crate::hlc::SessionId, bool)>>,
 }
 
 impl IncidenceIndex {

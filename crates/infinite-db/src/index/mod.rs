@@ -5,7 +5,9 @@
 //! are durable. It does not wait for derivation. The thread applies each
 //! batch to a private working copy, then publishes an `Arc` through
 //! `ArcSwap`. The maps and the chart trie share structure, so that publish
-//! does not copy the claims. A live reader loads that snapshot and never
+//! does not copy the claims. Row lists inside those maps are
+//! reference-counted: a publish bumps counters, and a write copies only
+//! the list it appends to. A live reader loads that snapshot and never
 //! waits on the writer. A sealed read waits until every submitted batch has
 //! been applied, and returns an error if the deadline passes first.
 //! Live index reads can lag a commit that has already returned. See D-050-18.
@@ -18,6 +20,7 @@ pub mod chart;
 pub mod feed;
 pub mod incidence;
 pub mod judgment;
+pub(crate) mod shared_vec;
 
 use std::io;
 use std::path::Path;

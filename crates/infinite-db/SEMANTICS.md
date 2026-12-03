@@ -304,7 +304,11 @@ scenarios could not see. None of those is an INV-PARALLEL-SCALING pass.
 `tests/reader_clone_gate.rs` is the live-reader gate from the 5f5a0f8 retest:
 one reader, caught-up time at most 1.5× the no-reader run, derivation within
 1s of the last commit. `benches/castle_threaded.rs` is that measurement on an
-IFC file. `synthetic:N` runs it without one.
+IFC file. `synthetic:N` runs it without one. `tests/memory_gate.rs` is the
+memory gate from the 9e33535 retest: peak resident set for a 100k-claim ingest
+stays within 1.2× the recorded per-claim baseline. Row lists are
+reference-counted `Vec`s. An `imbl::Vector` per row allocates a chunk for a
+single element and fails that gate.
 
 ### D-050-18 — Live index reads lag commits
 

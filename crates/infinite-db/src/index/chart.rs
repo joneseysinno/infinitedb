@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use imbl::{OrdMap, OrdSet, Vector};
+use super::shared_vec::SharedVec;
+use imbl::{OrdMap, OrdSet};
 use infinite_db_vkey::codec;
 use infinite_db_vkey::order::{Order, sort_cells};
 use infinite_db_vkey::scalar::{intersects_box, prefix_overlap};
@@ -38,13 +39,13 @@ struct ContainerChart {
     /// current still uses it.
     trie: Trie,
     latest: OrdMap<NodeId, ChartHit>,
-    by_key: OrdMap<Vec<u8>, Vector<NodeId>>,
+    by_key: OrdMap<Vec<u8>, SharedVec<NodeId>>,
     known: OrdSet<Vec<u8>>,
     /// Keys retained above the floor. Old cuts answer from this.
     history_trie: Trie,
-    ever_by_key: OrdMap<Vec<u8>, Vector<NodeId>>,
+    ever_by_key: OrdMap<Vec<u8>, SharedVec<NodeId>>,
     /// Revisions oldest-first. `None` is a tombstone.
-    history: OrdMap<NodeId, Vec<(RevisionId, SessionId, Option<ChartHit>)>>,
+    history: OrdMap<NodeId, SharedVec<(RevisionId, SessionId, Option<ChartHit>)>>,
     /// Claims that lost at least one revision to the floor.
     truncated: OrdSet<NodeId>,
     /// Newest revision admitted in this container, per session.
@@ -89,6 +90,22 @@ fn is_tip(bucket: &ContainerChart, admits: &impl Fn(SessionId, RevisionId) -> bo
         .frontier
         .iter()
         .all(|(&session, revision)| admits(SessionId(session), *revision))
+}
+
+/// Whether `key` is already in this claim's revisions.
+///
+/// That list is a handful of revisions. The key's own claim list is not: a
+/// clamped cell is shared by every point that landed on it, and scanning it
+/// on each admit is quadratic.
+fn revision_list_has_key(
+    revisions: &[(RevisionId, SessionId, Option<ChartHit>)],
+    key: &VectorKey,
+) -> bool {
+    revisions.iter().any(|(_, _, previous)| {
+        previous
+            .as_ref()
+            .is_some_and(|previous| &previous.key == key)
+    })
 }
 
 fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
@@ -186,9 +203,16 @@ impl ChartIndex {
         if !bucket.ever_by_key.contains_key(&encoded) {
             bucket.history_trie.insert(hit.key.clone());
         }
-        let ever = bucket.ever_by_key.entry(encoded.clone()).or_default();
-        if !ever.iter().any(|id| *id == hit.claim) {
-            ever.push_back(hit.claim);
+        let already = bucket
+            .history
+            .get(&hit.claim)
+            .is_some_and(|revisions| revision_list_has_key(revisions.as_slice(), &hit.key));
+        if !already {
+            bucket
+                .ever_by_key
+                .entry(encoded.clone())
+                .or_default()
+                .push_back(hit.claim);
         }
         if !keep_live_key {
             if bucket.known.insert(encoded.clone()).is_none() {
@@ -239,16 +263,19 @@ impl ChartIndex {
                 if retained.is_empty() {
                     continue;
                 }
-                for (revision, session, hit) in &retained {
+                for (index, (revision, session, hit)) in retained.iter().enumerate() {
                     note_frontier(&mut rebuilt, *session, *revision);
                     if let Some(hit) = hit {
                         let encoded = codec::encode(&hit.key);
                         if !rebuilt.ever_by_key.contains_key(&encoded) {
                             rebuilt.history_trie.insert(hit.key.clone());
                         }
-                        let ever = rebuilt.ever_by_key.entry(encoded).or_default();
-                        if !ever.iter().any(|id| *id == claim_id) {
-                            ever.push_back(claim_id);
+                        if !revision_list_has_key(&retained[..index], &hit.key) {
+                            rebuilt
+                                .ever_by_key
+                                .entry(encoded)
+                                .or_default()
+                                .push_back(claim_id);
                         }
                     }
                 }
@@ -266,7 +293,9 @@ impl ChartIndex {
                         .push_back(claim_id);
                     rebuilt.latest.insert(claim_id, hit.clone());
                 }
-                rebuilt.history.insert(claim_id, retained);
+                rebuilt
+                    .history
+                    .insert(claim_id, retained.into_iter().collect());
             }
             if !rebuilt.history.is_empty()
                 || !rebuilt.truncated.is_empty()
@@ -532,6 +561,38 @@ mod tests {
                 .with_polarity(Polarity::Head),
         ])
         .with_payload(payload)
+    }
+
+    #[test]
+    fn a_second_revision_at_the_same_key_does_not_grow_the_ever_list() {
+        let key = point(1, 2, 3);
+        let first = place(1, &key);
+        let second = first.clone().at_revision(RevisionId::legacy(2));
+        let mut index = ChartIndex::from_claims(&[first]);
+        index.admit_one(&second);
+        let bucket = index.by_container.values().next().unwrap();
+        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 1);
+    }
+
+    #[test]
+    fn distinct_claims_on_one_key_all_stay_in_the_ever_list() {
+        let key = point(1, 2, 3);
+        let index = ChartIndex::from_claims(&[place(1, &key), place(2, &key)]);
+        let bucket = index.by_container.values().next().unwrap();
+        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 2);
+    }
+
+    #[test]
+    fn rebuilding_above_the_floor_keeps_one_ever_row_per_claim() {
+        let key = point(4, 5, 6);
+        let first = place(1, &key);
+        let second = first.clone().at_revision(RevisionId::legacy(99));
+        let mut index = ChartIndex::from_claims(&[first, second.clone()]);
+        let mut floor = VersionVector::default();
+        floor.0.insert(second.session(), RevisionId::ZERO);
+        index.set_floor(&floor);
+        let bucket = index.by_container.values().next().unwrap();
+        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 1);
     }
 
     #[test]

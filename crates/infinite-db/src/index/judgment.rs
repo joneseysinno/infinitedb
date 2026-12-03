@@ -1,7 +1,8 @@
 //! Judgments by subject id. The subject's place key is resolved from the chart
 //! index at read time, so a later move does not leave a stale join.
 
-use imbl::{OrdMap, Vector};
+use super::shared_vec::SharedVec;
+use imbl::OrdMap;
 
 use infinite_db_vkey::VectorKey;
 
@@ -19,7 +20,7 @@ pub struct JudgmentHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct JudgmentIndex {
-    by_subject: OrdMap<NodeId, Vector<JudgmentHit>>,
+    by_subject: OrdMap<NodeId, SharedVec<JudgmentHit>>,
 }
 
 impl JudgmentIndex {
