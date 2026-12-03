@@ -1,0 +1,27 @@
+# From 0.4
+
+0.5.0 is a new database, not a wrapper around 0.4.1.
+
+Open a directory with `InfiniteDb::open`. Assert claims on a `WriteSession`,
+then `commit`. A claim is invisible until that commit. Reopen reads it back
+from the shard tail or from sealed blocks.
+
+A 0.4 data directory is not opened. Format V4 and V5 are rejected before any
+new files are created. No persisted 0.4 database was found in this tree, so
+this release does not ship a migrator. The 0.4.1 source stays on branch
+`0.4.x` at tag `v0.4.1`.
+
+What moved:
+
+| 0.4 concern | 0.5 |
+|---|---|
+| hyperedge row | a claim with endpoints |
+| position / Hilbert key | a `place` claim whose key is an `infinite-db-vkey` vector key; order is a residence cost |
+| frame, judgment, branch, merge | the truth layer, still in this crate |
+| flow vectors, density, universe graph | readers; see `docs/READERS_LEDGER.md` |
+| two-node sync | 0.5.1; see `docs/SYNC_0_5_1_LEDGER.md` |
+| server request on the accept thread | the request executor, off the Tokio thread |
+
+Writes of the same id from two sessions both commit. Storage does not pick a
+winner by rejecting one of them. Latest revision wins when a reader asks for
+presence. History stays until a `LatestOnly` compaction drops superseded blocks.

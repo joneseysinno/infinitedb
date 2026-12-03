@@ -1,10 +1,17 @@
 //! InfiniteDB 0.5 core.
 //!
 //! A durable, parallel ledger of claims plus their physical residence.
-//! Structures built from claims are lenses and are not stored here.
+//! Four tiers: claims, the truth layer (frames, judgments, sealed cuts),
+//! residence (shards, blocks, session logs), and lenses. Lenses are not stored.
+//! Residence, including chart block order, does not change an answer.
+//!
+//! Not storage: path analysis, the place forest, zoom, hypergraph and bigraph
+//! interpretations, composition, and geometric statistics. Those are readers
+//! of the claim feed. Replication is not in this release.
+//!
 //! Decisions: `SEMANTICS.md`. The storage shape is `STORAGE_CONTRACT.md`.
 
-/// Crate version under construction. Milestones are `0.5.0-alpha.N`.
+/// Crate version. 0.5.0 is the storage-contract core.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -18,6 +25,7 @@ pub mod claim_codec;
 pub mod collision;
 pub mod compaction;
 pub mod computation;
+pub mod db;
 pub mod engine_error;
 pub mod error_kind_catalog;
 pub mod error_record;
@@ -46,6 +54,7 @@ pub mod live_tail;
 pub mod lock_audit;
 pub mod merge;
 pub mod open;
+pub mod options;
 pub mod persisted_counters;
 pub mod provenance;
 pub mod replication_gate;
@@ -72,12 +81,16 @@ pub mod write_queue;
 
 pub(crate) mod derivation;
 
+#[cfg(feature = "server")]
+pub mod server;
+
 #[cfg(feature = "reader-sdk")]
 pub mod reader_sdk;
 
 pub use branch::BranchId;
 pub use claim::Claim;
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
+pub use db::InfiniteDb;
 pub use engine_error::EngineError;
 pub use error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
@@ -91,7 +104,7 @@ pub use intent::{IntentCheckpoint, IntentOperationKind};
 pub use judgment::{ArbiterId, JudgmentRecord, JudgmentVerdict, RESERVED_ARBITER_ID_THRESHOLD};
 pub use kind::Kind;
 pub use lock_audit::{local_acquisitions, reset_lock_audit, shared_acquisitions};
-pub use open::OpenOptions;
+pub use options::OpenOptions;
 pub use provenance::FrameId;
 pub use sealed_cut::{ReadView, SealedCut};
 pub use session::{DurableIntent, VersionVector, WriteSession};
@@ -103,10 +116,16 @@ pub use validate::encode_place_lanes;
 pub use void::{Presence, VoidOr, VoidState};
 pub use write::{Database, ReadTxn};
 
+#[cfg(feature = "server")]
+pub use server::{
+    AccessLevel, ApiError, Request, RequestExecutor, Response, Server, ServerConfig, Session,
+    SpaceGrant, SubmitError, admin_grants, client_roundtrip,
+};
+
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_the_050_prerelease() {
-        assert!(crate::VERSION.starts_with("0.5.0-alpha"));
+    fn crate_version_is_0_5_0() {
+        assert_eq!(crate::VERSION, "0.5.0");
     }
 }

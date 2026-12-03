@@ -71,11 +71,7 @@ impl Lane {
         } else {
             let spill_index = (index - 64) as usize;
             let byte_i = spill_index / 8;
-            let mut bytes = self
-                .spill
-                .take()
-                .map(|b| b.into_vec())
-                .unwrap_or_default();
+            let mut bytes = self.spill.take().map(|b| b.into_vec()).unwrap_or_default();
             if bytes.len() <= byte_i {
                 bytes.resize(byte_i + 1, 0);
             }

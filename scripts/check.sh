@@ -5,6 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo test -p infinite-db --offline --test spec rebuild
+cargo test -p infinite-db --offline --features server --test spec
+cargo test -p infinite-db --offline --features server --test server_executor --test server_wire
+cargo clippy -p infinite-db --all-targets --offline --features server -- -D warnings
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -39,3 +42,26 @@ awk -F'|' '
     print "spec ledger rows assigned:", n
   }
 ' "$ledger"
+
+missing=0
+while IFS= read -r name; do
+  if ! grep -R -q -F "fn ${name}(" crates/infinite-db/tests/spec; then
+    echo "core spec row has no tests/spec function: ${name}" >&2
+    missing=1
+  fi
+done < <(awk -F'|' '
+  function trim(s) {
+    gsub(/^[ \t]+|[ \t]+$/, "", s)
+    return s
+  }
+  /^\|/ {
+    file = trim($2)
+    test = trim($3)
+    status = trim($4)
+    if (file == "" || file == "file" || file ~ /^-+$/) next
+    if (status == "core") print test
+  }
+' "$ledger")
+if [[ "$missing" -ne 0 ]]; then
+  exit 1
+fi

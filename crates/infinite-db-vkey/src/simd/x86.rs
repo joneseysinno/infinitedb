@@ -59,7 +59,8 @@ unsafe fn batch_contains_avx2_inner(query: &Lane, batch: &LaneBatch) -> Vec<bool
         }
         let mut j = i;
         while j < n {
-            mask[j] = crate::soa::fast_contains(query, batch.bits[j], batch.len[j], batch.closed[j]);
+            mask[j] =
+                crate::soa::fast_contains(query, batch.bits[j], batch.len[j], batch.closed[j]);
             j += 1;
         }
         mask

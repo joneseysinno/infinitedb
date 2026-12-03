@@ -1,6 +1,6 @@
 # Spec-port ledger
 
-One row per 0.4.1 integration test (30 files under `legacy/infinite-db-0.4/tests`).
+One row per 0.4.1 integration test (30 files, still on branch `0.4.x` at tag `v0.4.1`).
 Status is **core** (ported in the named task), **reader** (moves to `READERS_PLAN.md`), **retired** (the decision record in the note), or **sync** (0.5.1).
 `scripts/check.sh` fails if any row has another status.
 Unit tests inside `src/` travel with the module they sit in; they are not a second ledger.

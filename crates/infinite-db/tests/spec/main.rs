@@ -9,3 +9,13 @@ mod physical_independence;
 
 #[path = "rebuild.rs"]
 mod rebuild;
+
+#[path = "core_port.rs"]
+mod core_port;
+
+#[path = "invariants.rs"]
+mod invariants;
+
+#[cfg(feature = "server")]
+#[path = "core_server.rs"]
+mod core_server;

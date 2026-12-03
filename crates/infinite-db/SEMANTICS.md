@@ -3,11 +3,10 @@
 Decision records for the 0.5.0 core. This file is the record P0 of
 `INFINITEDB_050_PLAN.md` asked for.
 
-**History.** The 0.4.1 records stay in
-[`legacy/infinite-db-0.4/SEMANTICS.md`](../../legacy/infinite-db-0.4/SEMANTICS.md).
-Superseded 0.4 records (D-T5, D-T6, D-T7, D-U*) are marked there with a
-"superseded by" line. They are not deleted. Tag `v0.4.1` and branch `0.4.x` are
-the frozen baseline (`main` @ `d193986`).
+**History.** The 0.4.1 records stay on branch `0.4.x` at tag `v0.4.1`
+(`SEMANTICS.md` in that tree). Superseded 0.4 records (D-T5, D-T6, D-T7, D-U*)
+are marked there with a "superseded by" line. They are not deleted. `main` at
+`d193986` is that tag. X5 removed the `legacy/` copy from this branch.
 
 **Governing documents.** `STORAGE_CONTRACT.md` wins every disagreement about what
 storage is. `IDENTITY_PLACEMENT_ORDER.md` governs identity, placement, and order,
@@ -154,13 +153,10 @@ On `v0.5-dev` the repository is a Cargo workspace:
 
 - `crates/infinite-db` — the core
 - `crates/infinite-db-vkey` — vector keys, no dependency on the core
--   `legacy/infinite-db-0.4` — the 0.4.1 crate, moved with `git mv`, package name
-  `infinite-db-0-4-legacy` (Cargo package names cannot contain `.`; this is the
-  plan's `infinite-db-0.4-legacy`), library name still `infinite_db`,
-  `publish = false`, excluded from `default-members`
 
-Transplants are `git mv` from `legacy/` into `crates/`. `legacy/` is deleted in
-X5, before the release tag.
+The 0.4.1 crate was package `infinite-db-0-4-legacy` under `legacy/` while the
+core was transplanted. X5 removed that directory. Branch `0.4.x` at tag
+`v0.4.1` still has it. Transplants into `crates/` are copies, not wrappers.
 
 ### D-050-2 — Crate split
 
@@ -241,8 +237,9 @@ the reserved-kind table by a decision record.
 
 ### D-050-13 — Where the rebuild test runs
 
-`scripts/check.sh` runs the fixture-sized rebuild (F4). The full run on the P2
-reference dataset is X3, not every check.
+`scripts/check.sh` runs the fixture-sized rebuild (F4). The P2-shaped run
+(64 members, 48 connections, 48 place claims, one commit) is
+`tests/spec/invariants.rs`. It is not the fixture filter in `check.sh`.
 
 ---
 
@@ -251,8 +248,8 @@ reference dataset is X3, not every check.
 Measured on the machine in [`docs/baseline_0.4.1.md`](../../docs/baseline_0.4.1.md).
 A comparison on any other machine does not satisfy the gate.
 
-Absolute 0.4.1 numbers are filled in that document by the P2 criterion run. The
-gate, relative to those numbers:
+Absolute 0.4.1 numbers were never recorded. See D-050-17. The gate, if a
+denominator is later pasted into that document:
 
 - At N = `available_parallelism` (32 logical processors on the recorded machine),
   write throughput of unrelated ids must be **at least 1.00×** the 0.4.1 (a)
@@ -274,8 +271,8 @@ That disappointment is not a reason to bring positional keys back.
 crate `cargo test --workspace` still builds, and would remove the baseline the
 P2 benches measure. The whole crate was `git mv`'d in P1, and that history is
 intact. Individual transplants into `crates/infinite-db` are copies, edited only
-as the contract allows (type renames, and the fields D-050-16 adds). `legacy/`
-is still deleted in X5.
+as the contract allows (type renames, and the fields D-050-16 adds). X5 removed `legacy/`. The frozen 0.4.1 tree, including the criterion harness,
+is branch `0.4.x` at tag `v0.4.1`.
 
 ### D-050-16 — Matrix fields on the claim
 
@@ -284,3 +281,17 @@ The contract's claim diagram does not list `directionality` or `valid_to`. The
 edge" stays a distinct error, and `valid_to` so a window that ends before the
 claim's revision is rejected locally. They are storage fields, not reader tags.
 Everything else in the diagram is unchanged.
+
+### D-050-17 — The ratio gate has no measured denominator
+
+`docs/baseline_0.4.1.md` still says `(pending)` for scenarios (a)–(e). No 0.4.1
+criterion sample was captured on the reference machine, so INV-PARALLEL-SCALING
+cannot be evaluated as a ratio. This release does not claim the ratio passed.
+It is not blocked on a ratio that has no denominator, and it is blocked from
+stating a pass. The 0.4 harness stays on branch `0.4.x` at tag `v0.4.1`.
+
+0.5 scenarios (f) and (g) are correctness tests in `tests/scaling.rs`: eight
+sessions placing into one container, and a 1,024-node re-place committed as one
+batch while a reader scans chart candidates. They do not stand in for the
+missing throughput numbers. A later run that pastes 0.4.1 samples into the
+baseline document is what makes the ratio computable.

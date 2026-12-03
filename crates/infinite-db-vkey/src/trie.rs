@@ -56,11 +56,7 @@ impl Trie {
 
 fn empty_like(key: &VectorKey) -> VectorKey {
     VectorKey {
-        lanes: key
-            .lanes
-            .iter()
-            .map(|_| Lane::empty(false))
-            .collect(),
+        lanes: key.lanes.iter().map(|_| Lane::empty(false)).collect(),
     }
 }
 
@@ -73,11 +69,13 @@ fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
         }
         return;
     }
-    if let Some(child) = cell.children.iter_mut().find(|child| {
-        child.key.lanes.iter().zip(key.lanes.iter()).all(|(c, k)| {
-            c.len_bits <= k.len_bits && (0..c.len_bits).all(|i| c.bit(i) == k.bit(i))
+    if let Some(child) =
+        cell.children.iter_mut().find(|child| {
+            child.key.lanes.iter().zip(key.lanes.iter()).all(|(c, k)| {
+                c.len_bits <= k.len_bits && (0..c.len_bits).all(|i| c.bit(i) == k.bit(i))
+            })
         })
-    }) {
+    {
         insert_cell(child, key, budget);
     } else {
         cell.items.push(key);
@@ -93,7 +91,9 @@ fn tighten(cell: &mut Cell) {
     acc.lanes.iter_mut().for_each(|lane| lane.closed = false);
     for item in cell.items.iter().skip(1) {
         if let Some(prefix) = common_prefix(&acc, item) {
-            acc = VectorKey { lanes: prefix.lanes };
+            acc = VectorKey {
+                lanes: prefix.lanes,
+            };
         }
     }
     cell.key = acc;

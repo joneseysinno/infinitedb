@@ -1,7 +1,7 @@
 //! Runtime dispatch. The scalar fast path is always available.
 
 use crate::key::Lane;
-use crate::soa::{batch_contains_fast, LaneBatch};
+use crate::soa::{LaneBatch, batch_contains_fast};
 
 pub fn batch_contains(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]

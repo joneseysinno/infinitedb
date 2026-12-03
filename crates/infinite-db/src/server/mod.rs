@@ -1,0 +1,16 @@
+//! TCP server. Socket threads frame requests. A dedicated pool runs them.
+//!
+//! See D-EXEC in the 0.4.1 semantics file: `handle_request` does not run on a
+//! tokio thread. Cut tokens and the claim feed are the 0.5 additions.
+
+pub mod api;
+pub mod codec;
+pub mod executor;
+pub mod runtime;
+pub mod session;
+pub mod tcp;
+
+pub use api::{ApiError, Request, Response};
+pub use executor::{RequestExecutor, SubmitError};
+pub use runtime::{Server, ServerConfig, admin_grants, client_roundtrip};
+pub use session::{AccessLevel, Session, SpaceGrant};

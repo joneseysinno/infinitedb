@@ -2,9 +2,9 @@
 //! This file does not call `scalar::contains`.
 
 use infinite_db_vkey::key::Lane;
-use infinite_db_vkey::order::{sort_cells, Order};
-use infinite_db_vkey::scalar::{contains, BoxQuery, LaneSpan};
-use infinite_db_vkey::{batch_contains, intersects_box, VectorKey};
+use infinite_db_vkey::order::{Order, sort_cells};
+use infinite_db_vkey::scalar::{BoxQuery, LaneSpan, contains};
+use infinite_db_vkey::{VectorKey, batch_contains, intersects_box};
 
 fn spec_bits(lane: &Lane) -> Vec<bool> {
     let mut out = Vec::new();
@@ -26,24 +26,25 @@ fn reference_contains(query: &VectorKey, candidate: &VectorKey) -> bool {
     if query.lanes.len() != candidate.lanes.len() {
         return false;
     }
-    query.lanes.iter().zip(candidate.lanes.iter()).all(|(q, c)| {
-        let qb = spec_bits(q);
-        let cb = spec_bits(c);
-        if qb.len() > cb.len() {
-            return false;
-        }
-        if q.closed && qb.len() != cb.len() {
-            return false;
-        }
-        qb.iter().zip(cb.iter()).all(|(a, b)| a == b)
-    })
+    query
+        .lanes
+        .iter()
+        .zip(candidate.lanes.iter())
+        .all(|(q, c)| {
+            let qb = spec_bits(q);
+            let cb = spec_bits(c);
+            if qb.len() > cb.len() {
+                return false;
+            }
+            if q.closed && qb.len() != cb.len() {
+                return false;
+            }
+            qb.iter().zip(cb.iter()).all(|(a, b)| a == b)
+        })
 }
 
 fn lane(bits: &str, closed: bool) -> Lane {
-    Lane::from_bools(
-        &bits.chars().map(|c| c == '1').collect::<Vec<_>>(),
-        closed,
-    )
+    Lane::from_bools(&bits.chars().map(|c| c == '1').collect::<Vec<_>>(), closed)
 }
 
 fn key(lanes: &[(&str, bool)]) -> VectorKey {
@@ -126,7 +127,8 @@ fn spill_boundary_at_63_64_and_65() {
     assert!(contains(&q, &VectorKey::new(vec![a65.clone()])));
     let closed64 = VectorKey::new(vec![Lane::from_bools(&[false; 64], true)]);
     assert!(!contains(&closed64, &VectorKey::new(vec![a65])));
-    let encoded = infinite_db_vkey::codec::encode(&VectorKey::new(vec![Lane::from_bools(&bits65, true)]));
+    let encoded =
+        infinite_db_vkey::codec::encode(&VectorKey::new(vec![Lane::from_bools(&bits65, true)]));
     let decoded = infinite_db_vkey::codec::decode(&encoded).unwrap();
     assert_eq!(decoded.lanes[0].len_bits, 65);
     assert!(decoded.lanes[0].bit(64));
@@ -149,9 +151,17 @@ fn box_overlap_is_per_lane() {
 
 #[test]
 fn measured_refinement_appends_and_two_encodings_agree() {
-    use infinite_db_vkey::measured::{encode_measured, MeasuredAxis};
-    let coarse = MeasuredAxis { min: 0.0, max: 100.0, max_bits: 4 };
-    let fine = MeasuredAxis { min: 0.0, max: 100.0, max_bits: 8 };
+    use infinite_db_vkey::measured::{MeasuredAxis, encode_measured};
+    let coarse = MeasuredAxis {
+        min: 0.0,
+        max: 100.0,
+        max_bits: 4,
+    };
+    let fine = MeasuredAxis {
+        min: 0.0,
+        max: 100.0,
+        max_bits: 8,
+    };
     for value in [0.0, 12.5, 50.0, 73.0, 99.0] {
         let a = encode_measured(value, coarse);
         let b = encode_measured(value, coarse);
@@ -192,9 +202,13 @@ fn trie_cells_are_exact_and_match_a_brute_force_filter() {
     }
     for (cell, items) in trie.leaves() {
         for item in &items {
-            assert!(contains(&cell, item) || contains(item, &cell) || cell.lanes.iter().zip(item.lanes.iter()).all(|(c, i)| {
-                c.len_bits <= i.len_bits && (0..c.len_bits).all(|b| c.bit(b) == i.bit(b))
-            }));
+            assert!(
+                contains(&cell, item)
+                    || contains(item, &cell)
+                    || cell.lanes.iter().zip(item.lanes.iter()).all(|(c, i)| {
+                        c.len_bits <= i.len_bits && (0..c.len_bits).all(|b| c.bit(b) == i.bit(b))
+                    })
+            );
         }
         if items.len() >= 2 {
             let mut shared = items[0].lanes[0].len_bits;
@@ -245,10 +259,18 @@ fn every_order_is_a_permutation() {
         keys.push(key(&[(&bits, true), ("10", false)]));
     }
     let original = keys.clone();
-    for order in [Order::TrieDfs, Order::Morton, Order::Hilbert, Order::Pessimal] {
+    for order in [
+        Order::TrieDfs,
+        Order::Morton,
+        Order::Hilbert,
+        Order::Pessimal,
+    ] {
         let mut sorted = original.clone();
         sort_cells(&mut sorted, order);
-        let mut a: Vec<_> = original.iter().map(infinite_db_vkey::codec::encode).collect();
+        let mut a: Vec<_> = original
+            .iter()
+            .map(infinite_db_vkey::codec::encode)
+            .collect();
         let mut b: Vec<_> = sorted.iter().map(infinite_db_vkey::codec::encode).collect();
         a.sort();
         b.sort();

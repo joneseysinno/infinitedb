@@ -1,0 +1,151 @@
+//! Authenticated connection state. This is not a write session: the writer is
+//! opened on the first assert and dropped on commit.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::branch::BranchId;
+use crate::hlc::SessionId as WriteSessionId;
+use crate::ids::{RevisionId, SpaceId};
+use crate::lock_audit::unwrap_lock;
+use crate::sealed_cut::SealedCut;
+use crate::session::WriteSession;
+
+/// Opaque connection token. Sixteen random bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnectionId(pub [u8; 16]);
+
+impl ConnectionId {
+    pub fn new_random() -> Self {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("operating system random source");
+        Self(bytes)
+    }
+
+    pub fn as_hex(&self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessLevel {
+    ReadOnly,
+    ReadWrite,
+    Admin,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpaceGrant {
+    pub space: SpaceId,
+    pub level: AccessLevel,
+}
+
+/// One TCP connection: grants, the branch it opened on, and the cut tokens it
+/// has been handed. Tokens are not valid on any other connection.
+pub struct Session {
+    pub id: ConnectionId,
+    pub branch: BranchId,
+    pub pinned_snapshot: u64,
+    pub opened_at: RevisionId,
+    grants: Vec<SpaceGrant>,
+    cuts: Mutex<BTreeMap<u128, SealedCut>>,
+    writer: Mutex<Option<WriteSession>>,
+}
+
+impl Session {
+    pub fn open_at_revision(
+        branch: BranchId,
+        pinned_snapshot: u64,
+        opened_at: RevisionId,
+        grants: Vec<SpaceGrant>,
+    ) -> Self {
+        Self {
+            id: ConnectionId::new_random(),
+            branch,
+            pinned_snapshot,
+            opened_at,
+            grants,
+            cuts: Mutex::new(BTreeMap::new()),
+            writer: Mutex::new(None),
+        }
+    }
+
+    pub fn access(&self, space: SpaceId) -> Option<AccessLevel> {
+        self.grants
+            .iter()
+            .find(|grant| grant.space == space)
+            .map(|grant| grant.level)
+    }
+
+    pub fn can_write(&self, space: SpaceId) -> bool {
+        matches!(
+            self.access(space),
+            Some(AccessLevel::ReadWrite) | Some(AccessLevel::Admin)
+        )
+    }
+
+    pub fn can_manage_branches(&self) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| matches!(grant.level, AccessLevel::ReadWrite | AccessLevel::Admin))
+    }
+
+    pub fn writer_session_id(&self) -> Option<WriteSessionId> {
+        unwrap_lock(&self.writer).as_ref().map(WriteSession::id)
+    }
+
+    pub(crate) fn writer(&self) -> std::sync::MutexGuard<'_, Option<WriteSession>> {
+        unwrap_lock(&self.writer)
+    }
+
+    /// Store `cut` and return a nonzero token. The token is meaningless outside
+    /// this session.
+    pub fn issue_cut(&self, cut: SealedCut) -> u128 {
+        let mut token = random_token();
+        let mut cuts = unwrap_lock(&self.cuts);
+        while token == 0 || cuts.contains_key(&token) {
+            token = random_token();
+        }
+        cuts.insert(token, cut);
+        token
+    }
+
+    pub fn cut(&self, token: u128) -> Option<SealedCut> {
+        unwrap_lock(&self.cuts).get(&token).cloned()
+    }
+}
+
+fn random_token() -> u128 {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("operating system random source");
+    u128::from_le_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(level: AccessLevel) -> Session {
+        Session::open_at_revision(
+            BranchId::MAIN,
+            0,
+            RevisionId::ZERO,
+            vec![SpaceGrant {
+                space: SpaceId(1),
+                level,
+            }],
+        )
+    }
+
+    #[test]
+    fn read_only_cannot_write() {
+        assert!(!session(AccessLevel::ReadOnly).can_write(SpaceId(1)));
+    }
+
+    #[test]
+    fn read_write_can_write_its_grant_only() {
+        let session = session(AccessLevel::ReadWrite);
+        assert!(session.can_write(SpaceId(1)));
+        assert!(session.access(SpaceId(99)).is_none());
+    }
+}

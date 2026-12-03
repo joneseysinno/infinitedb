@@ -166,10 +166,7 @@ fn tag_values_do_not_change_storage_answers() {
         }
         db.merge_claims(vec![claim]).unwrap();
         let bytes = index_files(dir.path());
-        (
-            dir,
-            bytes.into_iter().flat_map(|(_, body)| body).collect(),
-        )
+        (dir, bytes.into_iter().flat_map(|(_, body)| body).collect())
     }
     let (_left, left) = seed(Some((1, 1)));
     let (_right, right) = seed(Some((1, 99)));

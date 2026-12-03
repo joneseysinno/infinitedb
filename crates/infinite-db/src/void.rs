@@ -1,6 +1,6 @@
 //! Void algebra. Absence is typed: never written, tombstoned, or present.
 //!
-//! Presence is not monotone. Callers pass a [`SealedCut`].
+//! Presence is not monotone. Callers pass a [`crate::sealed_cut::SealedCut`].
 
 use crate::claim::Claim;
 use crate::ids::RevisionId;

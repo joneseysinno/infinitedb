@@ -33,7 +33,12 @@ impl LaneBatch {
 pub fn batch_contains_fast(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
     let mut mask = Vec::with_capacity(batch.len());
     for i in 0..batch.len() {
-        mask.push(fast_contains(query, batch.bits[i], batch.len[i], batch.closed[i]));
+        mask.push(fast_contains(
+            query,
+            batch.bits[i],
+            batch.len[i],
+            batch.closed[i],
+        ));
     }
     mask
 }

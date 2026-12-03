@@ -1,7 +1,9 @@
 # InfiniteDB 0.4.1 parallel baseline (P2)
 
 Numbers for INV-PARALLEL-SCALING. Later 0.5 comparisons must use this machine.
-The criterion harness is `legacy/infinite-db-0.4/benches/parallel.rs`.
+The criterion harness is on branch `0.4.x` at tag `v0.4.1`
+(`legacy/infinite-db-0.4/benches/parallel.rs` in that tree). D-050-17 records
+that this file never received a measured sample.
 
 ## Machine
 
@@ -12,7 +14,7 @@ The criterion harness is `legacy/infinite-db-0.4/benches/parallel.rs`.
 | OS | Windows 11 Pro, 10.0.26300, 64-bit |
 | rustc | 1.94.1 (e408947bf 2026-03-25) |
 | cargo | 1.94.1 (29ea6fb6a 2026-03-24) |
-| commit | `d193986` (tag `v0.4.1`), measured from `legacy/infinite-db-0.4` on `v0.5-dev` |
+| commit | `d193986` (tag `v0.4.1`). The harness is on branch `0.4.x`, not on this branch. |
 | `available_parallelism` | 32 |
 
 ## What each scenario measures
@@ -31,8 +33,9 @@ session. Criterion sample size 10, 1s warmup, 4s measurement.
 
 ## Results
 
-Filled by the P2 run. Until that run is pasted below, the absolute thresholds in
-`crates/infinite-db/SEMANTICS.md` have no measured denominator and X2 cannot pass.
+No 0.4.1 sample was recorded. The ratio gate is explained in D-050-17 in
+`crates/infinite-db/SEMANTICS.md`: there is no denominator, so 0.5.0 does not
+claim a pass. 0.5 scenarios (f) and (g) are `crates/infinite-db/tests/scaling.rs`.
 
 ```
 (pending)
