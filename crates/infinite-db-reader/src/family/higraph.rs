@@ -11,11 +11,13 @@ use infinite_db::ids::NodeId;
 use infinite_db::kind::Polarity;
 
 use crate::cap::{Containment, Enclosure, Regions};
-use crate::claim_graph::kind_claims;
+use crate::claim_graph::{endpoint_polarity, kind_claims};
+use crate::combinator::contract;
 use crate::family::bigraph::Bigraph;
 use crate::family::place::PlaceForest;
 use crate::mono::{Resolved, Sealed};
 use crate::profile::Profile;
+use crate::source::Admitted;
 
 /// A member edge used only for enclosure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,13 @@ pub struct RegionReport {
     pub multiply_assigned: Vec<NodeId>,
 }
 
+/// AND regions are orthogonal. OR regions are alternatives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decomp {
+    And,
+    Or,
+}
+
 /// Bigraph plus membership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Higraph {
@@ -46,14 +55,16 @@ pub struct Higraph {
     members: Vec<Member>,
     out: BTreeMap<NodeId, Vec<NodeId>>,
     profile: Profile,
+    /// Blob → decomposition. Absent means OR: two region values on one blob conflict.
+    decomposition: BTreeMap<NodeId, Decomp>,
 }
 
 impl Higraph {
-    /// Read enclosure and the underlying bigraph at `cut`.
-    pub fn read(claims: &[Claim], profile: &Profile, cut: &SealedCut) -> Sealed<Self> {
-        let bigraph = Bigraph::read(claims, profile, cut);
-        let (bigraph, cut) = bigraph.into_parts();
-        let members = member_edges(claims, profile);
+    /// Read enclosure and the underlying bigraph from claims the cut admitted.
+    pub fn read(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+        let bigraph = Bigraph::read(admitted, profile);
+        let (bigraph, _) = bigraph.into_parts();
+        let members = member_edges(admitted.claims(), profile);
         let out = enclosure_adj(bigraph.forest(), &members);
         Sealed::new(
             Self {
@@ -61,8 +72,9 @@ impl Higraph {
                 members,
                 out,
                 profile: profile.clone(),
+                decomposition: decompositions(admitted.claims(), profile),
             },
-            &cut,
+            admitted.cut(),
         )
     }
 
@@ -83,20 +95,29 @@ impl Higraph {
         }
     }
 
-    /// Nodes that carry two region values.
+    /// A member with two region values inside one blob.
+    ///
+    /// An AND decomposition treats those values as orthogonal axes, so they
+    /// are not a conflict. Values on unrelated blobs are not compared.
     pub fn region_report(&self) -> RegionReport {
-        let mut by_member: BTreeMap<NodeId, BTreeSet<u64>> = BTreeMap::new();
+        let mut by_blob: BTreeMap<(NodeId, NodeId), BTreeSet<u64>> = BTreeMap::new();
         for member in &self.members {
             if let Some(region) = member.region {
-                by_member.entry(member.member).or_default().insert(region);
+                by_blob
+                    .entry((member.blob, member.member))
+                    .or_default()
+                    .insert(region);
             }
         }
-        let mut multiply_assigned: Vec<NodeId> = by_member
+        let mut multiply_assigned: Vec<NodeId> = by_blob
             .into_iter()
-            .filter(|(_, regions)| regions.len() > 1)
-            .map(|(node, _)| node)
+            .filter(|((blob, _), regions)| {
+                regions.len() > 1 && self.decomposition.get(blob) != Some(&Decomp::And)
+            })
+            .map(|((_, member), _)| member)
             .collect();
         multiply_assigned.sort();
+        multiply_assigned.dedup();
         RegionReport { multiply_assigned }
     }
 
@@ -114,12 +135,15 @@ impl Higraph {
         set.into_iter().collect()
     }
 
-    /// Selecting overlapping blobs is [`Resolved::Unresolved`].
+    /// Zoom to non-overlapping blobs. Overlap is [`Err`].
+    ///
+    /// Each enclosed node lifts to the blob that encloses it, then interior
+    /// edges drop, the same rule as [`contract`].
     pub fn laminar_zoom(
         &self,
         blobs: &[NodeId],
         cut: &SealedCut,
-    ) -> Sealed<Result<(), Vec<NodeId>>> {
+    ) -> Sealed<Result<crate::claim_graph::ClaimGraph, Vec<NodeId>>> {
         let mut overlap = BTreeSet::new();
         for i in 0..blobs.len() {
             for j in (i + 1)..blobs.len() {
@@ -128,12 +152,18 @@ impl Higraph {
                 }
             }
         }
-        let result = if overlap.is_empty() {
-            Ok(())
-        } else {
-            Err(overlap.into_iter().collect())
-        };
-        Sealed::new(result, cut)
+        if !overlap.is_empty() {
+            return Sealed::new(Err(overlap.into_iter().collect()), cut);
+        }
+        let mut blocks = Vec::new();
+        for blob in blobs {
+            let mut block = self.enclosed(*blob);
+            block.push(*blob);
+            block.sort();
+            block.dedup();
+            blocks.push(block);
+        }
+        Sealed::new(Ok(contract(self.bigraph.links(), &blocks, cut).into_parts().0), cut)
     }
 }
 
@@ -181,28 +211,16 @@ fn member_edges(claims: &[Claim], profile: &Profile) -> Vec<Member> {
             let tails: Vec<NodeId> = claim
                 .endpoints()
                 .iter()
-                .filter(|end| end.polarity() == Polarity::Tail)
+                .filter(|end| endpoint_polarity(end, profile) == Polarity::Tail)
                 .map(|end| end.node())
                 .collect();
             let heads: Vec<NodeId> = claim
                 .endpoints()
                 .iter()
-                .filter(|end| end.polarity() == Polarity::Head)
+                .filter(|end| endpoint_polarity(end, profile) == Polarity::Head)
                 .map(|end| end.node())
                 .collect();
-            if tails.is_empty() && heads.is_empty() {
-                let mut nodes: Vec<NodeId> =
-                    claim.endpoints().iter().map(|end| end.node()).collect();
-                nodes.sort();
-                if let Some(blob) = nodes.first().copied() {
-                    for member in nodes.into_iter().skip(1) {
-                        members.push(Member {
-                            blob,
-                            member,
-                            region,
-                        });
-                    }
-                }
+            if tails.is_empty() || heads.is_empty() {
                 continue;
             }
             for blob in tails {
@@ -282,10 +300,31 @@ fn walk(
     color.insert(node, 2);
 }
 
-/// Used by laminar zoom's sealed report. Re-exported through the method.
-pub fn unresolved(nodes: Vec<NodeId>) -> Resolved<()> {
-    Resolved::Unresolved {
-        node: nodes.first().copied().unwrap_or(NodeId::from_raw(0)),
-        candidates: nodes,
+fn decompositions(claims: &[Claim], profile: &Profile) -> BTreeMap<NodeId, Decomp> {
+    let mut map = BTreeMap::new();
+    for claim in kind_claims(claims, &profile.decomposition_kind) {
+        let Some(blob) = claim
+            .endpoints()
+            .iter()
+            .find(|end| endpoint_polarity(end, profile) == Polarity::Tail)
+            .map(|end| end.node())
+        else {
+            continue;
+        };
+        let kind = match claim.payload() {
+            b"AND" => Decomp::And,
+            _ => Decomp::Or,
+        };
+        map.insert(blob, kind);
     }
+    map
+}
+
+/// A non-empty conflict. An empty list is not a sentinel node.
+pub fn unresolved(nodes: Vec<NodeId>) -> Option<Resolved<()>> {
+    let node = *nodes.first()?;
+    Some(Resolved::Unresolved {
+        node,
+        candidates: nodes,
+    })
 }

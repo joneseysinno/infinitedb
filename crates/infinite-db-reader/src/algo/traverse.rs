@@ -2,7 +2,8 @@
 //!
 //! Reachability is live. Distances are sealed: a new edge can shorten them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use infinite_db::SealedCut;
 use infinite_db::ids::NodeId;
@@ -20,15 +21,20 @@ pub fn path_exists<G: Adjacency>(graph: &G, from: NodeId, to: NodeId) -> Live<bo
     Live::new(reachable(graph, from).into_inner().contains(&to))
 }
 
-/// Hop counts from `start` by breadth-first search.
+/// Hop counts from `start` along outgoing edges.
 pub fn bfs<G: Adjacency>(graph: &G, start: NodeId) -> BTreeMap<NodeId, usize> {
+    bfs_dir(graph, start, Dir::Out)
+}
+
+/// Hop counts from `start` in `dir`.
+pub fn bfs_dir<G: Adjacency>(graph: &G, start: NodeId, dir: Dir) -> BTreeMap<NodeId, usize> {
     let mut dist = BTreeMap::new();
     let mut queue = VecDeque::new();
     dist.insert(start, 0);
     queue.push_back(start);
     while let Some(node) = queue.pop_front() {
         let here = dist[&node];
-        for next in graph.neighbours(node, Dir::Out) {
+        for next in graph.neighbours(node, dir) {
             if dist.contains_key(&next) {
                 continue;
             }
@@ -70,58 +76,22 @@ pub fn distances<G: Adjacency + Weights>(
     Sealed::new(dijkstra(graph, start), cut)
 }
 
-/// Dijkstra. Ties break by [`NodeId`] (D-R10).
+/// Dijkstra over [`Adjacency::out_edges`]. The heap key is `(distance, NodeId)` (D-R10).
 pub fn dijkstra<G: Adjacency + Weights>(graph: &G, start: NodeId) -> BTreeMap<NodeId, u64> {
     let mut dist = BTreeMap::new();
     dist.insert(start, 0u64);
-    let mut queued = BTreeSet::from([start]);
-    while let Some(node) = queued.pop_first() {
-        let here = dist[&node];
-        for next in graph.neighbours(node, Dir::Out) {
-            let step = edge_weight_between(graph, node, next);
-            let proposed = here.saturating_add(step);
-            let improved = dist.get(&next).is_none_or(|current| proposed < *current);
-            if improved {
-                dist.insert(next, proposed);
-                queued.insert(next);
-            }
+    let mut heap = BinaryHeap::new();
+    heap.push(Reverse((0u64, start)));
+    while let Some(Reverse((here, node))) = heap.pop() {
+        if dist.get(&node).is_some_and(|current| *current < here) {
+            continue;
         }
-    }
-    dist
-}
-
-fn edge_weight_between<G: Adjacency + Weights>(graph: &G, _from: NodeId, _to: NodeId) -> u64 {
-    // Adjacency does not name the edge. Unit weight keeps hop distance equal
-    // to the weighted distance when every edge weighs 1. Callers that need a
-    // real edge weight use [`weighted_dijkstra`].
-    let _ = graph;
-    1
-}
-
-/// Dijkstra over an explicit edge list. The test's Bellman-Ford uses the same list.
-pub fn weighted_dijkstra(
-    nodes: &[NodeId],
-    edges: &[(NodeId, NodeId, u64)],
-    start: NodeId,
-) -> BTreeMap<NodeId, u64> {
-    let _ = nodes;
-    let mut dist = BTreeMap::new();
-    dist.insert(start, 0u64);
-    let mut queued = BTreeSet::from([start]);
-    let mut out: BTreeMap<NodeId, Vec<(NodeId, u64)>> = BTreeMap::new();
-    for (tail, head, weight) in edges {
-        out.entry(*tail).or_default().push((*head, *weight));
-    }
-    for list in out.values_mut() {
-        list.sort();
-    }
-    while let Some(node) = queued.pop_first() {
-        let here = dist[&node];
-        for (next, weight) in out.get(&node).into_iter().flatten() {
-            let proposed = here.saturating_add(*weight);
-            if dist.get(next).is_none_or(|current| proposed < *current) {
-                dist.insert(*next, proposed);
-                queued.insert(*next);
+        for (edge, next) in graph.out_edges(node, Dir::Out) {
+            let step = graph.weight_of(edge);
+            let proposed = here.saturating_add(step);
+            if dist.get(&next).is_none_or(|current| proposed < *current) {
+                dist.insert(next, proposed);
+                heap.push(Reverse((proposed, next)));
             }
         }
     }

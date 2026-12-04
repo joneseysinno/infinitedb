@@ -10,7 +10,7 @@ use infinite_db::ids::{NodeId, RevisionId};
 use infinite_db::kind::Polarity;
 use infinite_db::tags::{TagId, TagSet};
 
-use crate::cap::{Incidence, Nodes, Weights};
+use crate::cap::{Adjacency, Incidence, Nodes, Weights};
 use crate::profile::Profile;
 use crate::select::Selector;
 use crate::source::latest;
@@ -112,7 +112,62 @@ impl ClaimGraph {
             }
             graph.insert_edge(edge_from_claim(&claim, profile), true);
         }
+        graph.finish_index();
         graph
+    }
+
+    /// Drop an edge id and its incidence. The node set is refreshed by [`Self::sync_nodes`].
+    pub(crate) fn retract(&mut self, id: NodeId) {
+        self.nodes.remove(&id);
+        let Some(edge) = self.edges.remove(&id) else {
+            return;
+        };
+        for end in &edge.ends {
+            if let Some(list) = self.incident.get_mut(&end.node) {
+                list.retain(|edge_id| *edge_id != id);
+            }
+        }
+    }
+
+    /// Insert one visible claim the way [`Self::from_claims`] would, without a full reindex.
+    pub(crate) fn admit_one(
+        &mut self,
+        claim: &Claim,
+        profile: &Profile,
+        explicit: &mut BTreeSet<NodeId>,
+    ) {
+        if claim.tombstone() {
+            return;
+        }
+        if claim.endpoints().is_empty() {
+            if profile
+                .node_kinds
+                .iter()
+                .any(|kind| kind == claim.kind().as_str())
+            {
+                explicit.insert(claim.id());
+                self.nodes.insert(claim.id());
+            }
+            return;
+        }
+        if profile.binary_only && claim.endpoints().len() != 2 {
+            return;
+        }
+        if !profile.edge.matches(claim) {
+            return;
+        }
+        self.insert_edge(edge_from_claim(claim, profile), true);
+    }
+
+    /// Node set = explicit node claims plus every current endpoint.
+    pub(crate) fn sync_nodes(&mut self, explicit: &BTreeSet<NodeId>) {
+        let mut nodes = explicit.clone();
+        for edge in self.edges.values() {
+            for end in &edge.ends {
+                nodes.insert(end.node);
+            }
+        }
+        self.nodes = nodes;
     }
 
     /// Record that this view was read through a stored profile (D-R5).
@@ -206,10 +261,17 @@ impl ClaimGraph {
         if record_endpoints {
             for end in &edge.ends {
                 self.nodes.insert(end.node);
+                self.incident.entry(end.node).or_default().push(edge.id);
             }
         }
         self.edges.insert(edge.id, edge);
-        self.reindex();
+    }
+
+    pub(crate) fn finish_index(&mut self) {
+        for list in self.incident.values_mut() {
+            list.sort();
+            list.dedup();
+        }
     }
 
     fn reindex(&mut self) {
@@ -249,6 +311,8 @@ impl Incidence for ClaimGraph {
     }
 }
 
+impl Adjacency for ClaimGraph {}
+
 impl Weights for ClaimGraph {
     fn weight_of(&self, edge: NodeId) -> u64 {
         self.edges.get(&edge).map(|edge| edge.weight).unwrap_or(0)
@@ -269,8 +333,8 @@ fn edge_from_claim(claim: &Claim, profile: &Profile) -> Edge {
     }
 }
 
-fn end_from(endpoint: &Endpoint, profile: &Profile) -> End {
-    let polarity = if endpoint.polarity() == Polarity::Neutral {
+pub(crate) fn endpoint_polarity(endpoint: &Endpoint, profile: &Profile) -> Polarity {
+    if endpoint.polarity() == Polarity::Neutral {
         profile
             .role_polarity
             .get(endpoint.role().as_str())
@@ -278,7 +342,11 @@ fn end_from(endpoint: &Endpoint, profile: &Profile) -> End {
             .unwrap_or(Polarity::Neutral)
     } else {
         endpoint.polarity()
-    };
+    }
+}
+
+fn end_from(endpoint: &Endpoint, profile: &Profile) -> End {
+    let polarity = endpoint_polarity(endpoint, profile);
     End {
         node: endpoint.node(),
         role: endpoint.role().as_str().to_string(),
@@ -307,6 +375,14 @@ pub fn kind_claims(claims: &[Claim], kind: &str) -> Vec<Claim> {
         .into_iter()
         .filter(|claim| claim.kind().as_str() == kind)
         .collect()
+}
+
+/// Build the graph a stored `reader_profile` claim describes, and pin that claim.
+#[cfg(feature = "profiles-as-claims")]
+pub fn from_stored(profile_claim: &Claim, claims: &[Claim]) -> Result<ClaimGraph, crate::ReaderError> {
+    let profile = crate::profile::from_claim(profile_claim)?;
+    Ok(ClaimGraph::from_claims(claims, &profile)
+        .with_profile_pin(profile_claim.id(), profile_claim.revision()))
 }
 
 /// Apply `selector` to the latest claims.

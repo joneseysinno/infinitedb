@@ -14,7 +14,7 @@ use infinite_db_vkey::scalar::intersects_box;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::cap::{Position, Positions};
-use crate::claim_graph::kind_claims;
+use crate::claim_graph::{endpoint_polarity, kind_claims};
 use crate::profile::Profile;
 use crate::source::latest;
 
@@ -46,10 +46,10 @@ impl ChartView {
             let Some(key) = decode_place_key(claim.payload()) else {
                 continue;
             };
-            let Some(container) = tail(&claim) else {
+            let Some(container) = tail(&claim, profile) else {
                 continue;
             };
-            let Some(child) = head(&claim) else {
+            let Some(child) = head(&claim, profile) else {
                 continue;
             };
             placed.entry(child).or_default().push((container, key));
@@ -126,18 +126,18 @@ pub(crate) fn decode_place_key(payload: &[u8]) -> Option<VectorKey> {
     codec::decode(payload).ok()
 }
 
-fn tail(claim: &Claim) -> Option<NodeId> {
+fn tail(claim: &Claim, profile: &Profile) -> Option<NodeId> {
     claim
         .endpoints()
         .iter()
-        .find(|end| end.polarity() == Polarity::Tail)
+        .find(|end| endpoint_polarity(end, profile) == Polarity::Tail)
         .map(|end| end.node())
 }
 
-fn head(claim: &Claim) -> Option<NodeId> {
+fn head(claim: &Claim, profile: &Profile) -> Option<NodeId> {
     claim
         .endpoints()
         .iter()
-        .find(|end| end.polarity() == Polarity::Head)
+        .find(|end| endpoint_polarity(end, profile) == Polarity::Head)
         .map(|end| end.node())
 }

@@ -18,18 +18,19 @@ use infinite_db_reader::family::hyper;
 use infinite_db_reader::fixture::{inner_bigraph, mix_claims};
 use infinite_db_reader::mono::Resolved;
 use infinite_db_reader::profile::Profile;
+use infinite_db_reader::admit;
 
 fn main() {
     let claims = mix_claims();
     let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-    let graph = simple_graph(&claims, &Profile::graph(), &cut)
+    let graph = simple_graph(&admit(&claims, &cut), &Profile::graph())
         .into_parts()
         .0;
     let hyper = hyper::read(&claims, &Profile::hypergraph());
-    let bigraph = Bigraph::read(&claims, &Profile::bigraph(), &cut)
+    let bigraph = Bigraph::read(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &cut)
+    let higraph = Higraph::read(&admit(&claims, &cut), &Profile::higraph())
         .into_parts()
         .0;
     let communities = constellations(&graph, &cut).into_parts().0;
@@ -60,7 +61,7 @@ fn main() {
         .expect("resolved place");
     assert!(!zoomed.edges().is_empty() || bigraph.links().edges().is_empty());
 
-    let inner = Bigraph::read(&inner_bigraph(), &Profile::bigraph(), &cut)
+    let inner = Bigraph::read(&admit(&inner_bigraph(), &cut), &Profile::bigraph())
         .into_parts()
         .0;
     let composed = compose(

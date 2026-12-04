@@ -25,6 +25,7 @@ use infinite_db_reader::mono::{MonoClass, Resolved};
 use infinite_db_reader::pool::DescentPool;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::select::Selector;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -165,6 +166,14 @@ fn star_expansion_roundtrips_and_directed_expansion_is_the_product() {
         &Profile::directed_hypergraph(),
     );
     assert_eq!(directed_expand(&wide).edges().len(), 6);
+    let separate = ClaimGraph::from_claims(&[undirected(9, &[1, 2, 3])], &Profile::hypergraph());
+    let mut stripped = star_expand(&separate);
+    stripped.graph = ClaimGraph::from_claims(&[], &Profile::hypergraph());
+    let hollow = star_contract(&stripped);
+    assert!(
+        hollow.edges().iter().all(|edge| edge.ends.is_empty()),
+        "contraction must follow the spokes, not the stashed edge"
+    );
 }
 
 #[test]
@@ -175,10 +184,11 @@ fn zoom_matches_an_independent_ancestor_walk() {
         place(3, 2, 4, None),
         place(4, 3, 6, None),
         undirected(10, &[4, 6]),
+        undirected(11, &[2, 4]),
     ];
     let _ = &mut claims;
     let here = cut();
-    let forest = PlaceForest::from_claims(&claims, &Profile::bigraph(), &here)
+    let forest = PlaceForest::from_claims(&admit(&claims, &here), &Profile::bigraph())
         .into_parts()
         .0;
     let links = ClaimGraph::from_claims(&claims, &Profile::hypergraph());
@@ -212,12 +222,17 @@ fn zoom_matches_an_independent_ancestor_walk() {
     }
     assert_eq!(endpoint_sets(&projected), expected);
     let inside = restrict_to_subtree(&forest, &links, id(2));
-    assert!(
-        inside
-            .edges()
-            .iter()
-            .all(|edge| edge.ends.iter().any(|end| end.node == id(4)))
-    );
+    let inside_ids: Vec<NodeId> = inside.edges().into_iter().map(|edge| edge.id).collect();
+    assert_eq!(inside_ids, vec![id(11)]);
+    assert!(!inside_ids.contains(&id(10)));
+    let contracted = contract(
+        &links,
+        &[vec![id(2), id(4)], vec![id(3), id(6)]],
+        &here,
+    )
+    .into_parts()
+    .0;
+    assert_eq!(endpoint_sets(&projected), endpoint_sets(&contracted));
 }
 
 #[test]
@@ -227,7 +242,7 @@ fn composition_is_associative_on_place() {
     let c = vec![place(102, 20, 21, None)];
     let here = cut();
     let profile = Profile::bigraph();
-    let read = |claims: &[Claim]| Bigraph::read(claims, &profile, &here).into_parts().0;
+    let read = |claims: &[Claim]| Bigraph::read(&admit(claims, &here), &profile).into_parts().0;
     let ab = compose(
         &read(&a),
         &read(&b),
@@ -291,14 +306,18 @@ fn parents(view: &Bigraph) -> BTreeMap<NodeId, Vec<NodeId>> {
 fn forgetting_place_or_membership_does_not_invent_edges() {
     let claims = code_shape_claims();
     let here = cut();
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &here)
+    let higraph = Higraph::read(&admit(&claims, &here), &Profile::higraph())
         .into_parts()
         .0;
     let bigraph = forget_membership(&higraph);
-    assert_eq!(
-        forget_place(&bigraph).edges().len(),
-        bigraph.links().edges().len()
-    );
+    let forgotten_ids: Vec<NodeId> = forget_place(&bigraph)
+        .edges()
+        .into_iter()
+        .map(|edge| edge.id)
+        .collect();
+    let link_ids: Vec<NodeId> = bigraph.links().edges().into_iter().map(|edge| edge.id).collect();
+    assert_eq!(forgotten_ids, link_ids);
+    assert!(forgotten_ids.iter().any(|id| *id == infinite_db::NodeId::from_raw(50)));
     assert!(
         bigraph.sites().is_empty()
             || bigraph
@@ -327,7 +346,7 @@ fn contraction_sums_crossing_weights_and_drops_interior_edges() {
 
 #[test]
 fn distributive_pages_match_one_shot_and_the_pool() {
-    let sealed = Higraph::read(&code_shape_claims(), &Profile::higraph(), &cut());
+    let sealed = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph());
     let pool = DescentPool::with_limit(2);
     let (all, _) =
         infinite_db_reader::compose::expand_distributive(sealed.value(), id(50), 8, 0, &pool);
@@ -343,4 +362,74 @@ fn distributive_pages_match_one_shot_and_the_pool() {
     let mut paged = first;
     paged.extend(second);
     assert_eq!(paged, all);
+}
+
+fn named_link(edge: u128, left: u128, right: u128, name: u64) -> Claim {
+    let profile = Profile::bigraph();
+    let mut tags = TagSet::new();
+    tags.insert(profile.name_tag, name);
+    let claim = undirected(edge, &[left, right]);
+    let mut ends = claim.endpoints().to_vec();
+    ends[0] = ends[0].clone().with_tags(tags.clone());
+    ends[1] = ends[1].clone().with_tags(tags);
+    claim.with_endpoints(ends)
+}
+
+fn link_ends(view: &Bigraph) -> BTreeSet<NodeId> {
+    view.links()
+        .edges()
+        .into_iter()
+        .flat_map(|edge| edge.ends.iter().map(|end| end.node))
+        .collect()
+}
+
+#[test]
+fn named_composition_fuses_and_associates() {
+    let here = cut();
+    let profile = Profile::bigraph();
+    let read = |claims: &[Claim]| Bigraph::read(&admit(claims, &here), &profile).into_parts().0;
+    let a = vec![place(100, 1, 2, Some(0)), named_link(200, 3, 4, 9)];
+    let b = vec![place(110, 10, 11, Some(1)), named_link(210, 13, 14, 9)];
+    let c = vec![place(120, 20, 21, None), named_link(220, 22, 23, 9)];
+    let plug = |outer: &Bigraph, inner: &Bigraph, site: u64, root: u128| {
+        compose(
+            outer,
+            inner,
+            &[Binding {
+                site,
+                root: id(root),
+            }],
+            &here,
+        )
+        .into_parts()
+        .0
+    };
+    let (ab, ab_report) = plug(&read(&a), &read(&b), 0, 10);
+    assert!(ab_report.clashes.is_empty(), "{ab_report:?}");
+    let (left, left_report) = plug(&ab, &read(&c), 1, 20);
+    assert!(left_report.clashes.is_empty(), "{left_report:?}");
+    let (bc, bc_report) = plug(&read(&b), &read(&c), 1, 20);
+    assert!(bc_report.clashes.is_empty(), "{bc_report:?}");
+    let (right, right_report) = plug(&read(&a), &bc, 0, 10);
+    assert!(right_report.clashes.is_empty(), "{right_report:?}");
+    assert_eq!(left.links().edges().len(), 1);
+    assert_eq!(link_ends(&left), link_ends(&right));
+    assert_eq!(link_ends(&left).len(), 6);
+
+    let one_end = {
+        let claim = named_link(211, 15, 16, 9);
+        let mut ends = claim.endpoints().to_vec();
+        ends[1] = Endpoint::new(Role::new("n"), id(16));
+        claim.with_endpoints(ends)
+    };
+    let narrow = vec![place(110, 10, 11, None), one_end];
+    let (_, mismatch) = plug(&read(&a), &read(&narrow), 0, 10);
+    assert!(mismatch.arity_mismatches.contains(&9));
+
+    let mut renamed = profile.clone();
+    renamed.name = "renamed".into();
+    let other = Bigraph::read(&admit(&b, &here), &renamed).into_parts().0;
+    let (still, clash) = plug(&read(&a), &other, 0, 10);
+    assert!(clash.clashes.iter().any(|item| item == "profiles differ"));
+    assert!(still.forest().node_ids().contains(&id(10)));
 }

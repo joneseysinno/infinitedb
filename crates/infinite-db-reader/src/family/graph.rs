@@ -3,15 +3,14 @@
 //! A simple graph merges parallel edges, which needs the full set, so it is
 //! sealed. A multigraph keeps every edge id.
 
-use infinite_db::SealedCut;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
-use infinite_db::kind::Polarity;
 
-use crate::cap::{Adjacency, Dir, Incidence, Nodes, Weights};
+use crate::cap::{Adjacency, Incidence, Nodes, Weights};
 use crate::claim_graph::{ClaimGraph, End};
 use crate::mono::Sealed;
 use crate::profile::Profile;
+use crate::source::Admitted;
 
 /// A binary view over a [`ClaimGraph`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +26,9 @@ impl GraphView {
 }
 
 /// Undirected or directed binary edges with parallel edges merged.
-pub fn simple_graph(claims: &[Claim], profile: &Profile, cut: &SealedCut) -> Sealed<GraphView> {
-    let graph = ClaimGraph::from_claims(claims, profile).merge_parallel();
-    Sealed::new(GraphView { graph }, cut)
+pub fn simple_graph(admitted: &Admitted, profile: &Profile) -> Sealed<GraphView> {
+    let graph = ClaimGraph::from_claims(admitted.claims(), profile).merge_parallel();
+    Sealed::new(GraphView { graph }, admitted.cut())
 }
 
 /// Every binary edge, including parallels.
@@ -63,46 +62,4 @@ impl Weights for GraphView {
     }
 }
 
-impl Adjacency for GraphView {
-    fn neighbours(&self, node: NodeId, dir: Dir) -> Vec<NodeId> {
-        binary_neighbours(&self.graph, node, dir)
-    }
-}
-
-pub(crate) fn binary_neighbours(graph: &ClaimGraph, node: NodeId, dir: Dir) -> Vec<NodeId> {
-    let mut found = std::collections::BTreeSet::new();
-    let edges = graph.incident_edges(node).to_vec();
-    for edge in edges {
-        let ends = graph.endpoints_of(edge).to_vec();
-        let mine: Vec<Polarity> = ends
-            .iter()
-            .filter(|end| end.node == node)
-            .map(|end| end.polarity)
-            .collect();
-        for end in &ends {
-            if end.node == node {
-                continue;
-            }
-            if side_matches(dir, &mine, end.polarity) {
-                found.insert(end.node);
-            }
-        }
-    }
-    found.into_iter().collect()
-}
-
-fn side_matches(dir: Dir, mine: &[Polarity], other: Polarity) -> bool {
-    match dir {
-        Dir::Both => true,
-        Dir::Out => {
-            mine.iter()
-                .any(|polarity| matches!(polarity, Polarity::Tail | Polarity::Neutral))
-                && matches!(other, Polarity::Head | Polarity::Neutral)
-        }
-        Dir::In => {
-            mine.iter()
-                .any(|polarity| matches!(polarity, Polarity::Head | Polarity::Neutral))
-                && matches!(other, Polarity::Tail | Polarity::Neutral)
-        }
-    }
-}
+impl Adjacency for GraphView {}

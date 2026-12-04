@@ -15,6 +15,7 @@ use infinite_db_reader::fixture::{code_shape_claims, code_shape_without_binding}
 use infinite_db_reader::pool::DescentPool;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::CutSource;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -25,7 +26,7 @@ fn cut() -> SealedCut {
 }
 
 fn view(claims: &[Claim]) -> Higraph {
-    Higraph::read(claims, &Profile::higraph(), &cut())
+    Higraph::read(&admit(claims, &cut()), &Profile::higraph())
         .into_parts()
         .0
 }
@@ -56,12 +57,12 @@ fn case_1_intersection_grows_when_a_member_is_added() {
 
 #[test]
 fn case_2_a_distributive_edge_follows_enclosed_members() {
-    let sealed = Higraph::read(&code_shape_claims(), &Profile::higraph(), &cut());
+    let sealed = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph());
     let (edges, _) = expand_distributive(sealed.value(), id(50), 8, 0, &DescentPool::with_limit(2));
     assert_eq!(edges.len(), 2);
     let mut claims = code_shape_claims();
     claims.push(member(91, 10, 12));
-    let grown = Higraph::read(&claims, &Profile::higraph(), &cut());
+    let grown = Higraph::read(&admit(&claims, &cut()), &Profile::higraph());
     let (edges, next) =
         expand_distributive(grown.value(), id(50), 1, 0, &DescentPool::with_limit(1));
     assert_eq!(edges.len(), 1);
@@ -90,7 +91,7 @@ fn case_3_laminar_chapters_and_overlapping_blobs() {
 
 #[test]
 fn case_4_zooming_links_ignores_a_new_member() {
-    let before = Higraph::read(&code_shape_claims(), &Profile::higraph(), &cut());
+    let before = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph());
     let zoomed = project(
         before.value().forest(),
         before.value().bigraph().links(),
@@ -102,7 +103,7 @@ fn case_4_zooming_links_ignores_a_new_member() {
     .expect("chapters resolve");
     let mut claims = code_shape_claims();
     claims.push(member(92, 8, 12));
-    let after = Higraph::read(&claims, &Profile::higraph(), &cut());
+    let after = Higraph::read(&admit(&claims, &cut()), &Profile::higraph());
     let zoomed_after = project(
         after.value().forest(),
         after.value().bigraph().links(),
@@ -138,7 +139,7 @@ fn case_6_a_member_cycle_is_a_report() {
     }
     .load(&db)
     .unwrap();
-    let shape = Higraph::read(&claims, &Profile::higraph(), &sealed)
+    let shape = Higraph::read(&admit(&claims, &sealed), &Profile::higraph())
         .into_parts()
         .0;
     assert!(
@@ -155,14 +156,54 @@ fn case_6_a_member_cycle_is_a_report() {
 }
 
 #[test]
+fn an_and_decomposition_does_not_flag_orthogonal_regions() {
+    let mut claims = code_shape_claims();
+    claims.push(
+        Claim::new(
+            id(70),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("decomposition"),
+        )
+        .with_directionality(Directionality::Directed)
+        .with_endpoints(vec![Endpoint::new(Role::new("blob"), id(14)).with_polarity(Polarity::Tail)])
+        .with_payload(b"AND".to_vec()),
+    );
+    let shape = view(&claims);
+    assert!(
+        !shape.region_report().multiply_assigned.contains(&id(13)),
+        "AND regions are orthogonal"
+    );
+}
+
+#[test]
+fn a_one_ended_port_declaration_is_a_contract_violation() {
+    let mut claims = code_shape_claims();
+    claims.retain(|claim| claim.id() != id(60) && claim.id() != id(61));
+    claims.push(
+        Claim::new(
+            id(62),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("port"),
+        )
+        .with_endpoints(vec![Endpoint::new(Role::new("soil"), id(16))]),
+    );
+    let bare = Bigraph::read(&admit(&claims, &cut()), &Profile::bigraph())
+        .into_parts()
+        .0;
+    assert!(bare.port_contract().contains(&id(16)));
+}
+
+#[test]
 fn case_9_unbound_ports_and_unchanged_parents() {
-    let bare = Bigraph::read(&code_shape_without_binding(), &Profile::bigraph(), &cut())
+    let bare = Bigraph::read(&admit(&code_shape_without_binding(), &cut()), &Profile::bigraph())
         .into_parts()
         .0;
-    let bound_h = Higraph::read(&code_shape_claims(), &Profile::higraph(), &cut())
+    let bound_h = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph())
         .into_parts()
         .0;
-    let bound = Bigraph::read(&code_shape_claims(), &Profile::bigraph(), &cut())
+    let bound = Bigraph::read(&admit(&code_shape_claims(), &cut()), &Profile::bigraph())
         .into_parts()
         .0;
     assert!(bare.port_contract().contains(&id(16)));

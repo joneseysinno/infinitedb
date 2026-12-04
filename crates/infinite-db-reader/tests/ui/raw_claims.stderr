@@ -1,0 +1,23 @@
+error[E0061]: this function takes 2 arguments but 3 arguments were supplied
+ --> tests/ui/raw_claims.rs:5:13
+  |
+5 |     let _ = infinite_db_reader::family::higraph::Higraph::read(&claims, &profile, &cut);
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^                    ---- unexpected argument #3 of type `&SealedCut`
+  |
+note: expected `&Admitted`, found `&Vec<Claim>`
+ --> tests/ui/raw_claims.rs:5:64
+  |
+5 |     let _ = infinite_db_reader::family::higraph::Higraph::read(&claims, &profile, &cut);
+  |                                                                ^^^^^^^
+  = note: expected reference `&Admitted`
+             found reference `&Vec<infinite_db::Claim>`
+note: associated function defined here
+ --> src/family/higraph.rs
+  |
+  |     pub fn read(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+  |            ^^^^
+help: remove the extra argument
+  |
+5 -     let _ = infinite_db_reader::family::higraph::Higraph::read(&claims, &profile, &cut);
+5 +     let _ = infinite_db_reader::family::higraph::Higraph::read(/* &Admitted */, &profile);
+  |

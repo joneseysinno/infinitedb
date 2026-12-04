@@ -14,6 +14,7 @@ use infinite_db_reader::fixture::conflict_claims;
 use infinite_db_reader::mono::Resolved;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::CutSource;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -71,7 +72,7 @@ fn both_writes_succeed_and_the_reports_name_them() {
     assert!(claims.iter().any(|claim| claim.id() == id(1)));
     assert!(claims.iter().any(|claim| claim.id() == id(2)));
 
-    let forest = PlaceForest::from_claims(&claims, &Profile::place_forest(), &cut)
+    let forest = PlaceForest::from_claims(&admit(&claims, &cut), &Profile::place_forest())
         .into_parts()
         .0;
     assert!(
@@ -85,7 +86,7 @@ fn both_writes_succeed_and_the_reports_name_them() {
         forest.parent_of(id(30)),
         Resolved::Unresolved { .. }
     ));
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &cut)
+    let higraph = Higraph::read(&admit(&claims, &cut), &Profile::higraph())
         .into_parts()
         .0;
     assert!(
@@ -111,15 +112,11 @@ fn one_revised_place_claim_is_a_move() {
     let later_cut = SealedCut::at_ceiling(RevisionId::legacy(2));
     let first = place(1, 10, 30, 1);
     let moved = place(1, 20, 30, 2);
-    let early = PlaceForest::from_claims(
-        std::slice::from_ref(&first),
-        &Profile::place_forest(),
-        &early_cut,
-    )
+    let early = PlaceForest::from_claims(&admit(&[first.clone(), moved.clone()], &early_cut), &Profile::place_forest())
     .into_parts()
     .0;
     assert!(matches!(early.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(10)));
-    let later = PlaceForest::from_claims(&[first, moved], &Profile::place_forest(), &later_cut)
+    let later = PlaceForest::from_claims(&admit(&[first, moved], &later_cut), &Profile::place_forest())
         .into_parts()
         .0;
     assert!(matches!(later.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(20)));

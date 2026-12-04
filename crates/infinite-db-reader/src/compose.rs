@@ -116,6 +116,11 @@ pub fn compose(
         .filter_map(|(node, index)| bound.get(index).map(|root| (*node, *root)))
         .collect();
 
+    if outer.profile() != inner.profile() {
+        report.clashes.push("profiles differ".into());
+    }
+    let profile = outer.profile().clone();
+
     let mut claims = Vec::new();
     let mut place_n = 1u128;
     for node in outer.forest().node_ids() {
@@ -126,13 +131,29 @@ pub fn compose(
             if removed.contains(&parent) {
                 continue;
             }
-            claims.push(place_claim(place_n, parent, node, site_value(outer, node)));
+            claims.push(place_from(
+                outer.forest(),
+                place_n,
+                parent,
+                node,
+                node,
+                true,
+                &profile,
+            ));
             place_n += 1;
         }
     }
     for (site, root) in &root_for_site {
         if let crate::mono::Resolved::Known(Some(parent)) = outer.parent_of(*site) {
-            claims.push(place_claim(place_n, parent, *root, None));
+            claims.push(place_from(
+                outer.forest(),
+                place_n,
+                parent,
+                *root,
+                *site,
+                false,
+                &profile,
+            ));
             place_n += 1;
         }
     }
@@ -141,22 +162,146 @@ pub fn compose(
             continue;
         }
         for parent in inner.forest().parent_candidates(node) {
-            claims.push(place_claim(place_n, parent, node, site_value(inner, node)));
+            claims.push(place_from(
+                inner.forest(),
+                place_n,
+                parent,
+                node,
+                node,
+                true,
+                &profile,
+            ));
             place_n += 1;
         }
     }
-    for edge in outer
+    claims.extend(fuse_links(outer, inner, &profile, &mut report));
+    let admitted = crate::source::admit(&claims, cut);
+    let view = Bigraph::read(&admitted, &profile);
+    let (view, _) = view.into_parts();
+    Sealed::new((view, report), cut)
+}
+
+fn fuse_links(
+    outer: &Bigraph,
+    inner: &Bigraph,
+    profile: &Profile,
+    report: &mut CompositionReport,
+) -> Vec<Claim> {
+    let name_of = |edge: &crate::claim_graph::Edge| -> Vec<u64> {
+        let mut values = Vec::new();
+        for end in &edge.ends {
+            for (tag, value) in &end.tags {
+                if *tag == profile.name_tag {
+                    values.push(*value);
+                }
+            }
+        }
+        values.sort();
+        values.dedup();
+        values
+    };
+    let mut by_name: BTreeMap<u64, (Vec<&crate::claim_graph::Edge>, Vec<&crate::claim_graph::Edge>)> =
+        BTreeMap::new();
+    let mut plain = Vec::new();
+    for (side, edge) in outer
         .links()
         .edges()
         .into_iter()
-        .chain(inner.links().edges())
+        .map(|edge| (0u8, edge))
+        .chain(inner.links().edges().into_iter().map(|edge| (1u8, edge)))
     {
-        claims.push(edge.claim.clone());
+        let names = name_of(edge);
+        if names.is_empty() {
+            plain.push(edge.claim.clone());
+            continue;
+        }
+        for name in names {
+            let entry = by_name.entry(name).or_default();
+            if side == 0 {
+                entry.0.push(edge);
+            } else {
+                entry.1.push(edge);
+            }
+        }
     }
-    let profile = Profile::bigraph();
-    let view = Bigraph::read(&claims, &profile, cut);
-    let (view, _) = view.into_parts();
-    Sealed::new((view, report), cut)
+    let mut fused_ids = BTreeSet::new();
+    let mut claims = plain;
+    for (name, (outer_edges, inner_edges)) in &by_name {
+        let arity = |edges: &[&crate::claim_graph::Edge]| -> usize {
+            edges
+                .iter()
+                .flat_map(|edge| edge.ends.iter())
+                .filter(|end| {
+                    end.tags
+                        .iter()
+                        .any(|(tag, value)| *tag == profile.name_tag && *value == *name)
+                })
+                .count()
+        };
+        if outer_edges.is_empty() {
+            report.clashes.push(format!("name {name} unbound"));
+            for edge in inner_edges {
+                if fused_ids.insert(edge.id) {
+                    claims.push(edge.claim.clone());
+                }
+            }
+            continue;
+        }
+        if !inner_edges.is_empty() && arity(outer_edges) != arity(inner_edges) {
+            report.arity_mismatches.push(*name);
+        }
+        if inner_edges.is_empty() {
+            for edge in outer_edges {
+                if fused_ids.insert(edge.id) {
+                    claims.push(edge.claim.clone());
+                }
+            }
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut ends = Vec::new();
+        let mut weight = 0u64;
+        let mut source = None;
+        for edge in outer_edges.iter().chain(inner_edges.iter()) {
+            fused_ids.insert(edge.id);
+            ids.push(edge.id.raw());
+            weight = weight.saturating_add(edge.weight);
+            if source.is_none() {
+                source = Some(edge.claim.clone());
+            }
+            ends.extend(edge.ends.iter().cloned());
+        }
+        ids.sort();
+        ends.sort_by_key(|end| (end.node, end.role.clone(), end.polarity as u8));
+        ends.dedup_by(|left, right| left.node == right.node && left.polarity == right.polarity);
+        let id = crate::combinator::derived_id(&ids);
+        let source = source.expect("fused edges");
+        let mut tags = TagSet::new();
+        tags.insert(profile.weight_tag, weight.max(1));
+        let endpoints = ends
+            .iter()
+            .map(|end| {
+                let mut endpoint = Endpoint::new(Role::new(&end.role), end.node).with_polarity(end.polarity);
+                if !end.tags.is_empty() {
+                    let mut set = TagSet::new();
+                    for (tag, value) in &end.tags {
+                        set.insert(*tag, *value);
+                    }
+                    endpoint = endpoint.with_tags(set);
+                }
+                endpoint
+            })
+            .collect();
+        claims.push(
+            Claim::new(id, source.revision(), source.scope(), source.kind().clone())
+                .with_directionality(source.directionality())
+                .with_provenance(source.provenance().clone())
+                .with_endpoints(endpoints)
+                .with_tags(tags),
+        );
+    }
+    let _ = fused_ids;
+    claims
 }
 
 /// Page of implied edges for distributive endpoints of `edge` (D-R13).
@@ -214,29 +359,45 @@ fn attach_is_distributive(end: &crate::claim_graph::End, tag: TagId) -> bool {
         )
 }
 
-fn site_value(view: &Bigraph, node: NodeId) -> Option<u64> {
-    view.sites()
-        .iter()
-        .find(|(site, _)| *site == node)
-        .map(|(_, value)| *value)
-}
-
-fn place_claim(id: u128, parent: NodeId, child: NodeId, site: Option<u64>) -> Claim {
+fn place_from(
+    forest: &crate::family::place::PlaceForest,
+    salt: u128,
+    parent: NodeId,
+    child: NodeId,
+    witness: NodeId,
+    keep_tags: bool,
+    profile: &Profile,
+) -> Claim {
+    let source = forest.place_claims().iter().find(|claim| {
+        claim
+            .endpoints()
+            .iter()
+            .any(|end| end.node() == parent)
+            && claim.endpoints().iter().any(|end| end.node() == witness)
+    });
+    let revision = source
+        .map(|claim| claim.revision())
+        .unwrap_or(RevisionId::legacy(1));
+    let scope = source.map(|claim| claim.scope()).unwrap_or(SpaceId(1));
+    let provenance = source
+        .map(|claim| claim.provenance().clone())
+        .unwrap_or_default();
     let mut claim = Claim::new(
-        NodeId::from_raw(derived_id(&[id, parent.raw(), child.raw()]).raw()),
-        RevisionId::legacy(1),
-        SpaceId(1),
-        Kind::new("place"),
+        NodeId::from_raw(derived_id(&[salt, parent.raw(), child.raw()]).raw()),
+        revision,
+        scope,
+        Kind::new(&profile.containment_kind),
     )
     .with_directionality(Directionality::Directed)
+    .with_provenance(provenance)
     .with_endpoints(vec![
         Endpoint::new(Role::new("container"), parent).with_polarity(Polarity::Tail),
         Endpoint::new(Role::new("child"), child).with_polarity(Polarity::Head),
     ]);
-    if let Some(value) = site {
-        let mut tags = TagSet::new();
-        tags.insert(Profile::bigraph().site_tag, value);
-        claim = claim.with_tags(tags);
+    if keep_tags {
+        if let Some(source) = source {
+            claim = claim.with_tags(source.tags().clone());
+        }
     }
     claim
 }

@@ -1,9 +1,14 @@
 //! Where a read's claims come from.
 //!
-//! All three sources yield the latest non-tombstoned revision of each id,
-//! using [`FeedConsumer::merge_delta`].
+//! Visible claims are the non-tombstoned winners of a join over claim id.
+//! The join keeps the greatest `(revision, tombstone, session, encoding)`, so
+//! chunk order cannot resurrect a tombstone (INV-R-REBUILD).
+
+use std::collections::BTreeMap;
+use std::cmp::Ordering;
 
 use infinite_db::claim::Claim;
+use infinite_db::claim_codec;
 use infinite_db::kind::Kind;
 use infinite_db::reader_sdk::FeedConsumer;
 use infinite_db::sealed_cut::SealedCut;
@@ -12,9 +17,95 @@ use infinite_db::{FeedError, InfiniteDb, NodeId, SpaceId};
 
 use crate::ReaderError;
 
+/// Claims [`SealedCut::admits`] has already filtered. Family constructors that
+/// seal a view take this, not a raw slice (D-R7).
+#[derive(Debug, Clone)]
+pub struct Admitted {
+    claims: Vec<Claim>,
+    cut: SealedCut,
+}
+
+impl Admitted {
+    /// The admitted claims, latest live revision of each id.
+    pub fn claims(&self) -> &[Claim] {
+        &self.claims
+    }
+
+    /// The cut that admitted these claims.
+    pub fn cut(&self) -> &SealedCut {
+        &self.cut
+    }
+}
+
+impl std::ops::Deref for Admitted {
+    type Target = [Claim];
+
+    fn deref(&self) -> &Self::Target {
+        &self.claims
+    }
+}
+
+/// Keep claims `cut` admits, then the latest live revision of each id.
+pub fn admit(claims: &[Claim], cut: &SealedCut) -> Admitted {
+    let kept: Vec<Claim> = claims
+        .iter()
+        .filter(|claim| cut.admits(claim))
+        .cloned()
+        .collect();
+    Admitted {
+        claims: latest(&kept),
+        cut: cut.clone(),
+    }
+}
+
 /// Latest non-tombstoned revision of each id.
+///
+/// Tombstones stay in the join until this filter, so an older live revision
+/// cannot return after its tombstone has been seen.
 pub fn latest(claims: &[Claim]) -> Vec<Claim> {
-    FeedConsumer::merge_delta(claims, &[])
+    visible(&join_all(claims))
+}
+
+/// Join every claim. The greatest rank wins. Tombstones are values.
+pub(crate) fn join_all(claims: &[Claim]) -> BTreeMap<NodeId, Claim> {
+    let mut by_id = BTreeMap::new();
+    for claim in claims {
+        join_claim(&mut by_id, claim);
+    }
+    by_id
+}
+
+pub(crate) fn join_claim(by_id: &mut BTreeMap<NodeId, Claim>, claim: &Claim) {
+    match by_id.get(&claim.id()) {
+        Some(current) if !claim_beats(claim, current) => {}
+        _ => {
+            by_id.insert(claim.id(), claim.clone());
+        }
+    }
+}
+
+/// Strict total order: revision, then tombstone, then session, then encoding.
+pub(crate) fn claim_beats(incoming: &Claim, current: &Claim) -> bool {
+    rank(incoming).cmp(&rank(current)) == Ordering::Greater
+}
+
+fn rank(claim: &Claim) -> (infinite_db::RevisionId, bool, u32, Vec<u8>) {
+    (
+        claim.revision(),
+        claim.tombstone(),
+        claim.session().0,
+        claim_codec::encode_claim(claim),
+    )
+}
+
+pub(crate) fn visible(by_id: &BTreeMap<NodeId, Claim>) -> Vec<Claim> {
+    let mut out: Vec<Claim> = by_id
+        .values()
+        .filter(|claim| !claim.tombstone())
+        .cloned()
+        .collect();
+    out.sort_by_key(Claim::id);
+    out
 }
 
 /// Claims admitted by a cut, optionally restricted to scopes.
@@ -28,13 +119,16 @@ pub struct CutSource {
 
 impl CutSource {
     /// Load through `bootstrap`, then keep the latest live revision of each id.
-    pub fn load(&self, db: &InfiniteDb) -> Result<Vec<Claim>, ReaderError> {
+    pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
         let (base, _) = db.bootstrap(&self.cut)?;
-        let mut claims = FeedConsumer::merge_delta(&base, &[]);
+        let mut claims = latest(&base);
         if let Some(scopes) = &self.scopes {
             claims.retain(|claim| scopes.contains(&claim.scope()));
         }
-        Ok(claims)
+        Ok(Admitted {
+            claims,
+            cut: self.cut.clone(),
+        })
     }
 }
 
@@ -54,23 +148,30 @@ impl FrameSource {
     ///
     /// Frame definitions and judgments are not testimony, so they are absent
     /// here even when [`CutSource`] still returns them.
-    pub fn load(&self, db: &InfiniteDb) -> Result<Vec<Claim>, ReaderError> {
+    pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
         let resolved = db.inner().query_frame(self.frame, self.scope, &self.cut)?;
         let claims: Vec<Claim> = resolved.into_iter().map(|row| row.claim).collect();
-        Ok(FeedConsumer::merge_delta(&claims, &[]))
+        Ok(Admitted {
+            claims: latest(&claims),
+            cut: self.cut.clone(),
+        })
     }
 
     /// One kind, through `iterate_kind`.
-    pub fn load_kind(&self, db: &InfiniteDb, kind: &Kind) -> Result<Vec<Claim>, ReaderError> {
+    pub fn load_kind(&self, db: &InfiniteDb, kind: &Kind) -> Result<Admitted, ReaderError> {
         let claims = db.iterate_kind(self.frame, self.scope, kind, &self.cut)?;
-        Ok(FeedConsumer::merge_delta(&claims, &[]))
+        Ok(Admitted {
+            claims: latest(&claims),
+            cut: self.cut.clone(),
+        })
     }
 }
 
 /// A live tail merged onto a snapshot.
 #[derive(Debug, Clone)]
 pub struct FeedSource {
-    /// Latest live claims merged so far.
+    by_id: BTreeMap<NodeId, Claim>,
+    /// Latest live claims merged so far. Tombstones are absent here and kept in the join.
     pub claims: Vec<Claim>,
     /// Cursor past the last merged revision of each session.
     pub cursor: VersionVector,
@@ -81,13 +182,16 @@ impl FeedSource {
     pub fn bootstrap(db: &InfiniteDb, cut: &SealedCut) -> Result<Self, ReaderError> {
         let consumer = FeedConsumer::new(cut.vector().clone());
         let (base, _) = consumer.bootstrap(db.inner(), cut)?;
-        Ok(Self {
-            claims: FeedConsumer::merge_delta(&base, &[]),
+        let mut source = Self {
+            by_id: BTreeMap::new(),
+            claims: Vec::new(),
             cursor: cut.vector().clone(),
-        })
+        };
+        source.apply_chunk(&base);
+        Ok(source)
     }
 
-    /// Merge one feed chunk. Tombstones drop their id. Newer revisions replace.
+    /// Merge one feed chunk. The join keeps tombstones, so a later older revision cannot return.
     pub fn apply_chunk(&mut self, chunk: &[Claim]) {
         for claim in chunk {
             let seen = self
@@ -97,8 +201,9 @@ impl FeedSource {
             if claim.revision() > seen {
                 self.cursor.0.insert(claim.session(), claim.revision());
             }
+            join_claim(&mut self.by_id, claim);
         }
-        self.claims = FeedConsumer::merge_delta(&self.claims, chunk);
+        self.claims = visible(&self.by_id);
     }
 
     /// Persist the cursor with [`FeedConsumer::save_cursor`].

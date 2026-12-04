@@ -30,6 +30,10 @@ pub struct FlowVector {
     pub delta: Vec<i32>,
     /// [`quantize_direction`] of `delta`.
     pub quantized: Vec<u32>,
+    /// Hops the tail was lifted to a direct child of the chart container.
+    pub lift_tail: usize,
+    /// Hops the head was lifted to a direct child of the chart container.
+    pub lift_head: usize,
 }
 
 /// One axis of `quantize_direction`. Copied from `reader_sdk::quantize_axis`.
@@ -130,8 +134,10 @@ fn vector_of(
     let tail = *tails.first()?;
     let head = *heads.first()?;
     let container = common_chart(forest, chart, tail, head)?;
-    let tail_key = chart.key_in(tail, container)?;
-    let head_key = chart.key_in(head, container)?;
+    let (tail_at, tail_hops) = lift_under(forest, tail, container);
+    let (head_at, head_hops) = lift_under(forest, head, container);
+    let tail_key = chart.key_in(tail_at, container)?;
+    let head_key = chart.key_in(head_at, container)?;
     if tail_key.lane_count() != head_key.lane_count() {
         return None;
     }
@@ -139,14 +145,32 @@ fn vector_of(
         .lanes
         .iter()
         .zip(head_key.lanes.iter())
-        .map(|(from, to)| lane_coord(to) - lane_coord(from))
+        .map(|(from, to)| lane_delta(from, to))
         .collect();
     let quantized = quantize_direction(&delta, DEFAULT_BITS_PER_AXIS);
     Some(FlowVector {
         edge,
         delta,
         quantized,
+        lift_tail: tail_hops,
+        lift_head: head_hops,
     })
+}
+
+/// The ancestor of `node` that is a direct child of `container`, and the hop count.
+fn lift_under(forest: &PlaceForest, node: NodeId, container: NodeId) -> (NodeId, usize) {
+    let crate::mono::Resolved::Known(chain) = forest.ancestors_of(node) else {
+        return (node, 0);
+    };
+    if chain.first().copied() == Some(container) {
+        return (node, 0);
+    }
+    for (index, ancestor) in chain.iter().enumerate() {
+        if chain.get(index + 1).copied() == Some(container) {
+            return (*ancestor, index + 1);
+        }
+    }
+    (node, 0)
 }
 
 fn common_chart(
@@ -162,9 +186,11 @@ fn common_chart(
     let mut best: Option<(usize, NodeId)> = None;
     let mut guard = 0;
     while let Some(node) = cursor {
+        let (tail_at, _) = lift_under(forest, tail, node);
+        let (head_at, _) = lift_under(forest, head, node);
         if chart.has_chart(node)
-            && chart.key_in(tail, node).is_some()
-            && chart.key_in(head, node).is_some()
+            && chart.key_in(tail_at, node).is_some()
+            && chart.key_in(head_at, node).is_some()
         {
             let depth = match forest.depth_of(node) {
                 crate::mono::Resolved::Known(depth) => depth,
@@ -186,13 +212,16 @@ fn common_chart(
     best.map(|(_, node)| node)
 }
 
-fn lane_coord(lane: &Lane) -> i32 {
-    let bits = u32::from(lane.len_bits.min(31));
-    if bits == 0 {
+/// Difference at the coarser length. Refining a lane appends digits and does not change this.
+fn lane_delta(from: &Lane, to: &Lane) -> i32 {
+    let coarse = u32::from(from.len_bits.min(to.len_bits).min(63));
+    if coarse == 0 {
         return 0;
     }
-    let shift = 64 - bits;
-    (lane.bits >> shift) as i32
+    let shift = 64 - coarse;
+    let head = (to.bits >> shift) as i32;
+    let tail = (from.bits >> shift) as i32;
+    head.wrapping_sub(tail)
 }
 
 /// Nodes with a flow, for the reopen test.

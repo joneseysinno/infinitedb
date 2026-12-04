@@ -165,7 +165,7 @@ pub fn code_shape_claims() -> Vec<Claim> {
     shared_b = shared_b.with_tags(tag(profile.region_tag, 2));
     let mut topic_a = member(40, 14, 13);
     topic_a = topic_a.with_tags(tag(profile.region_tag, 1));
-    let mut topic_b = member(41, 15, 13);
+    let mut topic_b = member(41, 14, 13);
     topic_b = topic_b.with_tags(tag(profile.region_tag, 2));
     let mut distributive = undirected(50, &[11, 10]);
     let mut ends = distributive.endpoints().to_vec();

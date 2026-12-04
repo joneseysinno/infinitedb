@@ -5,15 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
 use infinite_db::kind::Polarity;
 
 use crate::cap::{Containment, Incidence};
-use crate::claim_graph::{ClaimGraph, kind_claims};
+use crate::claim_graph::{ClaimGraph, endpoint_polarity, kind_claims};
 use crate::mono::{Resolved, Sealed};
 use crate::profile::Profile;
+use crate::source::Admitted;
 
 /// A node with more than one parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +44,20 @@ pub struct PlaceForest {
     report: PlaceReport,
     cycle_nodes: BTreeSet<NodeId>,
     links: ClaimGraph,
+    place_claims: Vec<Claim>,
     /// Child, container, raw place payload. Decoded by the chart feature.
     placed: BTreeMap<NodeId, Vec<(NodeId, Vec<u8>)>>,
 }
 
 impl PlaceForest {
-    /// Resolve `profile.containment_kind` edges at `cut`.
-    pub fn from_claims(claims: &[Claim], profile: &Profile, cut: &SealedCut) -> Sealed<Self> {
-        Sealed::new(Self::resolve(claims, profile), cut)
+    /// Resolve `profile.containment_kind` edges at the cut that admitted `claims`.
+    pub fn from_claims(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+        Sealed::new(Self::resolve(admitted.claims(), profile), admitted.cut())
+    }
+
+    /// Place claims that built this forest, including conflicts.
+    pub fn place_claims(&self) -> &[Claim] {
+        &self.place_claims
     }
 
     /// The sealed report.
@@ -78,13 +84,15 @@ impl PlaceForest {
         let mut parents: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
         let mut nodes = BTreeSet::new();
         let mut placed: BTreeMap<NodeId, Vec<(NodeId, Vec<u8>)>> = BTreeMap::new();
+        let mut place_claims = Vec::new();
         for claim in kind_claims(claims, &profile.containment_kind) {
-            let Some(container) = endpoint(&claim, Polarity::Tail) else {
+            let Some(container) = endpoint(&claim, Polarity::Tail, profile) else {
                 continue;
             };
-            let Some(child) = endpoint(&claim, Polarity::Head) else {
+            let Some(child) = endpoint(&claim, Polarity::Head, profile) else {
                 continue;
             };
+            place_claims.push(claim.clone());
             nodes.insert(container);
             nodes.insert(child);
             parents.entry(child).or_default().insert(container);
@@ -145,6 +153,7 @@ impl PlaceForest {
             report,
             cycle_nodes,
             links: ClaimGraph::from_claims(claims, profile),
+            place_claims,
             placed,
         }
     }
@@ -261,11 +270,11 @@ impl Containment for PlaceForest {
     }
 }
 
-fn endpoint(claim: &Claim, polarity: Polarity) -> Option<NodeId> {
+fn endpoint(claim: &Claim, polarity: Polarity, profile: &Profile) -> Option<NodeId> {
     claim
         .endpoints()
         .iter()
-        .find(|end| end.polarity() == polarity)
+        .find(|end| endpoint_polarity(end, profile) == polarity)
         .map(|end| end.node())
 }
 

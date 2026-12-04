@@ -15,6 +15,7 @@ use infinite_db_reader::family::graph::simple_graph;
 use infinite_db_reader::incremental::{FeedAction, IncrementalGraph, on_feed_error};
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::{CutSource, latest};
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -91,6 +92,66 @@ fn a_saved_cursor_reopens_onto_the_later_cut() {
 }
 
 #[test]
+fn a_stale_cut_does_not_drop_claims_the_cursor_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claims(&session, vec![link(1, 1, 2, 1), link(2, 2, 3, 1)])
+        .unwrap();
+    db.commit(&session).unwrap();
+    let early = db.seal(Duration::from_secs(5)).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, link(3, 3, 4, 1)).unwrap();
+    db.commit(&session).unwrap();
+    let later = db.seal(Duration::from_secs(5)).unwrap();
+    let view = IncrementalGraph::bootstrap(&db, Profile::hypergraph(), &later).unwrap();
+    let cursor = dir.path().join("cursor.bin");
+    view.save_cursor(&cursor).unwrap();
+    let resumed = IncrementalGraph::resume(&db, Profile::hypergraph(), &cursor, &early).unwrap();
+    assert_eq!(resumed.bootstraps(), 0);
+    let cold = IncrementalGraph::bootstrap(&db, Profile::hypergraph(), &later).unwrap();
+    assert_eq!(edge_keys(&resumed.view()), edge_keys(&cold.view()));
+    assert!(edge_keys(&resumed.view()).len() >= 3);
+}
+
+#[test]
+fn shuffled_chunks_match_a_cold_build() {
+    let mut state = 0x1234_5678_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state
+    };
+    let mut claims = Vec::new();
+    for n in 1..30u128 {
+        let revision = (next() % 6) + 1;
+        let mut claim = link(n, n, n + 1, revision);
+        if next() % 5 == 0 {
+            claim = claim
+                .with_tombstone(true)
+                .at_revision(RevisionId::legacy(revision + 2));
+        }
+        claims.push(claim);
+        if next() % 3 == 0 {
+            claims.push(link(n, n, n + 2, revision.saturating_sub(1).max(1)));
+        }
+    }
+    for _ in 0..claims.len() {
+        let i = (next() as usize) % claims.len();
+        let j = (next() as usize) % claims.len();
+        claims.swap(i, j);
+    }
+    claims.extend(claims.clone());
+    let cold = ClaimGraph::from_claims(&claims, &Profile::hypergraph());
+    for width in [1usize, 3, 8, 40] {
+        let mut view = IncrementalGraph::from_claims(Profile::hypergraph(), Vec::new());
+        for chunk in claims.chunks(width) {
+            view.apply(chunk);
+        }
+        assert_eq!(edge_keys(&view.view()), edge_keys(&cold), "width {width}");
+    }
+}
+
+#[test]
 fn feed_errors_ask_for_a_rebuild() {
     let behind = FeedError::BehindRetention {
         oldest_available: VersionVector::default(),
@@ -141,16 +202,8 @@ fn a_sealed_answer_survives_compaction_reopen_and_reshard() {
         ..OpenOptions::default()
     };
     let other = InfiniteDb::open_with(other_dir.path(), options).unwrap();
-    other.inner().merge_claims(exported.clone()).unwrap();
-    let ceiling = SealedCut::at_ceiling(RevisionId::legacy(u64::MAX));
-    let from_export = simple_graph(&latest(&exported), &Profile::graph(), &ceiling);
-    let copied = other.inner().export_claims();
-    let from_copy = simple_graph(&latest(&copied), &Profile::graph(), &ceiling);
-    assert_eq!(
-        from_export.value().graph().edges().len(),
-        from_copy.value().graph().edges().len()
-    );
-    assert!(from_copy.value().graph().edges().len() >= before.len());
+    other.inner().merge_claims(exported).unwrap();
+    assert_eq!(read_edges(&other, &cut), before);
 }
 
 fn read_edges(db: &InfiniteDb, cut: &SealedCut) -> BTreeSet<(BTreeSet<NodeId>, u64)> {
@@ -160,7 +213,7 @@ fn read_edges(db: &InfiniteDb, cut: &SealedCut) -> BTreeSet<(BTreeSet<NodeId>, u
     }
     .load(db)
     .unwrap();
-    simple_graph(&claims, &Profile::graph(), cut)
+    simple_graph(&admit(&claims, cut), &Profile::graph())
         .value()
         .graph()
         .edges()

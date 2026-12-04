@@ -55,8 +55,8 @@ pub struct Sealed<T> {
 }
 
 impl<T> Sealed<T> {
-    /// Fix `value` at `cut`.
-    pub fn new(value: T, cut: &SealedCut) -> Self {
+    /// Fix `value` at `cut`. Crate-private so a caller cannot stamp an arbitrary cut (D-R7).
+    pub(crate) fn new(value: T, cut: &SealedCut) -> Self {
         Self {
             value,
             cut: cut.clone(),

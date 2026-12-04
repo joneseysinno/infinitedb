@@ -211,9 +211,6 @@ pub fn star_contract(expanded: &Expanded) -> ClaimGraph {
                 ends.push(end.clone());
             }
         }
-        if ends.is_empty() {
-            ends = original.ends.clone();
-        }
         let mut edge = original.clone();
         edge.ends = ends;
         edges.insert(*hub, edge);
@@ -356,7 +353,19 @@ pub fn project(
         }
     };
     let lifted = lift_graph(links, lift);
-    Sealed::new(Ok(lifted.merge_parallel()), cut)
+    Sealed::new(Ok(drop_loops(&lifted).merge_parallel()), cut)
+}
+
+fn drop_loops(links: &ClaimGraph) -> ClaimGraph {
+    let mut edges = BTreeMap::new();
+    for edge in links.edges() {
+        let distinct: BTreeSet<NodeId> = edge.ends.iter().map(|end| end.node).collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        edges.insert(edge.id, edge.clone());
+    }
+    pack(links.profile_name(), std::iter::empty(), edges)
 }
 
 /// Edges whose endpoints all lie in the subtree of `root`.

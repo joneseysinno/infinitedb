@@ -18,6 +18,7 @@ use infinite_db_reader::fixture::mix_claims;
 use infinite_db_reader::mono::Resolved;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::CutSource;
+use infinite_db_reader::admit;
 
 fn cut() -> SealedCut {
     SealedCut::at_ceiling(RevisionId::legacy(1))
@@ -64,11 +65,11 @@ fn one_ledger_answers_every_family() {
     let binary = undirected_links(&claims, true);
     let wide = undirected_links(&claims, false);
     let graph = Profile::graph();
-    let simple = simple_graph(&claims, &graph, &cut).into_parts().0;
+    let simple = simple_graph(&admit(&claims, &cut), &graph).into_parts().0;
     let multi = multi_graph(&claims, &Profile::multigraph());
     let hyper = hyper::read(&claims, &Profile::hypergraph());
     let directed = hyper::read(&claims, &Profile::directed_hypergraph());
-    let digraph = simple_graph(&claims, &Profile::digraph(), &cut)
+    let digraph = simple_graph(&admit(&claims, &cut), &Profile::digraph())
         .into_parts()
         .0;
 
@@ -98,14 +99,14 @@ fn one_ledger_answers_every_family() {
     assert!(heads.contains(&id(5)) && heads.contains(&id(6)) && heads.contains(&id(8)));
     assert!(!heads.contains(&id(10)));
 
-    let place = PlaceForest::from_claims(&claims, &Profile::place_forest(), &cut)
+    let place = PlaceForest::from_claims(&admit(&claims, &cut), &Profile::place_forest())
         .into_parts()
         .0;
     assert!(matches!(place.parent_of(id(11)), Resolved::Known(Some(parent)) if parent == id(4)));
-    let bigraph = Bigraph::read(&claims, &Profile::bigraph(), &cut)
+    let bigraph = Bigraph::read(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &cut)
+    let higraph = Higraph::read(&admit(&claims, &cut), &Profile::higraph())
         .into_parts()
         .0;
     assert_eq!(bigraph.links().edges().len(), hyper.graph().edges().len());
@@ -127,10 +128,9 @@ fn the_same_ledger_through_a_database_agrees() {
     }
     .load(&db)
     .unwrap();
-    let from_db = simple_graph(&stored, &Profile::graph(), &cut)
-        .into_parts()
-        .0;
-    let from_memory = simple_graph(&mix_claims(), &Profile::graph(), &cut)
+    let from_db = simple_graph(&stored, &Profile::graph()).into_parts().0;
+    let memory_cut = SealedCut::at_ceiling(RevisionId::legacy(1));
+    let from_memory = simple_graph(&admit(&mix_claims(), &memory_cut), &Profile::graph())
         .into_parts()
         .0;
     assert_eq!(

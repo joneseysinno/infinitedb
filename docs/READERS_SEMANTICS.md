@@ -54,15 +54,22 @@ A view built from a stored profile records that claim's `(id, revision)`.
 
 `TagRegistry` maps `(namespace, name)` to `TagId`. Each namespace owns a half-open
 id range. The reader namespace is `reader`, ids `0x0100_0000..0x0101_0000`, with
-`attach`, `region`, `site`, `name`, `weight`, and `profile` pre-registered.
-Overlapping ranges are a registry error. The registry persists as `tag_registry`
-claims. Two namespaces cannot receive the same id (INV-R-TAG-NAMESPACE).
+`attach`, `region`, `site`, `name`, `weight`, and `profile` pre-registered at
+fixed offsets. Every other id is `start + H(namespace, name) mod (end - start)`,
+so two registries that share a range agree without a counter. A hash collision
+is a registry error, the same way any other conflict is reported (D-R8).
+Overlapping ranges are a registry error, including when a reload sees two
+namespaces. Reload keeps the latest revision of each `tag_registry` claim
+(INV-R-TAG-NAMESPACE).
 
 ## D-R7 — Monotonicity is a type
 
 `Live<T>` may grow and never claims absence. `Sealed<T>` is built only from a
-`SealedCut`. `MonoClass` is `Monotone` or `NeedsSeal`; the pipeline class is the
-join. A `Not` selector is `NeedsSeal` because it claims absence.
+`SealedCut`, and `Sealed::new` is crate-private. A sealed family constructor
+takes `Admitted`, claims that `CutSource::load`, `FrameSource::load`, or
+`admit` have filtered with `SealedCut::admits`. `MonoClass` is `Monotone` or
+`NeedsSeal`; the pipeline class is the join. A `Not` selector is `NeedsSeal`
+because it claims absence.
 
 ## D-R8 — Conflicts are reports
 
@@ -127,7 +134,7 @@ pairs and three singletons.
 - **INV-R-PROFILE-EQUIV** — a built-in profile and the same profile stored as a claim build the same view.
 - **INV-R-FORGET** — dropping membership from a higraph yields the bigraph profile; dropping place from a bigraph yields the hypergraph profile.
 - **INV-R-EXPAND-ROUNDTRIP** — star expansion then star contraction restores the hyperedges.
-- **INV-R-ZOOM-PROJECTION** — zoom at depth d matches contracting every subtree below d.
+- **INV-R-ZOOM-PROJECTION** — zoom at depth d matches contracting every subtree below d. An edge whose endpoints lift to fewer than two nodes is dropped, the same rule as contraction.
 - **INV-R-ENCLOSURE-STORAGE** — membership edges do not change place parents, homes, or positions.
 - **INV-R-COMPOSE-ASSOC** — composition is associative where the bindings are defined.
 - **INV-R-FORKJOIN-EQUIV** — `DescentPool` matches the sequential map.

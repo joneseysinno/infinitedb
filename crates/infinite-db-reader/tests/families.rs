@@ -23,6 +23,7 @@ use infinite_db_reader::select::Selector;
 use infinite_db_reader::source::CutSource;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -75,7 +76,7 @@ fn place_at(edge: u128, parent: u128, child: u128, bits: &[bool]) -> Claim {
 fn graph_drops_wide_edges_and_hypergraph_keeps_them() {
     let claims = vec![link(1, &[1, 2]), link(2, &[1, 2, 3]), link(3, &[4, 5])];
     let cut = cut_at(1);
-    let simple = simple_graph(&claims, &Profile::graph(), &cut)
+    let simple = simple_graph(&admit(&claims, &cut), &Profile::graph())
         .into_parts()
         .0;
     let hyper = hyper::read(&claims, &Profile::hypergraph());
@@ -94,7 +95,7 @@ fn graph_drops_wide_edges_and_hypergraph_keeps_them() {
 fn parallel_edges_merge_only_in_the_simple_graph() {
     let claims = vec![link(1, &[1, 2]), link(2, &[2, 1])];
     let cut = cut_at(1);
-    let simple = simple_graph(&claims, &Profile::graph(), &cut)
+    let simple = simple_graph(&admit(&claims, &cut), &Profile::graph())
         .into_parts()
         .0;
     let multi = multi_graph(&claims, &Profile::multigraph());
@@ -133,8 +134,7 @@ fn incidence_matches_the_core_index() {
     profile.binary_only = false;
     let graph = ClaimGraph::from_claims(&claims, &profile);
     let from_core = db.incident(id(2), None, ReadView::Sealed(&cut)).unwrap();
-    let mut core_ids: BTreeSet<NodeId> = from_core.into_iter().map(|(edge, _)| edge).collect();
-    core_ids.retain(|edge| graph.edge(*edge).is_some());
+    let core_ids: BTreeSet<NodeId> = from_core.into_iter().map(|(edge, _)| edge).collect();
     let reader_ids: BTreeSet<NodeId> = graph.incident_edges(id(2)).iter().copied().collect();
     assert_eq!(reader_ids, core_ids);
 }
@@ -204,7 +204,7 @@ fn lowest_common_ancestor_matches_an_independent_intersection() {
         place(3, 2, 4),
         place(4, 3, 5),
     ];
-    let forest = PlaceForest::from_claims(&claims, &Profile::place_forest(), &cut_at(1))
+    let forest = PlaceForest::from_claims(&admit(&claims, &cut_at(1)), &Profile::place_forest())
         .into_parts()
         .0;
     let mut parents = BTreeMap::new();
@@ -238,7 +238,7 @@ fn lowest_common_ancestor_matches_an_independent_intersection() {
 #[test]
 fn two_parent_testimony_stays_unresolved_and_a_move_is_one_claim() {
     let claims = vec![place(1, 10, 30), place(2, 20, 30)];
-    let forest = PlaceForest::from_claims(&claims, &Profile::place_forest(), &cut_at(1))
+    let forest = PlaceForest::from_claims(&admit(&claims, &cut_at(1)), &Profile::place_forest())
         .into_parts()
         .0;
     assert!(matches!(
@@ -256,11 +256,7 @@ fn two_parent_testimony_stays_unresolved_and_a_move_is_one_claim() {
         Endpoint::new(Role::new("container"), id(20)).with_polarity(Polarity::Tail),
         Endpoint::new(Role::new("child"), id(30)).with_polarity(Polarity::Head),
     ]);
-    let later = PlaceForest::from_claims(
-        &[place(1, 10, 30).at_revision(RevisionId::legacy(1)), moved],
-        &Profile::place_forest(),
-        &cut_at(2),
-    )
+    let later = PlaceForest::from_claims(&admit(&[place(1, 10, 30).at_revision(RevisionId::legacy(1)), moved], &cut_at(2)), &Profile::place_forest())
     .into_parts()
     .0;
     assert!(matches!(later.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(20)));
@@ -270,12 +266,12 @@ fn two_parent_testimony_stays_unresolved_and_a_move_is_one_claim() {
 fn boundary_summary_ignores_an_interior_place_edge() {
     let claims = mix_claims();
     let cut = cut_at(1);
-    let before = Bigraph::read(&claims, &Profile::bigraph(), &cut)
+    let before = Bigraph::read(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
     let mut extra = claims.clone();
     extra.push(place(500, 4, 11));
-    let after = Bigraph::read(&extra, &Profile::bigraph(), &cut)
+    let after = Bigraph::read(&admit(&extra, &cut), &Profile::bigraph())
         .into_parts()
         .0;
     assert_eq!(
@@ -288,10 +284,10 @@ fn boundary_summary_ignores_an_interior_place_edge() {
 fn forgetting_membership_matches_a_direct_bigraph() {
     let claims = mix_claims();
     let cut = cut_at(1);
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &cut)
+    let higraph = Higraph::read(&admit(&claims, &cut), &Profile::higraph())
         .into_parts()
         .0;
-    let direct = Bigraph::read(&claims, &Profile::bigraph(), &cut)
+    let direct = Bigraph::read(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
     let forgotten = infinite_db_reader::combinator::forget_membership(&higraph);
@@ -307,11 +303,38 @@ fn forgetting_membership_matches_a_direct_bigraph() {
 
 #[test]
 fn a_stored_profile_roundtrips_and_selects_the_same_edges() {
-    let profile = Profile::hypergraph();
-    let claim = profile::to_claim(&profile, id(1), SpaceId(1));
-    let decoded = profile::from_claim(&claim).unwrap();
-    let claims = mix_claims();
-    let left = ClaimGraph::from_claims(&claims, &profile);
-    let right = ClaimGraph::from_claims(&claims, &decoded);
-    assert_eq!(left.edges().len(), right.edges().len());
+    let path = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(path.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let stored = profile::to_claim(&Profile::hypergraph(), id(900), SpaceId(1));
+    let mut written = mix_claims();
+    written.push(stored);
+    db.assert_claims(&session, written).unwrap();
+    db.commit(&session).unwrap();
+    let cut = db.seal(Duration::from_secs(5)).unwrap();
+    let loaded = CutSource {
+        cut: cut.clone(),
+        scopes: None,
+    }
+    .load(&db)
+    .unwrap();
+    let profile_claim = loaded
+        .iter()
+        .find(|claim| claim.kind().as_str() == "reader_profile")
+        .expect("profile claim");
+    let pinned = infinite_db_reader::claim_graph::from_stored(profile_claim, loaded.claims()).unwrap();
+    assert_eq!(
+        pinned.profile_pin(),
+        Some((profile_claim.id(), profile_claim.revision()))
+    );
+    let direct = ClaimGraph::from_claims(loaded.claims(), &Profile::hypergraph());
+    let keys = |graph: &ClaimGraph| {
+        graph
+            .edges()
+            .into_iter()
+            .map(|edge| (edge.id, edge.endpoint_key()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&pinned), keys(&direct));
+    assert!(!keys(&pinned).is_empty());
 }

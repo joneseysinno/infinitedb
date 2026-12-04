@@ -15,16 +15,18 @@ use infinite_db_reader::family::higraph::Higraph;
 use infinite_db_reader::family::hyper;
 use infinite_db_reader::fixture::mix_claims;
 use infinite_db_reader::profile::Profile;
+use infinite_db_reader::admit;
 
 fn main() {
     let claims = mix_claims();
     let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
+    let started = std::time::Instant::now();
 
     let hyper = hyper::read(&claims, &Profile::hypergraph());
     let systems = weak_components(&hyper, &cut).into_parts().0;
     assert!(!systems.is_empty());
 
-    let bigraph = Bigraph::read(&claims, &Profile::bigraph(), &cut)
+    let bigraph = Bigraph::read(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
     let building = project(bigraph.forest(), bigraph.links(), 1, &cut)
@@ -33,7 +35,7 @@ fn main() {
         .expect("place resolves");
     assert!(building.edges().len() <= bigraph.links().edges().len());
 
-    let higraph = Higraph::read(&claims, &Profile::higraph(), &cut)
+    let higraph = Higraph::read(&admit(&claims, &cut), &Profile::higraph())
         .into_parts()
         .0;
     assert_eq!(
@@ -60,7 +62,11 @@ fn main() {
         .collect();
     let chain = multi_graph(&spokes, &Profile::multigraph());
     let distance = dijkstra(&chain, NodeId::from_raw(5));
-    assert!(distance.contains_key(&NodeId::from_raw(5)));
+    assert_eq!(systems.len(), 8);
+    assert_eq!(building.edges().len(), 6);
+    assert_eq!(expanded.graph.nodes().len(), 14);
+    assert_eq!(distance.get(&NodeId::from_raw(7)).copied(), Some(2));
+    println!("appendix shapes in {:?}", started.elapsed());
     println!(
         "G-R-SES open; appendix shapes: {} systems, {} zoomed edges, intersection {}, star nodes {}",
         systems.len(),

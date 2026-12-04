@@ -309,6 +309,7 @@ mod tests {
             claim("link", &[1, 2]),
             claim("place", &[1, 2, 3]),
             claim("member", &[]),
+            rich_claim(),
         ];
         let selectors = sample_selectors();
         for claim in &samples {
@@ -344,6 +345,13 @@ mod tests {
             Selector::False,
             Selector::Kind("link".into()),
             Selector::KindIn(vec!["link".into(), "member".into()]),
+            Selector::Scope(SpaceId(4)),
+            Selector::TagPresent(TagId(7)),
+            Selector::TagEq(TagId(7), 3),
+            Selector::TagEq(TagId(7), 9),
+            Selector::EndpointRole("tail".into()),
+            Selector::EndpointPolarity(Polarity::Tail),
+            Selector::Direction(Directionality::Directed),
             Selector::ArityEq(2),
             Selector::ArityAtLeast(1),
             Selector::negate(Selector::Kind("place".into())),
@@ -352,16 +360,53 @@ mod tests {
         ]
     }
 
+    fn rich_claim() -> Claim {
+        use infinite_db::tags::TagSet;
+        let mut tags = TagSet::new();
+        tags.insert(TagId(7), 3);
+        Claim::new(
+            NodeId::from_raw(9),
+            RevisionId::legacy(1),
+            SpaceId(4),
+            Kind::new("link"),
+        )
+        .with_directionality(Directionality::Directed)
+        .with_tags(tags)
+        .with_endpoints(vec![Endpoint::new(Role::new("tail"), NodeId::from_raw(1))
+            .with_polarity(Polarity::Tail)])
+    }
+
     struct Fact {
         kind: String,
         arity: usize,
+        scope: SpaceId,
+        tags: Vec<(TagId, u64)>,
+        roles: Vec<String>,
+        polarities: Vec<Polarity>,
+        direction: Directionality,
     }
 
     impl Fact {
+        fn tag_value(&self, tag: TagId) -> Option<u64> {
+            self.tags
+                .iter()
+                .find(|(id, _)| *id == tag)
+                .map(|(_, value)| *value)
+        }
+
         fn from_claim(claim: &Claim) -> Self {
             Self {
                 kind: claim.kind().as_str().to_string(),
                 arity: claim.endpoints().len(),
+                scope: claim.scope(),
+                tags: claim.tags().iter().collect(),
+                roles: claim
+                    .endpoints()
+                    .iter()
+                    .map(|end| end.role().as_str().to_string())
+                    .collect(),
+                polarities: claim.endpoints().iter().map(|end| end.polarity()).collect(),
+                direction: claim.directionality(),
             }
         }
 
@@ -377,12 +422,12 @@ mod tests {
                 Selector::All(parts) => parts.iter().all(|part| self.eval(part)),
                 Selector::Any(parts) => parts.iter().any(|part| self.eval(part)),
                 Selector::Not(inner) => !self.eval(inner),
-                Selector::Scope(_)
-                | Selector::TagPresent(_)
-                | Selector::TagEq(_, _)
-                | Selector::EndpointRole(_)
-                | Selector::EndpointPolarity(_)
-                | Selector::Direction(_) => false,
+                Selector::Scope(scope) => self.scope == *scope,
+                Selector::TagPresent(tag) => self.tag_value(*tag).is_some(),
+                Selector::TagEq(tag, value) => self.tag_value(*tag) == Some(*value),
+                Selector::EndpointRole(role) => self.roles.iter().any(|have| have == role),
+                Selector::EndpointPolarity(polarity) => self.polarities.contains(polarity),
+                Selector::Direction(direction) => self.direction == *direction,
             }
         }
     }

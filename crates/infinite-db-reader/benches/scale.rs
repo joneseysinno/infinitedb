@@ -3,6 +3,11 @@
 //! Numbers are recorded, not gated (G-R-PERF). The default is 20_000 claims so
 //! a debug-less `cargo bench` finishes; set `READER_SCALE` for a larger run.
 //! F-SCALE's 10^6 is the same harness with that variable.
+//!
+//! Release, `READER_SCALE=1000000`, 2026-12-03: cold hypergraph 500_000 edges
+//! in 4.54s; incremental apply of the same edges in 154.52s; zoom at depth 0
+//! in 2.09s (0 edges; every link lifts onto one root); distributive page of
+//! 32 in 6.5µs.
 
 use std::time::Instant;
 
@@ -20,6 +25,7 @@ use infinite_db_reader::family::place::PlaceForest;
 use infinite_db_reader::incremental::IncrementalGraph;
 use infinite_db_reader::pool::DescentPool;
 use infinite_db_reader::profile::Profile;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -81,7 +87,7 @@ fn main() {
     );
 
     let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-    let forest = PlaceForest::from_claims(&claims, &Profile::bigraph(), &cut)
+    let forest = PlaceForest::from_claims(&admit(&claims, &cut), &Profile::bigraph())
         .into_parts()
         .0;
     let started = Instant::now();
@@ -106,7 +112,7 @@ fn main() {
     tagged = tagged.with_endpoints(ends);
     let mut sample = vec![tagged];
     sample.extend(claims.iter().take(64).cloned());
-    let view = Higraph::read(&sample, &profile, &cut);
+    let view = Higraph::read(&admit(&sample, &cut), &profile);
     let edge = sample[0].id();
     let started = Instant::now();
     let (page, _) = expand_distributive(view.value(), edge, 32, 0, &DescentPool::with_limit(4));

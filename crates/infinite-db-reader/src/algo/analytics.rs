@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use infinite_db::SealedCut;
 use infinite_db::ids::NodeId;
 
-use crate::cap::{Adjacency, Dir, Nodes, Weights};
+use crate::cap::{Adjacency, Dir, Weights};
 use crate::mono::Sealed;
 
 /// Per-component center and periphery.
@@ -58,7 +58,7 @@ pub fn center_periphery<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec<
         members.sort();
         let mut ecc = BTreeMap::new();
         for member in &members {
-            let dist = crate::algo::traverse::bfs(graph, *member);
+            let dist = crate::algo::traverse::bfs_dir(graph, *member, Dir::Both);
             let eccentricity = members
                 .iter()
                 .filter_map(|other| dist.get(other))
@@ -100,9 +100,13 @@ pub fn constellations<G: Adjacency + Weights>(
         let mut changed = false;
         for node in &nodes {
             let mut weight: BTreeMap<NodeId, u64> = BTreeMap::new();
-            for next in graph.neighbours(*node, Dir::Both) {
+            for (edge, next) in graph.out_edges(*node, Dir::Both) {
+                if !label.contains_key(&next) {
+                    continue;
+                }
+                let step = graph.weight_of(edge).max(1);
                 let next_label = label[&next];
-                *weight.entry(next_label).or_default() += 1;
+                *weight.entry(next_label).or_default() += step;
             }
             let current = label[node];
             let current_weight = weight.get(&current).copied().unwrap_or(0);
@@ -138,49 +142,7 @@ pub fn weighted_constellations(
     graph: &crate::claim_graph::ClaimGraph,
     cut: &SealedCut,
 ) -> Sealed<Vec<Vec<NodeId>>> {
-    use crate::cap::Incidence;
-    let nodes = graph.nodes();
-    let mut label: BTreeMap<NodeId, NodeId> = nodes.iter().map(|node| (*node, *node)).collect();
-    for _ in 0..nodes.len().max(1) {
-        let mut changed = false;
-        for node in &nodes {
-            let mut weight: BTreeMap<NodeId, u64> = BTreeMap::new();
-            for edge in graph.incident_edges(*node) {
-                let step = graph.weight_of(*edge).max(1);
-                for end in graph.endpoints_of(*edge) {
-                    if end.node == *node {
-                        continue;
-                    }
-                    let next_label = label[&end.node];
-                    *weight.entry(next_label).or_default() += step;
-                }
-            }
-            let current = label[node];
-            let current_weight = weight.get(&current).copied().unwrap_or(0);
-            let best = weight
-                .iter()
-                .max_by(|left, right| left.1.cmp(right.1).then(right.0.cmp(left.0)));
-            if let Some((best_label, best_weight)) = best {
-                if *best_weight > current_weight {
-                    label.insert(*node, *best_label);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut groups: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for node in nodes {
-        groups.entry(label[&node]).or_default().push(node);
-    }
-    let mut communities: Vec<Vec<NodeId>> = groups.into_values().collect();
-    for community in &mut communities {
-        community.sort();
-    }
-    communities.sort_by_key(|community| community[0]);
-    Sealed::new(communities, cut)
+    constellations(graph, cut)
 }
 
 /// Modularity of `partition`. Undefined when the graph has no edges.

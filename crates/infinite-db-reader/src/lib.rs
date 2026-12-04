@@ -20,7 +20,7 @@
 //! use infinite_db::kind::Role;
 //! use infinite_db_reader::family::graph::simple_graph;
 //! use infinite_db_reader::profile::Profile;
-//! use infinite_db_reader::source::latest;
+//! use infinite_db_reader::source::admit;
 //! use infinite_db::sealed_cut::SealedCut;
 //!
 //! let claims = vec![Claim::new(
@@ -34,7 +34,7 @@
 //!     Endpoint::new(Role::new("n"), NodeId::from_raw(2)),
 //! ])];
 //! let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-//! let view = simple_graph(&latest(&claims), &Profile::graph(), &cut);
+//! let view = simple_graph(&admit(&claims, &cut), &Profile::graph());
 //! assert_eq!(view.value().graph().edges().len(), 1);
 //! let _ = Directionality::Undirected;
 //! ```
@@ -66,7 +66,7 @@ pub use mono::{Live, MonoClass, Sealed, sealed_probe};
 pub use profile::Profile;
 pub use registry::{ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistry};
 pub use select::Selector;
-pub use source::{CutSource, FeedSource, FrameSource};
+pub use source::{Admitted, CutSource, FeedSource, FrameSource, admit};
 
 use infinite_db::engine_error::EngineError;
 use infinite_db::feed::FeedError;
@@ -76,6 +76,8 @@ use infinite_db::feed::FeedError;
 pub enum ReaderError {
     /// The claim feed rejected the cursor.
     Feed(FeedError),
+    /// A cursor or lattice file could not be read or written.
+    Io(std::io::Error),
     /// The core refused the read or the write the application asked the test to perform.
     Engine(EngineError),
     /// Tag ids collided or a namespace range was refused.
@@ -92,6 +94,7 @@ impl std::fmt::Display for ReaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReaderError::Feed(err) => write!(f, "{err}"),
+            ReaderError::Io(err) => write!(f, "{err}"),
             ReaderError::Engine(err) => write!(f, "{err}"),
             ReaderError::Registry(err) => write!(f, "{err}"),
             ReaderError::NeedsSeal => write!(f, "this selector needs a sealed cut"),

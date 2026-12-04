@@ -1,8 +1,10 @@
 //! Every `docs/READERS_LEDGER.md` row is ported or retired (R23).
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use infinite_db::SealedCut;
+use infinite_db::InfiniteDb;
 use infinite_db::catalog::{AxisSpec, ChartSpec};
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
@@ -16,12 +18,14 @@ use infinite_db_reader::cap::Incidence;
 use infinite_db_reader::claim_graph::{ClaimGraph, edge_sort_key};
 use infinite_db_reader::combinator::contract;
 use infinite_db_reader::family::chart::ChartView;
+use infinite_db_reader::incremental::IncrementalGraph;
 use infinite_db_reader::family::graph::simple_graph;
 use infinite_db_reader::family::hyper;
 use infinite_db_reader::family::place::PlaceForest;
 use infinite_db_reader::profile::Profile;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
+use infinite_db_reader::admit;
 
 const PORTED: &[&str] = &[
     "flow_vector_derivation_directed_only",
@@ -29,6 +33,8 @@ const PORTED: &[&str] = &[
     "anomaly_forbidden_direction_bbox",
     "bus_idempotency_reopen_rebuilds_flow_index",
     "wave4_no_common_ancestor_no_vector",
+    "wave4_cross_space_flow_vector",
+    "wave3_register_or_get_racing_id",
     "path_of_five_is_one_constellation",
     "detection_respects_edge_weights",
     "contract_keeps_every_crossing_edge",
@@ -46,17 +52,12 @@ const RETIRED: &[(&str, &str)] = &[
         "wave1_registry_tree_and_catalog",
         "D-SC5 space-tower registry is not a claim reader",
     ),
-    ("wave3_register_or_get_racing_id", "D-SC5"),
     (
         "wave3_density_tracks_writes",
         "D-SC5 density is not claim structure",
     ),
     ("wave3_density_durable_after_reopen", "D-SC5"),
     ("wave3_descent_conformance_fixture", "D-SC5"),
-    (
-        "wave4_cross_space_flow_vector",
-        "D-050-7 space-tower coordinates; flow is re-grounded on charts",
-    ),
     ("wave4_same_space_flow_vector_regression", "D-050-7"),
     (
         "inv_nex_endpoint_exists_blocks_space_removal",
@@ -160,19 +161,25 @@ fn chart(container: u128) -> Claim {
     )
 }
 
-fn flows(claims: &[Claim]) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
+fn flows_at(
+    claims: &[Claim],
+    here: &SealedCut,
+) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
     let profile = Profile::digraph();
-    let here = cut();
     flow_vectors(
         &ClaimGraph::from_claims(claims, &profile),
-        &PlaceForest::from_claims(claims, &profile, &here)
+        &PlaceForest::from_claims(&admit(claims, here), &profile)
             .into_parts()
             .0,
         &ChartView::from_claims(claims, &profile),
-        &here,
+        here,
     )
     .into_parts()
     .0
+}
+
+fn flows(claims: &[Claim]) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
+    flows_at(claims, &cut())
 }
 
 fn positioned() -> Vec<Claim> {
@@ -255,9 +262,84 @@ fn anomaly_forbidden_direction_bbox() {
 
 #[test]
 fn bus_idempotency_reopen_rebuilds_flow_index() {
-    let once = flow_edges(&flows(&positioned()));
-    let twice = flow_edges(&flows(&positioned()));
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    db.inner()
+        .catalog()
+        .admit_chart(
+            id(1),
+            ChartSpec {
+                axes: vec![AxisSpec { max_bits: 8 }],
+            },
+        )
+        .unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, chart(1)).unwrap();
+    db.commit(&session).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claims(
+        &session,
+        vec![
+            place_key(20, 1, 2, &[true, false]),
+            place_key(21, 1, 3, &[false, true]),
+            arrow(10, 2, 3),
+        ],
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+    let cut = db.seal(Duration::from_secs(5)).unwrap();
+    let view = IncrementalGraph::bootstrap(&db, Profile::digraph(), &cut).unwrap();
+    let once = flow_edges(&flows_at(&view.claims(), &cut));
+    assert!(!once.is_empty(), "the sealed ledger has a flow");
+    let cursor = dir.path().join("cursor.bin");
+    view.save_cursor(&cursor).unwrap();
+    drop(view);
+    drop(db);
+    let reopened = InfiniteDb::open(dir.path()).unwrap();
+    let resumed =
+        IncrementalGraph::resume(&reopened, Profile::digraph(), &cursor, &cut).unwrap();
+    assert_eq!(resumed.bootstraps(), 0);
+    let twice = flow_edges(&flows_at(&resumed.claims(), &cut));
     assert_eq!(once, twice);
+}
+
+#[test]
+fn wave4_cross_space_flow_vector() {
+    let nested = vec![
+        chart(1),
+        place_key(20, 1, 2, &[true, false]),
+        place_key(22, 2, 4, &[true]),
+        place_key(21, 1, 3, &[false, true]),
+        arrow(10, 4, 3),
+    ];
+    let nested_flows = flows(&nested);
+    assert_eq!(nested_flows.len(), 1);
+    assert!(nested_flows[0].lift_tail >= 1);
+    assert_ne!(nested_flows[0].delta, vec![0]);
+    let coarse = place_key(20, 1, 2, &[true]);
+    let fine = place_key(21, 1, 3, &[true, false, false]);
+    let mixed = flows(&vec![chart(1), coarse, fine, arrow(10, 2, 3)]);
+    assert_eq!(mixed[0].delta, vec![0]);
+}
+
+#[test]
+fn wave3_register_or_get_racing_id() {
+    use infinite_db_reader::TagRegistry;
+    let mut left = TagRegistry::with_reader_namespace();
+    let mut right = TagRegistry::with_reader_namespace();
+    left.register_namespace("app", 0x0600_0000, 0x0600_0100)
+        .unwrap();
+    right
+        .register_namespace("app", 0x0600_0000, 0x0600_0100)
+        .unwrap();
+    assert_eq!(
+        left.register("app", "wall").unwrap(),
+        right.register("app", "wall").unwrap()
+    );
+    assert_ne!(
+        left.register("app", "wall").unwrap(),
+        left.register("app", "slab").unwrap()
+    );
 }
 
 #[test]
@@ -275,7 +357,7 @@ fn wave4_no_common_ancestor_no_vector() {
 #[test]
 fn path_of_five_is_one_constellation() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let graph = simple_graph(&claims, &Profile::graph(), &cut())
+    let graph = simple_graph(&admit(&claims, &cut()), &Profile::graph())
         .into_parts()
         .0;
     let communities = weighted_constellations(graph.graph(), &cut())
@@ -327,7 +409,7 @@ fn contract_keeps_every_crossing_edge() {
 #[test]
 fn center_periphery_is_byte_stable() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let view = simple_graph(&claims, &Profile::graph(), &cut())
+    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph())
         .into_parts()
         .0;
     let first = center_periphery(&view, &cut()).into_parts().0;

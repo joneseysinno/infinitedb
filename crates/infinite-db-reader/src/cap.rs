@@ -37,9 +37,70 @@ pub enum Dir {
 }
 
 /// Neighbours derived from incidence.
-pub trait Adjacency: Nodes {
+///
+/// `out_edges` names the edge, so [`crate::Weights`] can price a step.
+/// The default walks [`Incidence`] and keeps an edge when `dir` matches polarity.
+pub trait Adjacency: Incidence {
+    /// `(edge, next node)` pairs reached by leaving `node` in `dir`.
+    fn out_edges(&self, node: NodeId, dir: Dir) -> Vec<(NodeId, NodeId)> {
+        default_out_edges(self, node, dir)
+    }
+
     /// Neighbour nodes, sorted and unique.
-    fn neighbours(&self, node: NodeId, dir: Dir) -> Vec<NodeId>;
+    fn neighbours(&self, node: NodeId, dir: Dir) -> Vec<NodeId> {
+        let mut next: Vec<NodeId> = self
+            .out_edges(node, dir)
+            .into_iter()
+            .map(|(_, node)| node)
+            .collect();
+        next.sort();
+        next.dedup();
+        next
+    }
+}
+
+pub(crate) fn default_out_edges<G: Incidence + ?Sized>(
+    graph: &G,
+    node: NodeId,
+    dir: Dir,
+) -> Vec<(NodeId, NodeId)> {
+    let mut found = Vec::new();
+    let edges = graph.incident_edges(node).to_vec();
+    for edge in edges {
+        let ends = graph.endpoints_of(edge).to_vec();
+        let mine: Vec<Polarity> = ends
+            .iter()
+            .filter(|end| end.node == node)
+            .map(|end| end.polarity)
+            .collect();
+        for end in &ends {
+            if end.node == node {
+                continue;
+            }
+            if polarity_step(dir, &mine, end.polarity) {
+                found.push((edge, end.node));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn polarity_step(dir: Dir, mine: &[Polarity], other: Polarity) -> bool {
+    match dir {
+        Dir::Both => true,
+        Dir::Out => {
+            mine.iter()
+                .any(|polarity| matches!(polarity, Polarity::Tail | Polarity::Neutral))
+                && matches!(other, Polarity::Head | Polarity::Neutral)
+        }
+        Dir::In => {
+            mine.iter()
+                .any(|polarity| matches!(polarity, Polarity::Head | Polarity::Neutral))
+                && matches!(other, Polarity::Tail | Polarity::Neutral)
+        }
+    }
 }
 
 /// Edge weight. Missing weights are 1.

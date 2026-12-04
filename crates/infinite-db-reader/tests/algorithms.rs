@@ -14,7 +14,8 @@ use infinite_db_reader::algo::faces::faces;
 use infinite_db_reader::algo::flow::{
     DirectionBox, flow_vectors, group_by_direction, outside_box, quantize_axis,
 };
-use infinite_db_reader::algo::traverse::{bfs, dijkstra, weighted_dijkstra};
+use infinite_db::tags::TagSet;
+use infinite_db_reader::algo::traverse::{bfs, dijkstra};
 use infinite_db_reader::claim_graph::ClaimGraph;
 use infinite_db_reader::family::chart::ChartView;
 use infinite_db_reader::family::graph::simple_graph;
@@ -22,6 +23,7 @@ use infinite_db_reader::family::place::PlaceForest;
 use infinite_db_reader::profile::Profile;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
+use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -61,7 +63,7 @@ fn arrow(edge: u128, tail: u128, head: u128) -> Claim {
 }
 
 fn digraph(claims: &[Claim]) -> infinite_db_reader::family::graph::GraphView {
-    simple_graph(claims, &Profile::digraph(), &cut())
+    simple_graph(&admit(claims, &cut()), &Profile::digraph())
         .into_parts()
         .0
 }
@@ -141,9 +143,21 @@ fn mutual(edges: &[(NodeId, NodeId)]) -> Vec<BTreeSet<NodeId>> {
 
 #[test]
 fn dijkstra_matches_an_independent_bellman_ford() {
-    let nodes = [id(1), id(2), id(3)];
     let edges = [(id(1), id(2), 4u64), (id(1), id(3), 10), (id(2), id(3), 1)];
-    let fast = weighted_dijkstra(&nodes, &edges, id(1));
+    let claims: Vec<Claim> = edges
+        .iter()
+        .enumerate()
+        .map(|(index, (tail, head, weight))| {
+            let mut tags = TagSet::new();
+            tags.insert(Profile::digraph().weight_tag, *weight);
+            arrow((index + 1) as u128, tail.raw(), head.raw()).with_tags(tags)
+        })
+        .collect();
+    let view = simple_graph(&admit(&claims, &cut()), &Profile::digraph())
+        .into_parts()
+        .0;
+    let fast = dijkstra(&view, id(1));
+    let nodes = [id(1), id(2), id(3)];
     let mut slow: BTreeMap<NodeId, u64> = BTreeMap::from([(id(1), 0)]);
     for _ in 0..nodes.len() {
         for (tail, head, weight) in &edges {
@@ -164,7 +178,7 @@ fn dijkstra_matches_an_independent_bellman_ford() {
 #[test]
 fn a_path_of_five_has_one_community_and_its_middle_is_the_center() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let view = simple_graph(&claims, &Profile::graph(), &cut())
+    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph())
         .into_parts()
         .0;
     let communities = constellations(&view, &cut()).into_parts().0;
@@ -213,11 +227,64 @@ fn quantize_matches_the_core_helper_and_flow_is_directed_only() {
     assert!(flows_of(&separate_trees()).is_empty());
 }
 
+#[test]
+fn mixed_precision_lanes_and_cross_level_endpoints_have_deltas() {
+    let coarse = key_payload(&[true]);
+    let fine = key_payload(&[true, false, false]);
+    let same = vec![
+        chart_claim(1),
+        place_payload(20, 1, 2, coarse.clone()),
+        place_payload(21, 1, 3, fine),
+        arrow(10, 2, 3),
+    ];
+    let flows = flows_of(&same);
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].delta, vec![0]);
+    assert_eq!(flows[0].lift_tail, 0);
+
+    let other = key_payload(&[false, true]);
+    let nested = vec![
+        chart_claim(1),
+        place_payload(20, 1, 2, coarse),
+        place_payload(22, 2, 4, Vec::new()),
+        place_payload(21, 1, 3, other),
+        arrow(10, 4, 3),
+    ];
+    let flows = flows_of(&nested);
+    assert_eq!(flows.len(), 1, "a nested tail lifts to its chart child");
+    assert!(flows[0].lift_tail >= 1);
+    assert_ne!(flows[0].delta, vec![0]);
+}
+
+fn key_payload(bits: &[bool]) -> Vec<u8> {
+    let mut payload = infinite_db::validate::encode_place_lanes(Some(1));
+    payload.extend(infinite_db_vkey::codec::encode(&VectorKey::new(vec![
+        Lane::from_bools(bits, true),
+    ])));
+    payload
+}
+
+fn chart_claim(container: u128) -> Claim {
+    Claim::new(
+        id(container + 1000),
+        RevisionId::legacy(1),
+        SpaceId(1),
+        Kind::new(KIND_CHART),
+    )
+    .with_endpoints(vec![Endpoint::new(Role::new("chart"), id(container))])
+    .with_payload(
+        ChartSpec {
+            axes: vec![AxisSpec { max_bits: 8 }],
+        }
+        .encode(),
+    )
+}
+
 fn flows_of(claims: &[Claim]) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
     let profile = Profile::digraph();
     let here = cut();
     let links = ClaimGraph::from_claims(claims, &profile);
-    let forest = PlaceForest::from_claims(claims, &profile, &here)
+    let forest = PlaceForest::from_claims(&admit(claims, &here), &profile)
         .into_parts()
         .0;
     let chart = ChartView::from_claims(claims, &profile);

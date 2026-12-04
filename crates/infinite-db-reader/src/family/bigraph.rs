@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
 
@@ -14,10 +13,12 @@ use crate::cap::{
 };
 use crate::claim_graph::ClaimGraph;
 use crate::family::place::PlaceForest;
+use crate::claim_graph::kind_claims;
 use crate::mono::Resolved;
 use crate::mono::Sealed;
 use crate::profile::Profile;
 use crate::registry::{ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE};
+use crate::source::Admitted;
 
 /// Place and link, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,23 +27,27 @@ pub struct Bigraph {
     links: ClaimGraph,
     profile: Profile,
     sites: Vec<(NodeId, u64)>,
+    /// Port declarations read from `port_kind` claims, including one-ended ones.
+    declared_ports: Vec<(NodeId, String)>,
 }
 
 impl Bigraph {
-    /// Read `claims` with `profile` at `cut`.
-    pub fn read(claims: &[Claim], profile: &Profile, cut: &SealedCut) -> Sealed<Self> {
-        let forest = PlaceForest::from_claims(claims, profile, cut);
+    /// Read `admitted` with `profile`.
+    pub fn read(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+        let forest = PlaceForest::from_claims(admitted, profile);
         let links = forest.value().links().clone();
-        let (forest, cut) = forest.into_parts();
-        let sites = place_sites(claims, profile);
+        let (forest, _) = forest.into_parts();
+        let sites = place_sites(admitted.claims(), profile);
+        let declared_ports = declared_ports(admitted.claims(), profile);
         Sealed::new(
             Self {
                 forest,
                 links,
                 profile: profile.clone(),
                 sites,
+                declared_ports,
             },
-            &cut,
+            admitted.cut(),
         )
     }
 
@@ -95,16 +100,8 @@ impl Bigraph {
     /// Declared ports with no link endpoint of that role on the container.
     pub fn port_contract(&self) -> Vec<NodeId> {
         let mut required: BTreeMap<NodeId, BTreeSet<String>> = BTreeMap::new();
-        for edge in self.links.edges() {
-            if edge.claim.kind().as_str() != self.profile.port_kind {
-                continue;
-            }
-            for end in &edge.ends {
-                required
-                    .entry(end.node)
-                    .or_default()
-                    .insert(end.role.clone());
-            }
+        for (node, role) in &self.declared_ports {
+            required.entry(*node).or_default().insert(role.clone());
         }
         let mut violations = Vec::new();
         for (node, roles) in required {
@@ -269,4 +266,17 @@ pub fn place_sites(claims: &[Claim], profile: &Profile) -> Vec<(NodeId, u64)> {
     sites.sort();
     sites.dedup();
     sites
+}
+
+/// One-ended port declarations never become links. Read them from the claims.
+fn declared_ports(claims: &[Claim], profile: &Profile) -> Vec<(NodeId, String)> {
+    let mut rows = Vec::new();
+    for claim in kind_claims(claims, &profile.port_kind) {
+        for end in claim.endpoints() {
+            rows.push((end.node(), end.role().as_str().to_string()));
+        }
+    }
+    rows.sort();
+    rows.dedup();
+    rows
 }
