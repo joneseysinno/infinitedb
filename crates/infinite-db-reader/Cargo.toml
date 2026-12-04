@@ -6,30 +6,36 @@ edition = "2024"
 rust-version = "1.85"
 description = "Mix-and-match readers over the InfiniteDB claim ledger."
 license = "MIT"
-publish = false
 readme = "README.md"
-keywords = ["database", "hypergraph", "graph"]
-categories = ["database-implementations"]
+keywords = ["database", "hypergraph", "graph", "bigraph"]
+categories = ["data-structures", "database"]
+repository = "https://github.com/joneseysinno/infinitedb"
+documentation = "https://docs.rs/infinite-db-reader"
+homepage = "https://github.com/joneseysinno/infinitedb"
 
 [features]
-default = ["graph", "hyper"]
-graph = []
-hyper = []
+default = []
 place = []
-bigraph = ["place", "hyper"]
+bigraph = ["place"]
 higraph = ["bigraph"]
 chart = ["dep:infinite-db-vkey"]
 analytics = []
 incremental = []
 profiles-as-claims = []
+fixtures = []
 
 [dependencies]
-infinite-db = { path = "../infinite-db", version = "0.5.0", features = ["reader-sdk"] }
-infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.5.0", optional = true }
+infinite-db = { path = "../infinite-db", version = "0.5", features = ["reader-sdk"] }
+infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.5", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 trybuild = "1"
+infinite-db-reader = { path = ".", features = ["fixtures"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [[test]]
 name = "families"
@@ -63,13 +69,17 @@ required-features = ["higraph", "place"]
 name = "code_shape"
 required-features = ["higraph"]
 
+[[test]]
+name = "sealed_ui"
+required-features = ["analytics", "place", "higraph"]
+
 [[example]]
 name = "mix_and_match"
 required-features = ["higraph", "chart", "analytics"]
 
-[[example]]
-name = "ses2027_shapes"
-required-features = ["higraph", "analytics"]
+[[test]]
+name = "review_probes"
+required-features = ["higraph", "chart", "analytics", "incremental", "place"]
 
 [[bench]]
 name = "scale"

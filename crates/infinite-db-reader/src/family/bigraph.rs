@@ -12,8 +12,8 @@ use crate::cap::{
     AttachMode, Attachment, AttachmentRow, Containment, Incidence, Interface, PortRow, Ports,
 };
 use crate::claim_graph::ClaimGraph;
-use crate::family::place::PlaceForest;
 use crate::claim_graph::kind_claims;
+use crate::family::place::PlaceForest;
 use crate::mono::Resolved;
 use crate::mono::Sealed;
 use crate::profile::Profile;

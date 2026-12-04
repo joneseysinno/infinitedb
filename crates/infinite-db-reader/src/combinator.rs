@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
@@ -73,9 +72,9 @@ pub fn filter(graph: &ClaimGraph, selector: &Selector) -> Result<ClaimGraph, Rea
     Ok(filter_edges(graph, selector))
 }
 
-/// [`filter`] at a cut. Works for sealed selectors.
-pub fn filter_at(graph: &ClaimGraph, selector: &Selector, cut: &SealedCut) -> Sealed<ClaimGraph> {
-    Sealed::new(filter_edges(graph, selector), cut)
+/// [`filter`] at the cut `graph` was sealed with. Works for sealed selectors.
+pub fn filter_at(graph: &Sealed<ClaimGraph>, selector: &Selector) -> Sealed<ClaimGraph> {
+    graph.map_ref(|graph| filter_edges(graph, selector))
 }
 
 /// Edge-id union. The same id keeps the greater weight.
@@ -117,14 +116,24 @@ pub fn intersect(left: &ClaimGraph, right: &ClaimGraph) -> ClaimGraph {
 }
 
 /// Edges in `left` whose ids are absent from `right`.
-pub fn difference(left: &ClaimGraph, right: &ClaimGraph, cut: &SealedCut) -> Sealed<ClaimGraph> {
-    let mut edges = BTreeMap::new();
-    for edge in left.edges() {
-        if right.edge(edge.id).is_none() {
-            edges.insert(edge.id, edge.clone());
-        }
+///
+/// Both views must have been sealed at the same cut. The result inherits that cut.
+pub fn difference(
+    left: &Sealed<ClaimGraph>,
+    right: &Sealed<ClaimGraph>,
+) -> Result<Sealed<ClaimGraph>, ReaderError> {
+    if left.cut() != right.cut() {
+        return Err(ReaderError::CutMismatch);
     }
-    Sealed::new(pack(left.profile_name(), left.nodes(), edges), cut)
+    Ok(left.map_ref(|left| {
+        let mut edges = BTreeMap::new();
+        for edge in left.edges() {
+            if right.value().edge(edge.id).is_none() {
+                edges.insert(edge.id, edge.clone());
+            }
+        }
+        pack(left.profile_name(), left.nodes(), edges)
+    }))
 }
 
 /// Every pair of endpoints becomes an undirected edge.
@@ -272,7 +281,12 @@ pub fn directed_expand(graph: &ClaimGraph) -> ClaimGraph {
 }
 
 /// Replace each block by its lowest id. Crossing edges stay, weights sum.
-pub fn contract(graph: &ClaimGraph, blocks: &[Vec<NodeId>], cut: &SealedCut) -> Sealed<ClaimGraph> {
+pub fn contract(sealed: &Sealed<ClaimGraph>, blocks: &[Vec<NodeId>]) -> Sealed<ClaimGraph> {
+    sealed.map_ref(|graph| contract_at(graph, blocks))
+}
+
+/// Contraction without a cut. Callers that seal a view use [`contract`].
+pub(crate) fn contract_at(graph: &ClaimGraph, blocks: &[Vec<NodeId>]) -> ClaimGraph {
     let mut owner: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     for block in blocks {
         let Some(super_id) = block.iter().copied().min() else {
@@ -314,48 +328,56 @@ pub fn contract(graph: &ClaimGraph, blocks: &[Vec<NodeId>], cut: &SealedCut) -> 
         edge.weight = weight;
         edges.insert(edge.id, edge);
     }
-    Sealed::new(pack(graph.profile_name(), std::iter::empty(), edges), cut)
+    pack(graph.profile_name(), std::iter::empty(), edges)
 }
 
 /// Zoom to `depth`. Deeper nodes become their ancestor at that depth.
+///
+/// The forest and the links must share a cut. The result inherits it.
 #[cfg(feature = "place")]
 pub fn project(
-    forest: &PlaceForest,
-    links: &ClaimGraph,
+    forest: &Sealed<PlaceForest>,
+    links: &Sealed<ClaimGraph>,
     depth: usize,
-    cut: &SealedCut,
-) -> Sealed<Result<ClaimGraph, Vec<NodeId>>> {
-    let mut bad = BTreeSet::new();
-    for edge in links.edges() {
-        for end in &edge.ends {
-            if !matches!(
-                forest.ancestors_of(end.node),
-                crate::mono::Resolved::Known(_)
-            ) {
-                bad.insert(end.node);
-            }
-        }
+) -> Result<Sealed<Result<ClaimGraph, Vec<NodeId>>>, ReaderError> {
+    if forest.cut() != links.cut() {
+        return Err(ReaderError::CutMismatch);
     }
-    if !bad.is_empty() {
-        return Sealed::new(Err(bad.into_iter().collect()), cut);
-    }
-    let lift = |node: NodeId| -> NodeId {
-        match forest.ancestors_of(node) {
-            crate::mono::Resolved::Known(chain) => {
-                let here = chain.len();
-                if here <= depth {
-                    node
-                } else {
-                    chain[here - depth - 1]
+    Ok(forest.map_ref(|forest| {
+        let links = links.value();
+        let mut bad = BTreeSet::new();
+        for edge in links.edges() {
+            for end in &edge.ends {
+                if !matches!(
+                    forest.ancestors_of(end.node),
+                    crate::mono::Resolved::Known(_)
+                ) {
+                    bad.insert(end.node);
                 }
             }
-            _ => node,
         }
-    };
-    let lifted = lift_graph(links, lift);
-    Sealed::new(Ok(drop_loops(&lifted).merge_parallel()), cut)
+        if !bad.is_empty() {
+            return Err(bad.into_iter().collect());
+        }
+        let lift = |node: NodeId| -> NodeId {
+            match forest.ancestors_of(node) {
+                crate::mono::Resolved::Known(chain) => {
+                    let here = chain.len();
+                    if here <= depth {
+                        node
+                    } else {
+                        chain[here - depth - 1]
+                    }
+                }
+                _ => node,
+            }
+        };
+        let lifted = lift_graph(links, lift);
+        Ok(drop_loops(&lifted).merge_parallel())
+    }))
 }
 
+#[cfg(feature = "place")]
 fn drop_loops(links: &ClaimGraph) -> ClaimGraph {
     let mut edges = BTreeMap::new();
     for edge in links.edges() {

@@ -26,6 +26,7 @@ pub struct UnresolvedNode {
 
 /// What a sealed reading of the forest found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PlaceReport {
     /// Nodes with no parent.
     pub roots: Vec<NodeId>,

@@ -7,14 +7,15 @@ use infinite_db::catalog::{AxisSpec, ChartSpec};
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, Role};
+use infinite_db::tags::TagSet;
 use infinite_db::traversal::{TraversalDirection, TraversalMode, TraversalSpec, traverse};
+use infinite_db_reader::admit;
 use infinite_db_reader::algo::analytics::{center_periphery, constellations};
 use infinite_db_reader::algo::components::{cycle_nodes, strong_components, topological};
 use infinite_db_reader::algo::faces::faces;
 use infinite_db_reader::algo::flow::{
     DirectionBox, flow_vectors, group_by_direction, outside_box, quantize_axis,
 };
-use infinite_db::tags::TagSet;
 use infinite_db_reader::algo::traverse::{bfs, dijkstra};
 use infinite_db_reader::claim_graph::ClaimGraph;
 use infinite_db_reader::family::chart::ChartView;
@@ -23,7 +24,6 @@ use infinite_db_reader::family::place::PlaceForest;
 use infinite_db_reader::profile::Profile;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
-use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -62,17 +62,17 @@ fn arrow(edge: u128, tail: u128, head: u128) -> Claim {
     ])
 }
 
-fn digraph(claims: &[Claim]) -> infinite_db_reader::family::graph::GraphView {
+fn digraph(
+    claims: &[Claim],
+) -> infinite_db_reader::Sealed<infinite_db_reader::family::graph::GraphView> {
     simple_graph(&admit(claims, &cut()), &Profile::digraph())
-        .into_parts()
-        .0
 }
 
 #[test]
 fn forward_levels_match_core_traverse() {
     let claims = vec![arrow(10, 1, 2), arrow(11, 2, 3)];
     let view = digraph(&claims);
-    let levels = bfs(&view, id(1));
+    let levels = bfs(view.value(), id(1));
     let spec = TraversalSpec {
         start: id(1),
         edge_space: SpaceId(1),
@@ -87,7 +87,7 @@ fn forward_levels_match_core_traverse() {
         assert_eq!(levels.get(&id(node)).copied(), core.level_of(id(node)));
     }
     assert!(infinite_db::traversal::is_acyclic(&claims, SpaceId(1)));
-    assert!(cycle_nodes(&view, &cut()).value().is_empty());
+    assert!(cycle_nodes(&view).value().is_empty());
 }
 
 #[test]
@@ -95,19 +95,19 @@ fn a_cycle_disagrees_with_is_acyclic_and_tarjan_matches_reachability() {
     let claims = vec![arrow(1, 1, 2), arrow(2, 2, 1), arrow(3, 1, 3)];
     let view = digraph(&claims);
     assert!(!infinite_db::traversal::is_acyclic(&claims, SpaceId(1)));
-    assert!(!cycle_nodes(&view, &cut()).value().is_empty());
+    assert!(!cycle_nodes(&view).value().is_empty());
     let edges = [(id(1), id(2)), (id(2), id(1)), (id(1), id(3))];
     let naive = mutual(&edges);
-    let found = strong_components(&view, &cut()).into_parts().0;
+    let found = strong_components(&view).into_parts().0;
     let mut found_sets: Vec<BTreeSet<NodeId>> = found
         .into_iter()
         .map(|row| row.into_iter().collect())
         .collect();
     found_sets.sort_by_key(|set| set.iter().next().copied());
     assert_eq!(found_sets, naive);
-    assert!(topological(&view, &cut()).value().is_err());
+    assert!(topological(&view).value().is_err());
     let chain = digraph(&[arrow(1, 1, 2), arrow(2, 2, 3)]);
-    assert!(topological(&chain, &cut()).value().is_ok());
+    assert!(topological(&chain).value().is_ok());
 }
 
 fn mutual(edges: &[(NodeId, NodeId)]) -> Vec<BTreeSet<NodeId>> {
@@ -172,23 +172,21 @@ fn dijkstra_matches_an_independent_bellman_ford() {
     assert_eq!(fast, slow);
     assert_eq!(fast[&id(3)], 5);
     let path = digraph(&[arrow(1, 1, 2), arrow(2, 2, 3)]);
-    assert_eq!(dijkstra(&path, id(1))[&id(3)], 2);
+    assert_eq!(dijkstra(path.value(), id(1))[&id(3)], 2);
 }
 
 #[test]
 fn a_path_of_five_has_one_community_and_its_middle_is_the_center() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph())
-        .into_parts()
-        .0;
-    let communities = constellations(&view, &cut()).into_parts().0;
+    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph());
+    let communities = constellations(&view).into_parts().0;
     assert_eq!(communities.len(), 1);
     assert_eq!(communities[0].len(), 5);
-    let centers = center_periphery(&view, &cut()).into_parts().0;
+    let centers = center_periphery(&view).into_parts().0;
     assert_eq!(centers.len(), 1);
     assert_eq!(centers[0].center, vec![id(3)]);
     assert_eq!(centers[0].periphery, vec![id(1), id(5)]);
-    assert_eq!(centers, center_periphery(&view, &cut()).into_parts().0);
+    assert_eq!(centers, center_periphery(&view).into_parts().0);
 }
 
 #[test]
@@ -202,7 +200,7 @@ fn faces_of_a_ternary_edge_are_three_pairs_and_three_points() {
 fn quantize_matches_the_core_helper_and_flow_is_directed_only() {
     for delta in [0, 1, 10, -10, 100, -3] {
         assert_eq!(
-            quantize_axis(delta, 3),
+            quantize_axis(i64::from(delta), 3),
             infinite_db::reader_sdk::quantize_axis(delta, 3)
         );
     }
@@ -282,13 +280,15 @@ fn chart_claim(container: u128) -> Claim {
 
 fn flows_of(claims: &[Claim]) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
     let profile = Profile::digraph();
-    let here = cut();
-    let links = ClaimGraph::from_claims(claims, &profile);
-    let forest = PlaceForest::from_claims(&admit(claims, &here), &profile)
-        .into_parts()
-        .0;
-    let chart = ChartView::from_claims(claims, &profile);
-    flow_vectors(&links, &forest, &chart, &here).into_parts().0
+    let admitted = admit(claims, &cut());
+    flow_vectors(
+        &ClaimGraph::from_admitted(&admitted, &profile),
+        &PlaceForest::from_claims(&admitted, &profile),
+        &ChartView::from_admitted(&admitted, &profile),
+    )
+    .unwrap()
+    .into_parts()
+    .0
 }
 
 fn positioned(directed: bool) -> Vec<Claim> {

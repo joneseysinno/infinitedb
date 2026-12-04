@@ -5,9 +5,8 @@
 //! F-SCALE's 10^6 is the same harness with that variable.
 //!
 //! Release, `READER_SCALE=1000000`, 2026-12-03: cold hypergraph 500_000 edges
-//! in 4.54s; incremental apply of the same edges in 154.52s; zoom at depth 0
-//! in 2.09s (0 edges; every link lifts onto one root); distributive page of
-//! 32 in 6.5µs.
+//! in 4.10s; incremental apply of the same edges in 3.97s; zoom at depth 1
+//! in 6.80s (500_000 edges); distributive page of 32 in 3.75ms.
 
 use std::time::Instant;
 
@@ -17,6 +16,7 @@ use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
 use infinite_db::tags::TagSet;
 use infinite_db_reader::ATTACH_DISTRIBUTIVE;
+use infinite_db_reader::admit;
 use infinite_db_reader::combinator::project;
 use infinite_db_reader::compose::expand_distributive;
 use infinite_db_reader::family::higraph::Higraph;
@@ -25,7 +25,6 @@ use infinite_db_reader::family::place::PlaceForest;
 use infinite_db_reader::incremental::IncrementalGraph;
 use infinite_db_reader::pool::DescentPool;
 use infinite_db_reader::profile::Profile;
-use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -87,33 +86,54 @@ fn main() {
     );
 
     let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-    let forest = PlaceForest::from_claims(&admit(&claims, &cut), &Profile::bigraph())
-        .into_parts()
-        .0;
+    let admitted = admit(&claims, &cut);
+    let forest = PlaceForest::from_claims(&admitted, &Profile::bigraph());
+    let links = infinite_db_reader::claim_graph::ClaimGraph::from_admitted(
+        &admitted,
+        &Profile::hypergraph(),
+    );
     let started = Instant::now();
-    let zoomed = project(&forest, hyper.graph(), 0, &cut)
+    let zoomed = project(&forest, &links, 1)
+        .expect("same cut")
         .into_parts()
         .0
         .expect("forest");
     println!(
-        "zoom depth 0  edges={}  {:?}",
+        "zoom depth 1  edges={}  {:?}",
         zoomed.edges().len(),
         started.elapsed()
     );
 
-    let mut tagged = claims[0].clone();
     let profile = Profile::higraph();
-    let mut ends = tagged.endpoints().to_vec();
-    if let Some(end) = ends.first_mut() {
-        let mut tags = TagSet::new();
-        tags.insert(profile.attachment_tag, ATTACH_DISTRIBUTIVE);
-        *end = end.clone().with_tags(tags);
+    let mut sample: Vec<Claim> = claims.iter().take(128).cloned().collect();
+    let blob = id(n + 1);
+    for k in 1..=40 {
+        sample.push(
+            Claim::new(
+                id(n * 5 + k),
+                RevisionId::legacy(1),
+                SpaceId(1),
+                Kind::new("member"),
+            )
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("blob"), blob).with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("part"), id(n * 6 + k)).with_polarity(Polarity::Head),
+            ]),
+        );
     }
-    tagged = tagged.with_endpoints(ends);
-    let mut sample = vec![tagged];
-    sample.extend(claims.iter().take(64).cloned());
+    let edge = id(n * 5);
+    let mut ends = vec![
+        Endpoint::new(Role::new("n"), id(1)),
+        Endpoint::new(Role::new("n"), blob),
+    ];
+    let mut tags = TagSet::new();
+    tags.insert(profile.attachment_tag, ATTACH_DISTRIBUTIVE);
+    ends[1] = ends[1].clone().with_tags(tags);
+    sample.push(
+        Claim::new(edge, RevisionId::legacy(1), SpaceId(1), Kind::new("link")).with_endpoints(ends),
+    );
     let view = Higraph::read(&admit(&sample, &cut), &profile);
-    let edge = sample[0].id();
     let started = Instant::now();
     let (page, _) = expand_distributive(view.value(), edge, 32, 0, &DescentPool::with_limit(4));
     println!("distributive page  {}  {:?}", page.len(), started.elapsed());

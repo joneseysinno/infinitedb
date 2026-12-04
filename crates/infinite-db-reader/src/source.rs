@@ -4,8 +4,8 @@
 //! The join keeps the greatest `(revision, tombstone, session, encoding)`, so
 //! chunk order cannot resurrect a tombstone (INV-R-REBUILD).
 
-use std::collections::BTreeMap;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use infinite_db::claim::Claim;
 use infinite_db::claim_codec;
@@ -85,17 +85,15 @@ pub(crate) fn join_claim(by_id: &mut BTreeMap<NodeId, Claim>, claim: &Claim) {
 }
 
 /// Strict total order: revision, then tombstone, then session, then encoding.
+///
+/// The encoding is computed only when the first three fields tie.
 pub(crate) fn claim_beats(incoming: &Claim, current: &Claim) -> bool {
-    rank(incoming).cmp(&rank(current)) == Ordering::Greater
-}
-
-fn rank(claim: &Claim) -> (infinite_db::RevisionId, bool, u32, Vec<u8>) {
-    (
-        claim.revision(),
-        claim.tombstone(),
-        claim.session().0,
-        claim_codec::encode_claim(claim),
-    )
+    let key = |claim: &Claim| (claim.revision(), claim.tombstone(), claim.session().0);
+    match key(incoming).cmp(&key(current)) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => claim_codec::encode_claim(incoming) > claim_codec::encode_claim(current),
+    }
 }
 
 pub(crate) fn visible(by_id: &BTreeMap<NodeId, Claim>) -> Vec<Claim> {

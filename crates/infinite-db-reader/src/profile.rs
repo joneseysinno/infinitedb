@@ -22,6 +22,7 @@ use crate::select::Selector;
 
 /// How a hypergraph view answers adjacency (D-R11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Expansion {
     /// The hyperedge becomes a node. Lossless.
     Star,
@@ -33,6 +34,7 @@ pub enum Expansion {
 
 /// Named interpretation of a claim set.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Profile {
     /// Display name.
     pub name: String,
@@ -124,10 +126,28 @@ impl Profile {
     }
 
     /// Bigraph plus membership, attachment, and regions.
+    ///
+    /// Neutral endpoints named `blob` or `container` are tails, and `part` or
+    /// `member` are heads. A member claim that still has no tail or no head is
+    /// reported, not dropped.
     pub fn higraph() -> Self {
         let mut profile = Self::bigraph();
         profile.name = "higraph".into();
+        profile.role_polarity.insert("blob".into(), Polarity::Tail);
         profile
+            .role_polarity
+            .insert("container".into(), Polarity::Tail);
+        profile.role_polarity.insert("part".into(), Polarity::Head);
+        profile
+            .role_polarity
+            .insert("member".into(), Polarity::Head);
+        profile
+    }
+
+    /// Replace the weight tag. Profiles stay constructible when fields are added.
+    pub fn with_weight_tag(mut self, tag: TagId) -> Self {
+        self.weight_tag = tag;
+        self
     }
 
     /// Stable bytes. Round-trips through [`Self::decode`].

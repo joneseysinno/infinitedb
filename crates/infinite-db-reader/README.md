@@ -1,51 +1,66 @@
 # infinite-db-reader
 
-Mix-and-match readings of an InfiniteDB claim ledger. A profile says which claims are edges, which kind is containment, and which tags mark ports, regions, and weights. The same claims can be a graph, a hypergraph, a place forest, a bigraph, or a higraph.
+Readers over an [InfiniteDB](https://crates.io/crates/infinite-db) claim ledger.
 
-Decisions and invariants live in `docs/READERS_SEMANTICS.md`. The core crates are not modified.
+A claim is one asserted fact: an id, a revision, a kind, and zero or more endpoints. The ledger keeps every revision. This crate does not write claims. It reads them as a graph, a hypergraph, a place forest, a bigraph, or a higraph, depending on the profile you pass.
 
-## Cookbook
+A profile is data. It says which kinds are edges, which kind is containment, which roles are tails or heads, and which tags carry weights, names, and regions. The same claims plus a different profile are a different structure.
 
-Start from one claim set (`fixture::mix_claims` is the shared example):
+## Live and sealed
+
+A live answer may grow as claims arrive. A sealed answer is fixed at a cut. Constructors that can claim absence, a partition, or a shortest path take a [`Sealed`](crate::Sealed) view and return another `Sealed` value at the same cut. A live view does not type-check as that input. Two sealed inputs that disagree about the cut are reported, not averaged.
+
+Conflicts are reports. Two parents for one node leave both claims in the ledger and return an unresolved parent. The reader does not pick a winner.
+
+## Example
 
 ```rust
-use infinite_db::ids::RevisionId;
+use infinite_db::claim::{Claim, Endpoint};
+use infinite_db::ids::{NodeId, RevisionId, SpaceId};
+use infinite_db::kind::{Kind, Role};
 use infinite_db::SealedCut;
 use infinite_db_reader::family::graph::simple_graph;
 use infinite_db_reader::family::hyper;
-use infinite_db_reader::family::bigraph::Bigraph;
-use infinite_db_reader::family::higraph::Higraph;
-use infinite_db_reader::fixture::mix_claims;
 use infinite_db_reader::profile::Profile;
+use infinite_db_reader::source::admit;
 
-let claims = mix_claims();
+let claims = vec![Claim::new(
+    NodeId::from_raw(10),
+    RevisionId::legacy(1),
+    SpaceId(1),
+    Kind::new("link"),
+)
+.with_endpoints(vec![
+    Endpoint::new(Role::new("n"), NodeId::from_raw(1)),
+    Endpoint::new(Role::new("n"), NodeId::from_raw(2)),
+])];
 let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-let graph = simple_graph(&claims, &Profile::graph(), &cut);
+let admitted = admit(&claims, &cut);
+let graph = simple_graph(&admitted, &Profile::graph());
 let hyper = hyper::read(&claims, &Profile::hypergraph());
-let bigraph = Bigraph::read(&claims, &Profile::bigraph(), &cut);
-let higraph = Higraph::read(&claims, &Profile::higraph(), &cut);
-let _ = (graph, hyper, bigraph, higraph);
+assert_eq!(graph.value().graph().edges().len(), 1);
+assert_eq!(hyper.graph().edges().len(), 1);
 ```
 
-What changes between those lines is the profile, not the claims.
-
-- `Profile::graph` keeps undirected binary edges and merges parallels. That answer is sealed.
-- `Profile::hypergraph` keeps every undirected link, including ternary edges and edges whose endpoint is another edge. Adjacency defaults to star expansion, which is lossless: `star_expand` then `star_contract` restores the endpoints.
-- `Profile::bigraph` adds the place forest. `project` lifts link endpoints to an ancestor depth. `compose` plugs an inner root into an outer site and returns a view; it does not write.
-- `Profile::higraph` adds membership. `intersection` is the nodes enclosed by two blobs. `forget_membership` returns the bigraph, and the place parents are unchanged.
-
-Conflicts are reports. Two place claims for one child leave `parent_of` unresolved and leave both claims in the ledger. A cycle in membership is an enclosure report.
-
-`examples/mix_and_match.rs` runs the cookbook. `examples/ses2027_shapes.rs` runs the five Appendix B shapes. G-R-SES is open: those shapes are the stand-in until an SES2027 list is supplied.
+`examples/mix_and_match.rs` runs the same claims through a graph, a hypergraph, a bigraph, and a higraph.
 
 ## Features
 
-`graph` and `hyper` are default. `place`, `bigraph`, `higraph`, `chart`, `analytics`, `incremental`, and `profiles-as-claims` opt in. `publish` stays false until G-R-PUBLISH.
+Graph and hypergraph views are always compiled. The rest are optional.
 
-```text
-cargo test -p infinite-db-reader --all-features
-cargo run -p infinite-db-reader --example mix_and_match --features higraph,chart,analytics
-cargo bench -p infinite-db-reader --bench scale --features higraph,incremental,place
-```
+| feature | adds |
+|---|---|
+| `place` | place forest |
+| `bigraph` | place plus links |
+| `higraph` | enclosure, regions, attachment |
+| `chart` | positions from vector keys |
+| `analytics` | center, periphery, constellations |
+| `incremental` | feed-driven views and a crash-safe cursor |
+| `profiles-as-claims` | store a profile as a claim |
+| `fixtures` | unstable claim fixtures for tests and examples |
 
-The scale bench records cold build, incremental apply, zoom, and a distributive page. It does not fail on a number. `READER_SCALE` overrides the default of 20_000 claims.
+Decisions are in [`docs/READERS_SEMANTICS.md`](docs/READERS_SEMANTICS.md), including D-R7 (a sealed answer inherits its cut) and D-R16 (the reader is domain-free).
+
+## Requirements
+
+MSRV is 1.85. The license is MIT.

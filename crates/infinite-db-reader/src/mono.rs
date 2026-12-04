@@ -7,6 +7,7 @@ use infinite_db::{NodeId, SealedCut};
 
 /// A structural answer, or a conflict the reader refuses to repair (D-R8).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Resolved<T> {
     /// The forest (or the enclosure) had a single answer.
     Known(T),
@@ -85,10 +86,30 @@ impl<T> Sealed<T> {
             cut: self.cut,
         }
     }
+
+    /// Map a borrowed answer, keeping the cut (D-R7).
+    ///
+    /// Sealed algorithms use this so the result cannot be labelled at a
+    /// different cut from the input.
+    pub fn map_ref<U>(&self, f: impl FnOnce(&T) -> U) -> Sealed<U> {
+        Sealed {
+            value: f(&self.value),
+            cut: self.cut.clone(),
+        }
+    }
+}
+
+impl<T, R> Sealed<(T, R)> {
+    /// Keep the cut on the value and return the report beside it.
+    pub fn split(self) -> (Sealed<T>, R) {
+        let (pair, cut) = self.into_parts();
+        (Sealed::new(pair.0, &cut), pair.1)
+    }
 }
 
 /// Whether a pipeline may answer without a cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MonoClass {
     /// Adding claims never removes an element of the answer.
     Monotone,

@@ -27,6 +27,7 @@ pub trait Incidence: Nodes {
 
 /// Which side of a directed edge a walk follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Dir {
     /// Heads reachable from this tail.
     Out,
@@ -38,7 +39,7 @@ pub enum Dir {
 
 /// Neighbours derived from incidence.
 ///
-/// `out_edges` names the edge, so [`crate::Weights`] can price a step.
+/// `out_edges` names the edge, so [`crate::cap::Weights`] can price a step.
 /// The default walks [`Incidence`] and keeps an edge when `dir` matches polarity.
 pub trait Adjacency: Incidence {
     /// `(edge, next node)` pairs reached by leaving `node` in `dir`.
@@ -154,6 +155,7 @@ pub struct AttachmentRow {
 
 /// How an endpoint attaches to a blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum AttachMode {
     /// The endpoint is the boundary of the blob.
     Boundary,

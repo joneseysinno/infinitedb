@@ -3,6 +3,12 @@
 //! Storage reserves no tag ids. This registry hands them out in disjoint
 //! ranges so a domain kit cannot collide with the reader crate or with
 //! another kit (INV-R-TAG-NAMESPACE).
+//!
+//! Ids inside a namespace are `H(namespace, name) mod span`. A span of `S`
+//! ids has about a 50% chance of a collision by `1.2 * sqrt(S)` names: 256
+//! ids collide by roughly 19 names. Prefer a span of 2^16 or wider.
+//! [`TagRegistry::register_namespace`] refuses a span below 2^12, except the
+//! built-in reader range.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +29,7 @@ const PRESET: &[&str] = &["attach", "region", "site", "name", "weight", "profile
 
 /// A name in a namespace already has an id, or the range cannot accept it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RegistryError {
     /// The namespace was not registered.
     UnknownNamespace(String),
@@ -46,6 +53,13 @@ pub enum RegistryError {
     },
     /// The payload was not a registry claim.
     BadClaim,
+    /// The span is below 2^12. Collisions become likely long before the range fills.
+    NarrowSpan {
+        /// Namespace that was refused.
+        namespace: String,
+        /// `end - start`.
+        span: u32,
+    },
 }
 
 impl std::fmt::Display for RegistryError {
@@ -65,6 +79,12 @@ impl std::fmt::Display for RegistryError {
                 id,
             } => write!(f, "tag {namespace}/{name} collides on {}", id.0),
             RegistryError::BadClaim => write!(f, "tag registry claim is malformed"),
+            RegistryError::NarrowSpan { namespace, span } => {
+                write!(
+                    f,
+                    "tag namespace {namespace} spans {span} ids; use at least 4096"
+                )
+            }
         }
     }
 }
@@ -149,6 +169,13 @@ impl TagRegistry {
                 });
             }
         }
+        let span = end.saturating_sub(start);
+        if namespace != READER_NS && span < 1 << 12 {
+            return Err(RegistryError::NarrowSpan {
+                namespace: namespace.to_string(),
+                span,
+            });
+        }
         self.namespaces.insert(
             namespace.to_string(),
             Namespace {
@@ -174,7 +201,10 @@ impl TagRegistry {
         if span == 0 {
             return Err(RegistryError::Exhausted(namespace.to_string()));
         }
-        let id = TagId(ns.start.saturating_add(content_hash(namespace, name) % span));
+        let id = TagId(
+            ns.start
+                .saturating_add(content_hash(namespace, name) % span),
+        );
         if let Some((held, _)) = ns.names.iter().find(|(_, held)| **held == id) {
             return Err(RegistryError::IdCollision {
                 namespace: namespace.to_string(),
@@ -218,42 +248,34 @@ impl TagRegistry {
     }
 
     /// Rebuild a registry from claims produced by [`Self::to_claims`].
+    ///
+    /// Every non-tombstone revision of a namespace contributes its names.
+    /// Two writers of the same namespace therefore keep both maps, and a
+    /// shared id is [`RegistryError::IdCollision`].
     pub fn from_claims(claims: &[Claim]) -> Result<Self, RegistryError> {
-        let mut registry = Self {
-            namespaces: BTreeMap::new(),
-        };
-        let mut best: BTreeMap<NodeId, Claim> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, Vec<Namespace>> = BTreeMap::new();
         for claim in claims {
-            if claim.kind().as_str() != "tag_registry" {
-                continue;
-            }
-            match best.get(&claim.id()) {
-                Some(current) if claim.revision() <= current.revision() => {}
-                _ => {
-                    best.insert(claim.id(), claim.clone());
-                }
-            }
-        }
-        let mut ordered: Vec<Claim> = best.into_values().collect();
-        ordered.sort_by_key(|claim| claim.id());
-        for claim in ordered {
-            if claim.tombstone() {
+            if claim.kind().as_str() != "tag_registry" || claim.tombstone() {
                 continue;
             }
             let (name, ns) = decode_namespace(claim.payload())?;
+            grouped.entry(name).or_default().push(ns);
+        }
+        let mut registry = Self {
+            namespaces: BTreeMap::new(),
+        };
+        for (name, parts) in grouped {
+            let merged = union_namespace(&name, parts)?;
             for (existing_name, existing) in &registry.namespaces {
-                let overlaps = ns.start < existing.end && existing.start < ns.end;
-                let same = existing_name == &name
-                    && existing.start == ns.start
-                    && existing.end == ns.end;
-                if overlaps && !same {
+                let overlaps = merged.start < existing.end && existing.start < merged.end;
+                if overlaps {
                     return Err(RegistryError::OverlappingRange {
                         existing: existing_name.clone(),
                         requested: name,
                     });
                 }
             }
-            registry.namespaces.insert(name, ns);
+            registry.namespaces.insert(name, merged);
         }
         if !registry.namespaces.contains_key(READER_NS) {
             let preset = Self::with_reader_namespace();
@@ -263,6 +285,46 @@ impl TagRegistry {
         }
         Ok(registry)
     }
+}
+
+fn union_namespace(namespace: &str, parts: Vec<Namespace>) -> Result<Namespace, RegistryError> {
+    let mut parts = parts.into_iter();
+    let Some(mut merged) = parts.next() else {
+        return Err(RegistryError::BadClaim);
+    };
+    for extra in parts {
+        if extra.start != merged.start || extra.end != merged.end {
+            let overlaps = extra.start < merged.end && merged.start < extra.end;
+            if overlaps || extra.start == merged.start {
+                return Err(RegistryError::OverlappingRange {
+                    existing: namespace.to_string(),
+                    requested: namespace.to_string(),
+                });
+            }
+        }
+        merged.next = merged.next.max(extra.next);
+        for (name, id) in extra.names {
+            if let Some(previous) = merged.names.get(&name) {
+                if *previous != id {
+                    return Err(RegistryError::IdCollision {
+                        namespace: namespace.to_string(),
+                        name,
+                        id,
+                    });
+                }
+                continue;
+            }
+            if merged.names.values().any(|held| *held == id) {
+                return Err(RegistryError::IdCollision {
+                    namespace: namespace.to_string(),
+                    name,
+                    id,
+                });
+            }
+            merged.names.insert(name, id);
+        }
+    }
+    Ok(merged)
 }
 
 fn content_hash(namespace: &str, name: &str) -> u32 {
@@ -365,7 +427,7 @@ mod tests {
     fn two_namespaces_cannot_share_an_id() {
         let mut registry = TagRegistry::with_reader_namespace();
         registry
-            .register_namespace("aec", 0x0200_0000, 0x0200_0100)
+            .register_namespace("aec", 0x0200_0000, 0x0200_1000)
             .unwrap();
         let overlap = registry.register_namespace("codes", 0x0200_0080, 0x0200_0200);
         assert!(matches!(
@@ -388,7 +450,7 @@ mod tests {
     fn a_reopened_registry_returns_the_same_ids() {
         let mut registry = TagRegistry::with_reader_namespace();
         registry
-            .register_namespace("ses", 0x0300_0000, 0x0300_0100)
+            .register_namespace("ses", 0x0300_0000, 0x0300_1000)
             .unwrap();
         let storey = registry.register("ses", "storey").unwrap();
         let claims = registry.to_claims(SpaceId(1));
@@ -405,7 +467,7 @@ mod tests {
     fn an_older_revision_cannot_roll_ids_back() {
         let mut registry = TagRegistry::with_reader_namespace();
         registry
-            .register_namespace("ses", 0x0300_0000, 0x0300_0100)
+            .register_namespace("ses", 0x0300_0000, 0x0300_1000)
             .unwrap();
         let storey = registry.register("ses", "storey").unwrap();
         let older = registry.to_claims(SpaceId(1));
@@ -426,11 +488,11 @@ mod tests {
     #[test]
     fn a_cross_namespace_overlap_on_reload_is_an_error() {
         let mut left = TagRegistry::with_reader_namespace();
-        left.register_namespace("a", 0x0400_0000, 0x0400_0100)
+        left.register_namespace("a", 0x0400_0000, 0x0400_1000)
             .unwrap();
         let mut right = TagRegistry::with_reader_namespace();
         right
-            .register_namespace("b", 0x0400_0080, 0x0400_0180)
+            .register_namespace("b", 0x0400_0800, 0x0400_1800)
             .unwrap();
         let mut claims = left.to_claims(SpaceId(1));
         for claim in right.to_claims(SpaceId(1)) {
@@ -447,10 +509,10 @@ mod tests {
     fn two_registries_agree_without_sharing_a_counter() {
         let mut left = TagRegistry::with_reader_namespace();
         let mut right = TagRegistry::with_reader_namespace();
-        left.register_namespace("app", 0x0500_0000, 0x0500_0100)
+        left.register_namespace("app", 0x0500_0000, 0x0500_1000)
             .unwrap();
         right
-            .register_namespace("app", 0x0500_0000, 0x0500_0100)
+            .register_namespace("app", 0x0500_0000, 0x0500_1000)
             .unwrap();
         for name in ["wall", "slab", "beam", "storey"] {
             assert_eq!(

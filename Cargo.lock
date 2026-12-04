@@ -215,6 +215,7 @@ name = "infinite-db-reader"
 version = "0.1.0"
 dependencies = [
  "infinite-db",
+ "infinite-db-reader",
  "infinite-db-vkey",
  "tempfile",
  "trybuild",

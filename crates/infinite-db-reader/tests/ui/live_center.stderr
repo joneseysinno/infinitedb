@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/live_center.rs:5:67
+  |
+5 |     let _ = infinite_db_reader::algo::analytics::center_periphery(&live);
+  |             ----------------------------------------------------- ^^^^^ expected `&Sealed<_>`, found `&HyperView`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected reference `&infinite_db_reader::Sealed<_>`
+             found reference `&HyperView`
+note: function defined here
+ --> src/algo/analytics.rs
+  |
+  | pub fn center_periphery<G: Adjacency>(sealed: &Sealed<G>) -> Sealed<Vec<ComponentCenters>> {
+  |        ^^^^^^^^^^^^^^^^

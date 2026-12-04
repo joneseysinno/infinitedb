@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::ids::NodeId;
 
 use crate::cap::{Adjacency, Dir, Weights};
@@ -14,6 +13,7 @@ use crate::mono::Sealed;
 
 /// Per-component center and periphery.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ComponentCenters {
     /// Component members, sorted.
     pub members: Vec<NodeId>,
@@ -25,6 +25,7 @@ pub struct ComponentCenters {
 
 /// Modularity of a partition. Undefined when the graph has no edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Modularity {
     /// No edges, or no nodes.
     Undefined,
@@ -38,7 +39,8 @@ pub enum Modularity {
 }
 
 /// Center and periphery of each undirected component.
-pub fn center_periphery<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec<ComponentCenters>> {
+pub fn center_periphery<G: Adjacency>(sealed: &Sealed<G>) -> Sealed<Vec<ComponentCenters>> {
+    let graph = sealed.value();
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
     for start in graph.nodes() {
@@ -86,14 +88,12 @@ pub fn center_periphery<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec<
         });
     }
     rows.sort_by_key(|row| row.members[0]);
-    Sealed::new(rows, cut)
+    sealed.map_ref(|_| rows)
 }
 
 /// Label-propagation communities. Each community is sorted. Communities are sorted by first id.
-pub fn constellations<G: Adjacency + Weights>(
-    graph: &G,
-    cut: &SealedCut,
-) -> Sealed<Vec<Vec<NodeId>>> {
+pub fn constellations<G: Adjacency + Weights>(sealed: &Sealed<G>) -> Sealed<Vec<Vec<NodeId>>> {
+    let graph = sealed.value();
     let nodes = graph.nodes();
     let mut label: BTreeMap<NodeId, NodeId> = nodes.iter().map(|node| (*node, *node)).collect();
     for _ in 0..nodes.len().max(1) {
@@ -134,15 +134,14 @@ pub fn constellations<G: Adjacency + Weights>(
         community.sort();
     }
     communities.sort_by_key(|community| community[0]);
-    Sealed::new(communities, cut)
+    sealed.map_ref(|_| communities)
 }
 
 /// Communities from link weights. Heavier edges keep a boundary node.
 pub fn weighted_constellations(
-    graph: &crate::claim_graph::ClaimGraph,
-    cut: &SealedCut,
+    graph: &Sealed<crate::claim_graph::ClaimGraph>,
 ) -> Sealed<Vec<Vec<NodeId>>> {
-    constellations(graph, cut)
+    constellations(graph)
 }
 
 /// Modularity of `partition`. Undefined when the graph has no edges.

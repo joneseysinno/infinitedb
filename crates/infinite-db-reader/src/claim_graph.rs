@@ -11,9 +11,10 @@ use infinite_db::kind::Polarity;
 use infinite_db::tags::{TagId, TagSet};
 
 use crate::cap::{Adjacency, Incidence, Nodes, Weights};
+use crate::mono::Sealed;
 use crate::profile::Profile;
 use crate::select::Selector;
-use crate::source::latest;
+use crate::source::{Admitted, latest};
 
 /// One endpoint in a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub struct ClaimGraph {
     nodes: BTreeSet<NodeId>,
     edges: BTreeMap<NodeId, Edge>,
     incident: BTreeMap<NodeId, Vec<NodeId>>,
+    /// Edges currently naming each endpoint. Keeps `nodes` current without a full scan.
+    endpoint_refs: BTreeMap<NodeId, u32>,
 }
 
 impl ClaimGraph {
@@ -92,6 +95,7 @@ impl ClaimGraph {
             nodes: BTreeSet::new(),
             edges: BTreeMap::new(),
             incident: BTreeMap::new(),
+            endpoint_refs: BTreeMap::new(),
         };
         for claim in latest(claims) {
             if claim.endpoints().is_empty() {
@@ -116,20 +120,49 @@ impl ClaimGraph {
         graph
     }
 
-    /// Drop an edge id and its incidence. The node set is refreshed by [`Self::sync_nodes`].
-    pub(crate) fn retract(&mut self, id: NodeId) {
-        self.nodes.remove(&id);
+    /// [`Self::from_claims`] sealed at the cut that admitted `claims`.
+    pub fn from_admitted(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+        Sealed::new(
+            Self::from_claims(admitted.claims(), profile),
+            admitted.cut(),
+        )
+    }
+
+    /// Drop an edge id and its incidence. Only that edge's endpoints change.
+    #[cfg(feature = "incremental")]
+    pub(crate) fn retract(&mut self, id: NodeId, explicit: &BTreeSet<NodeId>) {
         let Some(edge) = self.edges.remove(&id) else {
+            self.sync_node(id, explicit);
             return;
         };
+        let mut seen = BTreeSet::new();
         for end in &edge.ends {
-            if let Some(list) = self.incident.get_mut(&end.node) {
-                list.retain(|edge_id| *edge_id != id);
+            if !seen.insert(end.node) {
+                continue;
             }
+            if let Some(list) = self.incident.get_mut(&end.node) {
+                if let Ok(at) = list.binary_search(&id) {
+                    list.remove(at);
+                }
+            }
+            let left = self
+                .endpoint_refs
+                .get(&end.node)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(1);
+            if left == 0 {
+                self.endpoint_refs.remove(&end.node);
+            } else {
+                self.endpoint_refs.insert(end.node, left);
+            }
+            self.sync_node(end.node, explicit);
         }
+        self.sync_node(id, explicit);
     }
 
     /// Insert one visible claim the way [`Self::from_claims`] would, without a full reindex.
+    #[cfg(feature = "incremental")]
     pub(crate) fn admit_one(
         &mut self,
         claim: &Claim,
@@ -160,14 +193,34 @@ impl ClaimGraph {
     }
 
     /// Node set = explicit node claims plus every current endpoint.
+    #[cfg(feature = "incremental")]
+    #[allow(dead_code)]
     pub(crate) fn sync_nodes(&mut self, explicit: &BTreeSet<NodeId>) {
-        let mut nodes = explicit.clone();
-        for edge in self.edges.values() {
-            for end in &edge.ends {
-                nodes.insert(end.node);
+        let endpoints: Vec<NodeId> = self.endpoint_refs.keys().copied().collect();
+        for node in explicit.iter().copied().chain(endpoints) {
+            self.sync_node(node, explicit);
+        }
+        let stale: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .copied()
+            .filter(|node| !explicit.contains(node) && !self.endpoint_refs.contains_key(node))
+            .collect();
+        for node in stale {
+            self.sync_node(node, explicit);
+        }
+    }
+
+    #[cfg(feature = "incremental")]
+    fn sync_node(&mut self, node: NodeId, explicit: &BTreeSet<NodeId>) {
+        if explicit.contains(&node) || self.endpoint_refs.contains_key(&node) {
+            self.nodes.insert(node);
+        } else {
+            self.nodes.remove(&node);
+            if self.incident.get(&node).is_some_and(Vec::is_empty) {
+                self.incident.remove(&node);
             }
         }
-        self.nodes = nodes;
     }
 
     /// Record that this view was read through a stored profile (D-R5).
@@ -215,6 +268,7 @@ impl ClaimGraph {
             nodes,
             edges,
             incident: BTreeMap::new(),
+            endpoint_refs: BTreeMap::new(),
         };
         graph.reindex();
         graph
@@ -259,9 +313,17 @@ impl ClaimGraph {
 
     fn insert_edge(&mut self, edge: Edge, record_endpoints: bool) {
         if record_endpoints {
+            let mut seen = BTreeSet::new();
             for end in &edge.ends {
+                if !seen.insert(end.node) {
+                    continue;
+                }
                 self.nodes.insert(end.node);
-                self.incident.entry(end.node).or_default().push(edge.id);
+                *self.endpoint_refs.entry(end.node).or_default() += 1;
+                let list = self.incident.entry(end.node).or_default();
+                if let Err(at) = list.binary_search(&edge.id) {
+                    list.insert(at, edge.id);
+                }
             }
         }
         self.edges.insert(edge.id, edge);
@@ -276,8 +338,14 @@ impl ClaimGraph {
 
     fn reindex(&mut self) {
         self.incident.clear();
+        self.endpoint_refs.clear();
         for edge in self.edges.values() {
+            let mut seen = BTreeSet::new();
             for end in &edge.ends {
+                if !seen.insert(end.node) {
+                    continue;
+                }
+                *self.endpoint_refs.entry(end.node).or_default() += 1;
                 self.incident.entry(end.node).or_default().push(edge.id);
             }
         }
@@ -379,7 +447,10 @@ pub fn kind_claims(claims: &[Claim], kind: &str) -> Vec<Claim> {
 
 /// Build the graph a stored `reader_profile` claim describes, and pin that claim.
 #[cfg(feature = "profiles-as-claims")]
-pub fn from_stored(profile_claim: &Claim, claims: &[Claim]) -> Result<ClaimGraph, crate::ReaderError> {
+pub fn from_stored(
+    profile_claim: &Claim,
+    claims: &[Claim],
+) -> Result<ClaimGraph, crate::ReaderError> {
     let profile = crate::profile::from_claim(profile_claim)?;
     Ok(ClaimGraph::from_claims(claims, &profile)
         .with_profile_pin(profile_claim.id(), profile_claim.revision()))

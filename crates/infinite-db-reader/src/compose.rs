@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
@@ -18,6 +17,7 @@ use crate::family::bigraph::Bigraph;
 #[cfg(feature = "higraph")]
 use crate::family::higraph::Higraph;
 use crate::mono::Sealed;
+#[cfg(feature = "higraph")]
 use crate::pool::DescentPool;
 use crate::profile::Profile;
 
@@ -32,13 +32,18 @@ pub struct Binding {
 
 /// Why a composition did not fully resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct CompositionReport {
     /// Duplicate bindings, shared node ids, or ambiguous names.
     pub clashes: Vec<String>,
-    /// A root was not a root, or a name arity did not match.
-    pub arity_mismatches: Vec<u64>,
+    /// A bound root was not a root of the inner bigraph. Values are site indices.
+    pub site_arity: Vec<u64>,
+    /// An open name had a different number of endpoints on the two sides. Values are names.
+    pub name_arity: Vec<u64>,
     /// Outer sites with no binding.
     pub unbound_sites: Vec<u64>,
+    /// `outer` and `inner` were sealed at different cuts, so nothing was plugged.
+    pub cut_mismatch: bool,
 }
 
 /// One implied edge of a distributive expansion.
@@ -58,12 +63,29 @@ pub struct Continuation {
 }
 
 /// Plug `inner` into `outer`. The result is a view; nothing is written (D-R12).
+///
+/// Both bigraphs must be sealed at the same cut. A mismatch sets
+/// [`CompositionReport::cut_mismatch`] and leaves `outer` unchanged. The
+/// result is sealed at `outer`'s cut either way.
 pub fn compose(
-    outer: &Bigraph,
-    inner: &Bigraph,
+    outer_sealed: &Sealed<Bigraph>,
+    inner_sealed: &Sealed<Bigraph>,
     bindings: &[Binding],
-    cut: &SealedCut,
 ) -> Sealed<(Bigraph, CompositionReport)> {
+    if outer_sealed.cut() != inner_sealed.cut() {
+        return outer_sealed.map_ref(|outer| {
+            (
+                outer.clone(),
+                CompositionReport {
+                    cut_mismatch: true,
+                    ..CompositionReport::default()
+                },
+            )
+        });
+    }
+    let cut = outer_sealed.cut().clone();
+    let outer = outer_sealed.value();
+    let inner = inner_sealed.value();
     let mut report = CompositionReport::default();
     let sites = outer.sites();
     let mut bound: BTreeMap<u64, NodeId> = BTreeMap::new();
@@ -82,7 +104,7 @@ pub fn compose(
             inner.parent_of(binding.root),
             crate::mono::Resolved::Known(None)
         ) {
-            report.arity_mismatches.push(binding.site);
+            report.site_arity.push(binding.site);
         }
     }
     for (_, index) in &sites {
@@ -175,10 +197,10 @@ pub fn compose(
         }
     }
     claims.extend(fuse_links(outer, inner, &profile, &mut report));
-    let admitted = crate::source::admit(&claims, cut);
+    let admitted = crate::source::admit(&claims, &cut);
     let view = Bigraph::read(&admitted, &profile);
     let (view, _) = view.into_parts();
-    Sealed::new((view, report), cut)
+    outer_sealed.map_ref(|_| (view, report))
 }
 
 fn fuse_links(
@@ -200,8 +222,13 @@ fn fuse_links(
         values.dedup();
         values
     };
-    let mut by_name: BTreeMap<u64, (Vec<&crate::claim_graph::Edge>, Vec<&crate::claim_graph::Edge>)> =
-        BTreeMap::new();
+    let mut by_name: BTreeMap<
+        u64,
+        (
+            Vec<&crate::claim_graph::Edge>,
+            Vec<&crate::claim_graph::Edge>,
+        ),
+    > = BTreeMap::new();
     let mut plain = Vec::new();
     for (side, edge) in outer
         .links()
@@ -248,7 +275,7 @@ fn fuse_links(
             continue;
         }
         if !inner_edges.is_empty() && arity(outer_edges) != arity(inner_edges) {
-            report.arity_mismatches.push(*name);
+            report.name_arity.push(*name);
         }
         if inner_edges.is_empty() {
             for edge in outer_edges {
@@ -281,7 +308,8 @@ fn fuse_links(
         let endpoints = ends
             .iter()
             .map(|end| {
-                let mut endpoint = Endpoint::new(Role::new(&end.role), end.node).with_polarity(end.polarity);
+                let mut endpoint =
+                    Endpoint::new(Role::new(&end.role), end.node).with_polarity(end.polarity);
                 if !end.tags.is_empty() {
                     let mut set = TagSet::new();
                     for (tag, value) in &end.tags {
@@ -369,10 +397,7 @@ fn place_from(
     profile: &Profile,
 ) -> Claim {
     let source = forest.place_claims().iter().find(|claim| {
-        claim
-            .endpoints()
-            .iter()
-            .any(|end| end.node() == parent)
+        claim.endpoints().iter().any(|end| end.node() == parent)
             && claim.endpoints().iter().any(|end| end.node() == witness)
     });
     let revision = source

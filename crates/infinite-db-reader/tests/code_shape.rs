@@ -6,6 +6,7 @@ use infinite_db::SealedCut;
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
+use infinite_db_reader::admit;
 use infinite_db_reader::cap::Containment;
 use infinite_db_reader::combinator::{forget_membership, project};
 use infinite_db_reader::compose::expand_distributive;
@@ -15,7 +16,6 @@ use infinite_db_reader::fixture::{code_shape_claims, code_shape_without_binding}
 use infinite_db_reader::pool::DescentPool;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::CutSource;
-use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -25,10 +25,8 @@ fn cut() -> SealedCut {
     SealedCut::at_ceiling(RevisionId::legacy(1))
 }
 
-fn view(claims: &[Claim]) -> Higraph {
+fn view(claims: &[Claim]) -> infinite_db_reader::Sealed<Higraph> {
     Higraph::read(&admit(claims, &cut()), &Profile::higraph())
-        .into_parts()
-        .0
 }
 
 fn member(claim: u128, blob: u128, node: u128) -> Claim {
@@ -48,11 +46,14 @@ fn member(claim: u128, blob: u128, node: u128) -> Claim {
 #[test]
 fn case_1_intersection_grows_when_a_member_is_added() {
     let before = view(&code_shape_claims());
-    assert_eq!(before.intersection(id(8), id(10)), vec![id(9)]);
+    assert_eq!(before.value().intersection(id(8), id(10)), vec![id(9)]);
     let mut claims = code_shape_claims();
     claims.push(member(90, 8, 6));
     let grown = view(&claims);
-    assert_eq!(grown.intersection(id(8), id(10)), vec![id(6), id(9)]);
+    assert_eq!(
+        grown.value().intersection(id(8), id(10)),
+        vec![id(6), id(9)]
+    );
 }
 
 #[test]
@@ -79,10 +80,9 @@ fn case_2_a_distributive_edge_follows_enclosed_members() {
 #[test]
 fn case_3_laminar_chapters_and_overlapping_blobs() {
     let shape = view(&code_shape_claims());
-    let here = cut();
-    assert!(shape.laminar_zoom(&[id(2), id(3)], &here).value().is_ok());
+    assert!(shape.laminar_zoom(&[id(2), id(3)]).value().is_ok());
     let overlap = shape
-        .laminar_zoom(&[id(8), id(10)], &here)
+        .laminar_zoom(&[id(8), id(10)])
         .value()
         .clone()
         .unwrap_err();
@@ -93,11 +93,11 @@ fn case_3_laminar_chapters_and_overlapping_blobs() {
 fn case_4_zooming_links_ignores_a_new_member() {
     let before = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph());
     let zoomed = project(
-        before.value().forest(),
-        before.value().bigraph().links(),
+        &before.map_ref(|shape| shape.forest().clone()),
+        &before.map_ref(|shape| shape.bigraph().links().clone()),
         1,
-        before.cut(),
     )
+    .unwrap()
     .into_parts()
     .0
     .expect("chapters resolve");
@@ -105,11 +105,11 @@ fn case_4_zooming_links_ignores_a_new_member() {
     claims.push(member(92, 8, 12));
     let after = Higraph::read(&admit(&claims, &cut()), &Profile::higraph());
     let zoomed_after = project(
-        after.value().forest(),
-        after.value().bigraph().links(),
+        &after.map_ref(|shape| shape.forest().clone()),
+        &after.map_ref(|shape| shape.bigraph().links().clone()),
         1,
-        after.cut(),
     )
+    .unwrap()
     .into_parts()
     .0
     .expect("chapters resolve");
@@ -119,7 +119,13 @@ fn case_4_zooming_links_ignores_a_new_member() {
 #[test]
 fn case_5_a_topic_can_sit_in_two_regions() {
     let shape = view(&code_shape_claims());
-    assert!(shape.region_report().multiply_assigned.contains(&id(13)));
+    assert!(
+        shape
+            .value()
+            .region_report()
+            .multiply_assigned
+            .contains(&id(13))
+    );
 }
 
 #[test]
@@ -166,12 +172,18 @@ fn an_and_decomposition_does_not_flag_orthogonal_regions() {
             Kind::new("decomposition"),
         )
         .with_directionality(Directionality::Directed)
-        .with_endpoints(vec![Endpoint::new(Role::new("blob"), id(14)).with_polarity(Polarity::Tail)])
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("blob"), id(14)).with_polarity(Polarity::Tail),
+        ])
         .with_payload(b"AND".to_vec()),
     );
     let shape = view(&claims);
     assert!(
-        !shape.region_report().multiply_assigned.contains(&id(13)),
+        !shape
+            .value()
+            .region_report()
+            .multiply_assigned
+            .contains(&id(13)),
         "AND regions are orthogonal"
     );
 }
@@ -181,13 +193,8 @@ fn a_one_ended_port_declaration_is_a_contract_violation() {
     let mut claims = code_shape_claims();
     claims.retain(|claim| claim.id() != id(60) && claim.id() != id(61));
     claims.push(
-        Claim::new(
-            id(62),
-            RevisionId::legacy(1),
-            SpaceId(1),
-            Kind::new("port"),
-        )
-        .with_endpoints(vec![Endpoint::new(Role::new("soil"), id(16))]),
+        Claim::new(id(62), RevisionId::legacy(1), SpaceId(1), Kind::new("port"))
+            .with_endpoints(vec![Endpoint::new(Role::new("soil"), id(16))]),
     );
     let bare = Bigraph::read(&admit(&claims, &cut()), &Profile::bigraph())
         .into_parts()
@@ -197,9 +204,12 @@ fn a_one_ended_port_declaration_is_a_contract_violation() {
 
 #[test]
 fn case_9_unbound_ports_and_unchanged_parents() {
-    let bare = Bigraph::read(&admit(&code_shape_without_binding(), &cut()), &Profile::bigraph())
-        .into_parts()
-        .0;
+    let bare = Bigraph::read(
+        &admit(&code_shape_without_binding(), &cut()),
+        &Profile::bigraph(),
+    )
+    .into_parts()
+    .0;
     let bound_h = Higraph::read(&admit(&code_shape_claims(), &cut()), &Profile::higraph())
         .into_parts()
         .0;

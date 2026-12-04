@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use infinite_db::SealedCut;
 use infinite_db::InfiniteDb;
+use infinite_db::SealedCut;
 use infinite_db::catalog::{AxisSpec, ChartSpec};
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::tags::TagSet;
+use infinite_db_reader::admit;
 use infinite_db_reader::algo::analytics::{center_periphery, weighted_constellations};
 use infinite_db_reader::algo::flow::{
     DirectionBox, flow_edges, flow_vectors, group_by_direction, outside_box, quantize_direction,
@@ -18,14 +19,13 @@ use infinite_db_reader::cap::Incidence;
 use infinite_db_reader::claim_graph::{ClaimGraph, edge_sort_key};
 use infinite_db_reader::combinator::contract;
 use infinite_db_reader::family::chart::ChartView;
-use infinite_db_reader::incremental::IncrementalGraph;
 use infinite_db_reader::family::graph::simple_graph;
 use infinite_db_reader::family::hyper;
 use infinite_db_reader::family::place::PlaceForest;
+use infinite_db_reader::incremental::IncrementalGraph;
 use infinite_db_reader::profile::Profile;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
-use infinite_db_reader::admit;
 
 const PORTED: &[&str] = &[
     "flow_vector_derivation_directed_only",
@@ -161,19 +161,15 @@ fn chart(container: u128) -> Claim {
     )
 }
 
-fn flows_at(
-    claims: &[Claim],
-    here: &SealedCut,
-) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
+fn flows_at(claims: &[Claim], here: &SealedCut) -> Vec<infinite_db_reader::algo::flow::FlowVector> {
     let profile = Profile::digraph();
+    let admitted = admit(claims, here);
     flow_vectors(
-        &ClaimGraph::from_claims(claims, &profile),
-        &PlaceForest::from_claims(&admit(claims, here), &profile)
-            .into_parts()
-            .0,
-        &ChartView::from_claims(claims, &profile),
-        here,
+        &ClaimGraph::from_admitted(&admitted, &profile),
+        &PlaceForest::from_claims(&admitted, &profile),
+        &ChartView::from_admitted(&admitted, &profile),
     )
+    .unwrap()
     .into_parts()
     .0
 }
@@ -195,7 +191,7 @@ fn positioned() -> Vec<Claim> {
 fn every_ledger_row_is_ported_or_retired() {
     let doc = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/READERS_LEDGER.md"
+        "/docs/READERS_LEDGER.md"
     ))
     .unwrap();
     let mut names = Vec::new();
@@ -296,8 +292,7 @@ fn bus_idempotency_reopen_rebuilds_flow_index() {
     drop(view);
     drop(db);
     let reopened = InfiniteDb::open(dir.path()).unwrap();
-    let resumed =
-        IncrementalGraph::resume(&reopened, Profile::digraph(), &cursor, &cut).unwrap();
+    let resumed = IncrementalGraph::resume(&reopened, Profile::digraph(), &cursor, &cut).unwrap();
     assert_eq!(resumed.bootstraps(), 0);
     let twice = flow_edges(&flows_at(&resumed.claims(), &cut));
     assert_eq!(once, twice);
@@ -315,10 +310,10 @@ fn wave4_cross_space_flow_vector() {
     let nested_flows = flows(&nested);
     assert_eq!(nested_flows.len(), 1);
     assert!(nested_flows[0].lift_tail >= 1);
-    assert_ne!(nested_flows[0].delta, vec![0]);
+    assert_eq!(nested_flows[0].delta, vec![-1]);
     let coarse = place_key(20, 1, 2, &[true]);
     let fine = place_key(21, 1, 3, &[true, false, false]);
-    let mixed = flows(&vec![chart(1), coarse, fine, arrow(10, 2, 3)]);
+    let mixed = flows(&[chart(1), coarse, fine, arrow(10, 2, 3)]);
     assert_eq!(mixed[0].delta, vec![0]);
 }
 
@@ -327,10 +322,10 @@ fn wave3_register_or_get_racing_id() {
     use infinite_db_reader::TagRegistry;
     let mut left = TagRegistry::with_reader_namespace();
     let mut right = TagRegistry::with_reader_namespace();
-    left.register_namespace("app", 0x0600_0000, 0x0600_0100)
+    left.register_namespace("app", 0x0600_0000, 0x0600_1000)
         .unwrap();
     right
-        .register_namespace("app", 0x0600_0000, 0x0600_0100)
+        .register_namespace("app", 0x0600_0000, 0x0600_1000)
         .unwrap();
     assert_eq!(
         left.register("app", "wall").unwrap(),
@@ -357,27 +352,27 @@ fn wave4_no_common_ancestor_no_vector() {
 #[test]
 fn path_of_five_is_one_constellation() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let graph = simple_graph(&admit(&claims, &cut()), &Profile::graph())
-        .into_parts()
-        .0;
-    let communities = weighted_constellations(graph.graph(), &cut())
-        .into_parts()
-        .0;
+    let graph = simple_graph(&admit(&claims, &cut()), &Profile::graph());
+    let communities = weighted_constellations(&ClaimGraph::from_admitted(
+        &admit(&claims, &cut()),
+        &Profile::graph(),
+    ))
+    .into_parts()
+    .0;
+    let _ = graph;
     assert_eq!(communities, vec![vec![id(1), id(2), id(3), id(4), id(5)]]);
 }
 
 #[test]
 fn detection_respects_edge_weights() {
-    let heavy = ClaimGraph::from_claims(
-        &[
-            weighted(1, 1, 2, 1),
-            weighted(2, 2, 3, 1),
-            weighted(3, 3, 4, 10),
-            weighted(4, 4, 5, 1),
-        ],
-        &Profile::graph(),
-    );
-    let communities = weighted_constellations(&heavy, &cut()).into_parts().0;
+    let claims = [
+        weighted(1, 1, 2, 1),
+        weighted(2, 2, 3, 1),
+        weighted(3, 3, 4, 10),
+        weighted(4, 4, 5, 1),
+    ];
+    let heavy = ClaimGraph::from_admitted(&admit(&claims, &cut()), &Profile::graph());
+    let communities = weighted_constellations(&heavy).into_parts().0;
     let of = |node: NodeId| {
         communities
             .iter()
@@ -391,15 +386,13 @@ fn detection_respects_edge_weights() {
 
 #[test]
 fn contract_keeps_every_crossing_edge() {
-    let graph = ClaimGraph::from_claims(
-        &[
-            weighted(1, 1, 3, 4),
-            weighted(2, 2, 4, 1),
-            undirected(3, &[1, 2]),
-        ],
-        &Profile::multigraph(),
-    );
-    let contracted = contract(&graph, &[vec![id(1), id(2)], vec![id(3), id(4)]], &cut())
+    let claims = [
+        weighted(1, 1, 3, 4),
+        weighted(2, 2, 4, 1),
+        undirected(3, &[1, 2]),
+    ];
+    let graph = ClaimGraph::from_admitted(&admit(&claims, &cut()), &Profile::multigraph());
+    let contracted = contract(&graph, &[vec![id(1), id(2)], vec![id(3), id(4)]])
         .into_parts()
         .0;
     assert_eq!(contracted.edges().len(), 1);
@@ -409,11 +402,9 @@ fn contract_keeps_every_crossing_edge() {
 #[test]
 fn center_periphery_is_byte_stable() {
     let claims: Vec<Claim> = (1..5).map(|n| undirected(n, &[n, n + 1])).collect();
-    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph())
-        .into_parts()
-        .0;
-    let first = center_periphery(&view, &cut()).into_parts().0;
-    let second = center_periphery(&view, &cut()).into_parts().0;
+    let view = simple_graph(&admit(&claims, &cut()), &Profile::graph());
+    let first = center_periphery(&view).into_parts().0;
+    let second = center_periphery(&view).into_parts().0;
     assert_eq!(format!("{first:?}"), format!("{second:?}"));
     assert_eq!(first[0].center, vec![id(3)]);
     assert_eq!(first[0].periphery, vec![id(1), id(5)]);

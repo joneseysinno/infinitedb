@@ -8,6 +8,7 @@ use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::{InfiniteDb, ReadView, SealedCut};
+use infinite_db_reader::admit;
 use infinite_db_reader::cap::{Containment, Incidence, Nodes};
 use infinite_db_reader::claim_graph::ClaimGraph;
 use infinite_db_reader::family::bigraph::Bigraph;
@@ -23,7 +24,6 @@ use infinite_db_reader::select::Selector;
 use infinite_db_reader::source::CutSource;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
-use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -256,7 +256,13 @@ fn two_parent_testimony_stays_unresolved_and_a_move_is_one_claim() {
         Endpoint::new(Role::new("container"), id(20)).with_polarity(Polarity::Tail),
         Endpoint::new(Role::new("child"), id(30)).with_polarity(Polarity::Head),
     ]);
-    let later = PlaceForest::from_claims(&admit(&[place(1, 10, 30).at_revision(RevisionId::legacy(1)), moved], &cut_at(2)), &Profile::place_forest())
+    let later = PlaceForest::from_claims(
+        &admit(
+            &[place(1, 10, 30).at_revision(RevisionId::legacy(1)), moved],
+            &cut_at(2),
+        ),
+        &Profile::place_forest(),
+    )
     .into_parts()
     .0;
     assert!(matches!(later.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(20)));
@@ -322,7 +328,8 @@ fn a_stored_profile_roundtrips_and_selects_the_same_edges() {
         .iter()
         .find(|claim| claim.kind().as_str() == "reader_profile")
         .expect("profile claim");
-    let pinned = infinite_db_reader::claim_graph::from_stored(profile_claim, loaded.claims()).unwrap();
+    let pinned =
+        infinite_db_reader::claim_graph::from_stored(profile_claim, loaded.claims()).unwrap();
     assert_eq!(
         pinned.profile_pin(),
         Some((profile_claim.id(), profile_claim.revision()))

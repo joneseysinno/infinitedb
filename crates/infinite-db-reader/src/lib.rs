@@ -1,45 +1,14 @@
-//! Mix-and-match readers over an InfiniteDB claim ledger.
-//!
-//! A profile says which claims are edges, which kind is containment, and which
-//! tags mark ports and regions. The same claims can be read as a graph, a
-//! hypergraph, a bigraph, or a higraph. Algorithms are generic over the
-//! capabilities a view implements.
-//!
 //! Decisions D-R1, D-R2, D-R3, D-R4, D-R5, D-R6, D-R7, D-R8, D-R9, D-R10,
-//! D-R11, D-R12, D-R13, D-R14, and D-R15, and invariants INV-R-CORE-UNTOUCHED,
+//! D-R11, D-R12, D-R13, D-R14, D-R15, and D-R16, and invariants INV-R-CORE-UNTOUCHED,
 //! INV-R-PURE, INV-R-REBUILD, INV-R-MONO, INV-R-SEALED-REPEAT,
 //! INV-R-PROFILE-EQUIV, INV-R-FORGET, INV-R-EXPAND-ROUNDTRIP,
 //! INV-R-ZOOM-PROJECTION, INV-R-ENCLOSURE-STORAGE, INV-R-COMPOSE-ASSOC,
 //! INV-R-FORKJOIN-EQUIV, INV-R-ORDER, and INV-R-TAG-NAMESPACE, are recorded in
 //! `docs/READERS_SEMANTICS.md`.
-//!
-//! ```
-//! use infinite_db::ids::{NodeId, RevisionId, SpaceId};
-//! use infinite_db::kind::{Kind, Directionality};
-//! use infinite_db::claim::{Claim, Endpoint};
-//! use infinite_db::kind::Role;
-//! use infinite_db_reader::family::graph::simple_graph;
-//! use infinite_db_reader::profile::Profile;
-//! use infinite_db_reader::source::admit;
-//! use infinite_db::sealed_cut::SealedCut;
-//!
-//! let claims = vec![Claim::new(
-//!     NodeId::from_raw(10),
-//!     RevisionId::legacy(1),
-//!     SpaceId(1),
-//!     Kind::new("link"),
-//! )
-//! .with_endpoints(vec![
-//!     Endpoint::new(Role::new("n"), NodeId::from_raw(1)),
-//!     Endpoint::new(Role::new("n"), NodeId::from_raw(2)),
-//! ])];
-//! let cut = SealedCut::at_ceiling(RevisionId::legacy(1));
-//! let view = simple_graph(&admit(&claims, &cut), &Profile::graph());
-//! assert_eq!(view.value().graph().edges().len(), 1);
-//! let _ = Directionality::Undirected;
-//! ```
 
+#![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod algo;
 pub mod cache;
@@ -47,6 +16,7 @@ pub mod cap;
 pub mod claim_graph;
 pub mod combinator;
 pub mod family;
+#[cfg(feature = "fixtures")]
 pub mod fixture;
 pub mod mono;
 pub mod pool;
@@ -56,13 +26,17 @@ pub mod select;
 pub mod source;
 
 #[cfg(feature = "bigraph")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigraph")))]
 pub mod compose;
 #[cfg(feature = "incremental")]
+#[cfg_attr(docsrs, doc(cfg(feature = "incremental")))]
 pub mod incremental;
 
 pub use cache::SealCache;
 pub use claim_graph::{ClaimGraph, Edge, End};
-pub use mono::{Live, MonoClass, Sealed, sealed_probe};
+#[cfg(feature = "fixtures")]
+pub use mono::sealed_probe;
+pub use mono::{Live, MonoClass, Sealed};
 pub use profile::Profile;
 pub use registry::{ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistry};
 pub use select::Selector;
@@ -73,6 +47,7 @@ use infinite_db::feed::FeedError;
 
 /// Failure of a read, a registry update, or a profile decode.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ReaderError {
     /// The claim feed rejected the cursor.
     Feed(FeedError),
@@ -120,7 +95,7 @@ impl From<EngineError> for ReaderError {
 
 /// Identity of a cut for caches. The core keeps the ceiling private, so the
 /// debug form is the stable key available without a core change (G-R-CORE).
-pub fn cut_key(cut: &infinite_db::SealedCut) -> String {
+pub(crate) fn cut_key(cut: &infinite_db::SealedCut) -> String {
     format!("{cut:?}")
 }
 
@@ -130,11 +105,11 @@ mod tests {
     fn cited_decisions_exist_in_the_semantics_doc() {
         let doc = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/READERS_SEMANTICS.md"
+            "/docs/READERS_SEMANTICS.md"
         ))
         .expect("READERS_SEMANTICS.md");
         let src = walk_sources();
-        for id in 1..=15 {
+        for id in 1..=16 {
             let token = format!("D-R{id}");
             assert!(src.contains(&token), "{token} is not cited");
             assert!(

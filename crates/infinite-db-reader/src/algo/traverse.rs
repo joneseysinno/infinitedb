@@ -5,7 +5,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
-use infinite_db::SealedCut;
 use infinite_db::ids::NodeId;
 
 use crate::cap::{Adjacency, Dir, Weights};
@@ -68,12 +67,13 @@ pub fn dfs<G: Adjacency>(graph: &G, start: NodeId) -> Vec<NodeId> {
 }
 
 /// Weighted distances. Sealed because a new edge can shorten a path.
+///
+/// The cut is the one on `graph`. A caller cannot stamp another (D-R7).
 pub fn distances<G: Adjacency + Weights>(
-    graph: &G,
+    graph: &Sealed<G>,
     start: NodeId,
-    cut: &SealedCut,
 ) -> Sealed<BTreeMap<NodeId, u64>> {
-    Sealed::new(dijkstra(graph, start), cut)
+    graph.map_ref(|graph| dijkstra(graph, start))
 }
 
 /// Dijkstra over [`Adjacency::out_edges`]. The heap key is `(distance, NodeId)` (D-R10).

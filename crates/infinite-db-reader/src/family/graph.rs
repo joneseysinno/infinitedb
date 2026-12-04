@@ -31,11 +31,16 @@ pub fn simple_graph(admitted: &Admitted, profile: &Profile) -> Sealed<GraphView>
     Sealed::new(GraphView { graph }, admitted.cut())
 }
 
-/// Every binary edge, including parallels.
+/// Every binary edge, including parallels. The result is live.
 pub fn multi_graph(claims: &[Claim], profile: &Profile) -> GraphView {
     GraphView {
         graph: ClaimGraph::from_claims(claims, profile),
     }
+}
+
+/// [`multi_graph`] sealed at the cut that admitted `claims`.
+pub fn multi_graph_sealed(admitted: &Admitted, profile: &Profile) -> Sealed<GraphView> {
+    Sealed::new(multi_graph(admitted.claims(), profile), admitted.cut())
 }
 
 impl Nodes for GraphView {

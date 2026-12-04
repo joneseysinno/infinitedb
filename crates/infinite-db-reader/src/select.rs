@@ -372,8 +372,9 @@ mod tests {
         )
         .with_directionality(Directionality::Directed)
         .with_tags(tags)
-        .with_endpoints(vec![Endpoint::new(Role::new("tail"), NodeId::from_raw(1))
-            .with_polarity(Polarity::Tail)])
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("tail"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
+        ])
     }
 
     struct Fact {

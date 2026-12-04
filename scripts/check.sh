@@ -97,3 +97,5 @@ if bad:
     raise SystemExit(1)
 print("spec tests have no single-call bodies")
 PY
+
+bash scripts/check-reader.sh

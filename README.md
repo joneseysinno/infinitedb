@@ -1,10 +1,14 @@
 # InfiniteDB
 
+[![infinite-db-reader](https://img.shields.io/crates/v/infinite-db-reader.svg)](https://crates.io/crates/infinite-db-reader)
+
 A durable, parallel ledger of claims and their physical residence. Structures
 built from claims are lenses and are not stored.
 
 The library is [`crates/infinite-db`](crates/infinite-db). Vector keys are
-[`crates/infinite-db-vkey`](crates/infinite-db-vkey). Decisions are in
+[`crates/infinite-db-vkey`](crates/infinite-db-vkey). The claim reader is
+[`crates/infinite-db-reader`](crates/infinite-db-reader)
+([crates.io](https://crates.io/crates/infinite-db-reader)). Decisions are in
 `crates/infinite-db/SEMANTICS.md`. The stored shape is `STORAGE_CONTRACT.md`
 in the parent directory of this workspace.
 

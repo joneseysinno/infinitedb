@@ -1,0 +1,19 @@
+name: reader
+
+on:
+  pull_request:
+  push:
+    branches: [main, infinite-db-reader]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: taiki-e/install-action@cargo-hack
+      - name: reader gate
+        run: bash scripts/check-reader.sh

@@ -1,0 +1,23 @@
+error[E0061]: this function takes 3 arguments but 4 arguments were supplied
+  --> tests/ui/live_project.rs:10:13
+   |
+10 |     let _ = infinite_db_reader::combinator::project(&forest, &links, 0, &cut);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^                     ---- unexpected argument #4 of type `&SealedCut`
+   |
+note: expected `&Sealed<ClaimGraph>`, found `&ClaimGraph`
+  --> tests/ui/live_project.rs:10:62
+   |
+10 |     let _ = infinite_db_reader::combinator::project(&forest, &links, 0, &cut);
+   |                                                              ^^^^^^
+   = note: expected reference `&infinite_db_reader::Sealed<ClaimGraph>`
+              found reference `&ClaimGraph`
+note: function defined here
+  --> src/combinator.rs
+   |
+   | pub fn project(
+   |        ^^^^^^^
+help: remove the extra argument
+   |
+10 -     let _ = infinite_db_reader::combinator::project(&forest, &links, 0, &cut);
+10 +     let _ = infinite_db_reader::combinator::project(&forest, /* &infinite_db_reader::Sealed<ClaimGraph> */, 0);
+   |

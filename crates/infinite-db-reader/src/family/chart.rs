@@ -15,8 +15,9 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::cap::{Position, Positions};
 use crate::claim_graph::{endpoint_polarity, kind_claims};
+use crate::mono::Sealed;
 use crate::profile::Profile;
-use crate::source::latest;
+use crate::source::{Admitted, latest};
 
 /// Positions read from `chart` and `place` claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,14 @@ impl ChartView {
             rows.sort_by_key(|(container, _)| *container);
         }
         Self { charts, placed }
+    }
+
+    /// [`Self::from_claims`] sealed at the cut that admitted `claims`.
+    pub fn from_admitted(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
+        Sealed::new(
+            Self::from_claims(admitted.claims(), profile),
+            admitted.cut(),
+        )
     }
 
     /// Containers that have a chart spec.

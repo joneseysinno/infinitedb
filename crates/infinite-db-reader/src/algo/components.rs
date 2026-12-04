@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::ids::NodeId;
 
 use crate::cap::{Adjacency, Dir, Incidence};
 use crate::mono::Sealed;
 
 /// Weak components: nodes that share a hyperedge, plus isolated nodes.
-pub fn weak_components<G: Incidence>(graph: &G, cut: &SealedCut) -> Sealed<Vec<Vec<NodeId>>> {
+pub fn weak_components<G: Incidence>(sealed: &Sealed<G>) -> Sealed<Vec<Vec<NodeId>>> {
+    let graph = sealed.value();
     let mut parent: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     for node in graph.nodes() {
         parent.insert(node, node);
@@ -57,11 +57,12 @@ pub fn weak_components<G: Incidence>(graph: &G, cut: &SealedCut) -> Sealed<Vec<V
         component.sort();
     }
     components.sort_by_key(|component| component[0]);
-    Sealed::new(components, cut)
+    sealed.map_ref(|_| components)
 }
 
 /// Strong components of the directed adjacency (Tarjan). Members and components are sorted.
-pub fn strong_components<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec<Vec<NodeId>>> {
+pub fn strong_components<G: Adjacency>(sealed: &Sealed<G>) -> Sealed<Vec<Vec<NodeId>>> {
+    let graph = sealed.value();
     let nodes = graph.nodes();
     let mut index = BTreeMap::new();
     let mut low = BTreeMap::new();
@@ -126,14 +127,12 @@ pub fn strong_components<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec
         }
     }
     components.sort_by_key(|component| component[0]);
-    Sealed::new(components, cut)
+    sealed.map_ref(|_| components)
 }
 
 /// Kahn topological order. `Err` lists the nodes still on a cycle.
-pub fn topological<G: Adjacency>(
-    graph: &G,
-    cut: &SealedCut,
-) -> Sealed<Result<Vec<NodeId>, Vec<NodeId>>> {
+pub fn topological<G: Adjacency>(sealed: &Sealed<G>) -> Sealed<Result<Vec<NodeId>, Vec<NodeId>>> {
+    let graph = sealed.value();
     let nodes = graph.nodes();
     let mut indegree: BTreeMap<NodeId, usize> = nodes.iter().map(|node| (*node, 0)).collect();
     for node in &nodes {
@@ -170,15 +169,13 @@ pub fn topological<G: Adjacency>(
         rest.sort();
         Err(rest)
     };
-    Sealed::new(result, cut)
+    sealed.map_ref(|_| result)
 }
 
 /// Directed cycles as the nodes topological sort could not place.
-pub fn cycle_nodes<G: Adjacency>(graph: &G, cut: &SealedCut) -> Sealed<Vec<NodeId>> {
-    let sorted = topological(graph, cut);
-    let nodes = match sorted.value() {
+pub fn cycle_nodes<G: Adjacency>(graph: &Sealed<G>) -> Sealed<Vec<NodeId>> {
+    topological(graph).map(|result| match result {
         Ok(_) => Vec::new(),
-        Err(nodes) => nodes.clone(),
-    };
-    Sealed::new(nodes, sorted.cut())
+        Err(nodes) => nodes,
+    })
 }

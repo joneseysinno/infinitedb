@@ -6,6 +6,7 @@ use infinite_db::SealedCut;
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, Kind, Polarity, Role};
+use infinite_db_reader::admit;
 use infinite_db_reader::cap::Containment;
 use infinite_db_reader::family::higraph::Higraph;
 use infinite_db_reader::family::hyper;
@@ -14,7 +15,6 @@ use infinite_db_reader::fixture::conflict_claims;
 use infinite_db_reader::mono::Resolved;
 use infinite_db_reader::profile::Profile;
 use infinite_db_reader::source::CutSource;
-use infinite_db_reader::admit;
 
 fn id(raw: u128) -> NodeId {
     NodeId::from_raw(raw)
@@ -112,13 +112,19 @@ fn one_revised_place_claim_is_a_move() {
     let later_cut = SealedCut::at_ceiling(RevisionId::legacy(2));
     let first = place(1, 10, 30, 1);
     let moved = place(1, 20, 30, 2);
-    let early = PlaceForest::from_claims(&admit(&[first.clone(), moved.clone()], &early_cut), &Profile::place_forest())
+    let early = PlaceForest::from_claims(
+        &admit(&[first.clone(), moved.clone()], &early_cut),
+        &Profile::place_forest(),
+    )
     .into_parts()
     .0;
     assert!(matches!(early.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(10)));
-    let later = PlaceForest::from_claims(&admit(&[first, moved], &later_cut), &Profile::place_forest())
-        .into_parts()
-        .0;
+    let later = PlaceForest::from_claims(
+        &admit(&[first, moved], &later_cut),
+        &Profile::place_forest(),
+    )
+    .into_parts()
+    .0;
     assert!(matches!(later.parent_of(id(30)), Resolved::Known(Some(parent)) if parent == id(20)));
     assert!(later.report().unresolved.is_empty());
 }

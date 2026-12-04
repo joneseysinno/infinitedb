@@ -5,14 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use infinite_db::SealedCut;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
 use infinite_db::kind::Polarity;
 
 use crate::cap::{Containment, Enclosure, Regions};
 use crate::claim_graph::{endpoint_polarity, kind_claims};
-use crate::combinator::contract;
 use crate::family::bigraph::Bigraph;
 use crate::family::place::PlaceForest;
 use crate::mono::{Resolved, Sealed};
@@ -29,13 +27,17 @@ struct Member {
 
 /// Cycles in the enclosure graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EnclosureReport {
     /// Each cycle is a sorted node list.
     pub cycles: Vec<Vec<NodeId>>,
+    /// Member claims that still have no tail or no head after the role map (D-R8).
+    pub unoriented: Vec<NodeId>,
 }
 
 /// Members that sit in two regions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RegionReport {
     /// Nodes named by two region values.
     pub multiply_assigned: Vec<NodeId>,
@@ -53,6 +55,7 @@ enum Decomp {
 pub struct Higraph {
     bigraph: Bigraph,
     members: Vec<Member>,
+    unoriented: Vec<NodeId>,
     out: BTreeMap<NodeId, Vec<NodeId>>,
     profile: Profile,
     /// Blob → decomposition. Absent means OR: two region values on one blob conflict.
@@ -64,12 +67,13 @@ impl Higraph {
     pub fn read(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
         let bigraph = Bigraph::read(admitted, profile);
         let (bigraph, _) = bigraph.into_parts();
-        let members = member_edges(admitted.claims(), profile);
+        let (members, unoriented) = member_edges(admitted.claims(), profile);
         let out = enclosure_adj(bigraph.forest(), &members);
         Sealed::new(
             Self {
                 bigraph,
                 members,
+                unoriented,
                 out,
                 profile: profile.clone(),
                 decomposition: decompositions(admitted.claims(), profile),
@@ -92,6 +96,7 @@ impl Higraph {
     pub fn enclosure_report(&self) -> EnclosureReport {
         EnclosureReport {
             cycles: directed_cycles(&self.out),
+            unoriented: self.unoriented.clone(),
         }
     }
 
@@ -134,16 +139,27 @@ impl Higraph {
         set.extend(self.enclosed(right));
         set.into_iter().collect()
     }
+}
 
+impl Sealed<Higraph> {
     /// Zoom to non-overlapping blobs. Overlap is [`Err`].
     ///
     /// Each enclosed node lifts to the blob that encloses it, then interior
-    /// edges drop, the same rule as [`contract`].
+    /// edges drop, the same rule as [`crate::combinator::contract`]. The cut is the one this
+    /// higraph was sealed at.
     pub fn laminar_zoom(
         &self,
         blobs: &[NodeId],
-        cut: &SealedCut,
     ) -> Sealed<Result<crate::claim_graph::ClaimGraph, Vec<NodeId>>> {
+        self.map_ref(|higraph| higraph.laminar_zoom_at(blobs))
+    }
+}
+
+impl Higraph {
+    fn laminar_zoom_at(
+        &self,
+        blobs: &[NodeId],
+    ) -> Result<crate::claim_graph::ClaimGraph, Vec<NodeId>> {
         let mut overlap = BTreeSet::new();
         for i in 0..blobs.len() {
             for j in (i + 1)..blobs.len() {
@@ -153,7 +169,7 @@ impl Higraph {
             }
         }
         if !overlap.is_empty() {
-            return Sealed::new(Err(overlap.into_iter().collect()), cut);
+            return Err(overlap.into_iter().collect());
         }
         let mut blocks = Vec::new();
         for blob in blobs {
@@ -163,7 +179,10 @@ impl Higraph {
             block.dedup();
             blocks.push(block);
         }
-        Sealed::new(Ok(contract(self.bigraph.links(), &blocks, cut).into_parts().0), cut)
+        Ok(crate::combinator::contract_at(
+            self.bigraph.links(),
+            &blocks,
+        ))
     }
 }
 
@@ -203,8 +222,9 @@ impl Regions for Higraph {
     }
 }
 
-fn member_edges(claims: &[Claim], profile: &Profile) -> Vec<Member> {
+fn member_edges(claims: &[Claim], profile: &Profile) -> (Vec<Member>, Vec<NodeId>) {
     let mut members = Vec::new();
+    let mut unoriented = Vec::new();
     for kind in &profile.membership_kinds {
         for claim in kind_claims(claims, kind) {
             let region = claim.tags().get(profile.region_tag);
@@ -221,6 +241,7 @@ fn member_edges(claims: &[Claim], profile: &Profile) -> Vec<Member> {
                 .map(|end| end.node())
                 .collect();
             if tails.is_empty() || heads.is_empty() {
+                unoriented.push(claim.id());
                 continue;
             }
             for blob in tails {
@@ -235,7 +256,9 @@ fn member_edges(claims: &[Claim], profile: &Profile) -> Vec<Member> {
         }
     }
     members.sort_by_key(|member| (member.blob, member.member, member.region));
-    members
+    unoriented.sort();
+    unoriented.dedup();
+    (members, unoriented)
 }
 
 fn enclosure_adj(forest: &PlaceForest, members: &[Member]) -> BTreeMap<NodeId, Vec<NodeId>> {

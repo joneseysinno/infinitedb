@@ -8,9 +8,11 @@ use std::collections::BTreeSet;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
 
-use crate::cap::{default_out_edges, Adjacency, Dir, Incidence, Nodes, Weights};
+use crate::cap::{Adjacency, Dir, Incidence, Nodes, Weights, default_out_edges};
 use crate::claim_graph::{ClaimGraph, End};
+use crate::mono::Sealed;
 use crate::profile::{Expansion, Profile};
+use crate::source::Admitted;
 
 /// An n-ary view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +33,17 @@ impl HyperView {
     }
 }
 
-/// Build a hypergraph view. Parallel hyperedges are kept.
+/// Build a hypergraph view. Parallel hyperedges are kept. The result is live.
 pub fn read(claims: &[Claim], profile: &Profile) -> HyperView {
     HyperView {
         graph: ClaimGraph::from_claims(claims, profile),
         expansion: profile.expansion,
     }
+}
+
+/// [`read`] sealed at the cut that admitted `claims`.
+pub fn read_sealed(admitted: &Admitted, profile: &Profile) -> Sealed<HyperView> {
+    Sealed::new(read(admitted.claims(), profile), admitted.cut())
 }
 
 impl Nodes for HyperView {
