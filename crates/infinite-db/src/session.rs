@@ -272,6 +272,8 @@ impl SessionInner {
         unwrap_lock(&self.pending).has_pending()
     }
 
+    /// `Required` path: runs inside this session's own commit after its
+    /// pending batch was consumed, so clearing pending is correct.
     fn truncate_committed_wal(&self) -> std::io::Result<()> {
         let mut writer = unwrap_lock(self.writer.as_ref());
         let Some(writer) = writer.as_mut() else {

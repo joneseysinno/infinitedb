@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::lock_audit::{unwrap_read, unwrap_write};
 
 use std::time::Duration;
 
@@ -60,6 +62,26 @@ pub struct Database {
     since_checkpoint: AtomicU64,
     checkpoint_commits: u64,
     replication: ReplicationGatePolicy,
+    /// Embedded commits hold this shared from WAL append through publish and
+    /// commit-log append. A checkpoint holds it exclusive, so every commit it
+    /// truncates the WAL of is already in the shard tails it fsynced (D-050-25).
+    ///
+    /// Lock order is gate → session writer mutex everywhere: checkpoint takes
+    /// the gate then each writer in `truncate_live_wals`; commit takes the
+    /// gate then its own writer. `assert_claim` takes only the writer mutex.
+    commit_gate: RwLock<()>,
+    commit_stage_hook: Mutex<Option<CommitStageHook>>,
+}
+
+type CommitStageHook = Arc<dyn Fn(CommitStage) + Send + Sync>;
+
+/// Test-only commit stages for deterministic checkpoint interleaving.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStage {
+    AfterWalSync,
+    AfterPublish,
+    AfterRecordCommit,
 }
 
 pub struct ReadTxn<'a> {
@@ -110,6 +132,8 @@ impl Database {
             since_checkpoint: AtomicU64::new(0),
             checkpoint_commits: recovered.options.checkpoint_commits,
             replication: recovered.options.replication,
+            commit_gate: RwLock::new(()),
+            commit_stage_hook: Mutex::new(None),
         };
         db.rebuild_indexes()?;
         if !floor.0.is_empty() {
@@ -134,6 +158,34 @@ impl Database {
     /// clearing this flag. Recovery then rebuilds from the session WAL.
     pub fn testing_skip_checkpoint(&self) {
         self.fail_checkpoint.store(true, Ordering::SeqCst);
+    }
+
+    /// Run `hook` inside `commit` at each [`CommitStage`]. Test-only.
+    #[doc(hidden)]
+    pub fn testing_on_commit_stage(&self, hook: impl Fn(CommitStage) + Send + Sync + 'static) {
+        *self
+            .commit_stage_hook
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Arc::new(hook));
+    }
+
+    fn note_commit_stage(&self, stage: CommitStage) {
+        let hook = self
+            .commit_stage_hook
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(stage);
+        }
+    }
+
+    fn embedded_commit_gate(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        if self.embedded() {
+            Some(unwrap_read(&self.commit_gate))
+        } else {
+            None
+        }
     }
 
     fn embedded(&self) -> bool {
@@ -168,6 +220,7 @@ impl Database {
     /// They are not stamped again.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
         let admitted = claims;
+        let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
         let session = admitted.first().map(Claim::session).unwrap_or(SessionId(0));
         let first = admitted
@@ -181,6 +234,7 @@ impl Database {
             .max()
             .unwrap_or(RevisionId::ZERO);
         self.record_commit(session, first, last)?;
+        drop(gate);
         if self.embedded() {
             self.checkpoint()?;
         }
@@ -311,13 +365,20 @@ impl Database {
                 "injected sync failure",
             )));
         }
+        let gate = self.embedded_commit_gate();
         let (checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
         let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
         let checkpoint = checkpoint.with_commit_seq(seq);
         session.append_intent(&checkpoint)?;
         session.sync_wal()?;
+        self.note_commit_stage(CommitStage::AfterWalSync);
         self.store.hold_unpublished(session.id());
-        self.finish_commit(session, checkpoint, claims)
+        let outcome = self.finish_commit(session, checkpoint, claims)?;
+        drop(gate);
+        if self.embedded() {
+            self.maybe_checkpoint()?;
+        }
+        Ok(outcome)
     }
 
     pub fn commit_session_intent(
@@ -325,6 +386,7 @@ impl Database {
         session: &WriteSession,
         durable: &DurableIntent,
     ) -> Result<IntentCommitOutcome, EngineError> {
+        let gate = self.embedded_commit_gate();
         let (checkpoint, claims, _medium) = session
             .take_durable_pending(durable)
             .map_err(EngineError::Intent)?;
@@ -332,8 +394,14 @@ impl Database {
         let checkpoint = checkpoint.with_commit_seq(seq);
         session.append_intent(&checkpoint)?;
         session.sync_wal()?;
+        self.note_commit_stage(CommitStage::AfterWalSync);
         self.store.hold_unpublished(session.id());
-        self.finish_commit(session, checkpoint, claims)
+        let outcome = self.finish_commit(session, checkpoint, claims)?;
+        drop(gate);
+        if self.embedded() {
+            self.maybe_checkpoint()?;
+        }
+        Ok(outcome)
     }
 
     fn finish_commit(
@@ -356,6 +424,7 @@ impl Database {
                 .unwrap_or_default()
         });
         self.publish_intent(&claims)?;
+        self.note_commit_stage(CommitStage::AfterPublish);
         for claim in &claims {
             session.retire(claim.revision());
         }
@@ -369,14 +438,12 @@ impl Database {
             }
             let first = claims.first().map(Claim::revision).unwrap_or(through);
             self.record_commit(session.id(), first, through)?;
+            self.note_commit_stage(CommitStage::AfterRecordCommit);
             if !self.embedded() {
                 session.truncate_committed_wal()?;
             }
         }
         self.store.release_unpublished(session.id());
-        if self.embedded() {
-            self.maybe_checkpoint()?;
-        }
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
@@ -395,10 +462,11 @@ impl Database {
     /// Fsync shards and `commits.bin`, persist retirement markers, then
     /// truncate live WALs and delete idle finished logs.
     pub fn checkpoint(&self) -> Result<(), EngineError> {
-        if self.fail_checkpoint.load(Ordering::SeqCst) {
+        if !self.embedded() {
             return Ok(());
         }
-        if !self.embedded() {
+        let _gate = unwrap_write(&self.commit_gate);
+        if self.fail_checkpoint.load(Ordering::SeqCst) {
             return Ok(());
         }
         for shard in &self.shards {
@@ -427,6 +495,7 @@ impl Database {
             return Err(err.into());
         }
         let indexed = claim.clone();
+        let gate = self.embedded_commit_gate();
         if let Err(err) = self.publish_intent(std::slice::from_ref(&indexed)) {
             self.watermarks.retire_failed(revision, err.to_string());
             return Err(err);
@@ -434,6 +503,7 @@ impl Database {
         self.watermarks.retire(revision);
         self.watermarks.note_legacy_revision(revision)?;
         self.record_commit(SessionId(0), revision, revision)?;
+        drop(gate);
         if self.embedded() {
             self.checkpoint()?;
         }

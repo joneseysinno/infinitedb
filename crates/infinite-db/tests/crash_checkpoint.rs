@@ -1,10 +1,17 @@
 //! B1: a checkpoint between `assert_claim` and `commit` must not drop the
 //! buffered claim frames. Crash simulation restores shard lengths captured
 //! after the last checkpoint.
+//!
+//! B4: a checkpoint must not race an in-flight commit.
 
 mod common;
 
-use infinite_db::{Claim, Database, Kind, NodeId, OpenOptions, ReadView, SpaceId};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use infinite_db::{Claim, CommitStage, Database, Kind, NodeId, OpenOptions, ReadView, SpaceId};
 
 use common::crash::{capture_checkpointed, lose_unsynced};
 
@@ -35,7 +42,6 @@ fn claim_present(db: &Database, id: u128) -> bool {
 }
 
 #[test]
-#[ignore = "B1, fixed in phase 1"]
 fn checkpoint_from_another_session_wipes_buffered_claim_frames() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
@@ -66,7 +72,6 @@ fn checkpoint_from_another_session_wipes_buffered_claim_frames() {
 }
 
 #[test]
-#[ignore = "B1, fixed in phase 1"]
 fn seal_between_assert_and_commit_in_one_session_loses_the_commit() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
@@ -107,4 +112,142 @@ fn same_scenario_without_interleaving_survives() {
     lose_unsynced(dir.path());
     let reopened = open_db(dir.path());
     assert!(claim_present(&reopened, 31));
+}
+
+fn checkpoint_blocked_at(stage: CommitStage) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(open_db(dir.path()));
+    capture_checkpointed(dir.path());
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(61, vec![6])).unwrap();
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    db.testing_on_commit_stage({
+        let db = Arc::clone(&db);
+        let finished = Arc::clone(&finished);
+        let started = Arc::clone(&started);
+        move |seen| {
+            if seen != stage {
+                return;
+            }
+            started.store(true, Ordering::SeqCst);
+            let checkpoint_db = Arc::clone(&db);
+            let done = Arc::clone(&finished);
+            thread::spawn(move || {
+                checkpoint_db.checkpoint().unwrap();
+                done.store(true, Ordering::SeqCst);
+            });
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                !finished.load(Ordering::SeqCst),
+                "checkpoint finished while commit was still at {stage:?}"
+            );
+            db.testing_skip_checkpoint();
+        }
+    });
+
+    db.commit(&session).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "checkpoint did not finish after commit returned"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.load(Ordering::SeqCst));
+
+    drop(session);
+    drop(db);
+
+    lose_unsynced(dir.path());
+    let reopened = open_db(dir.path());
+    assert!(
+        claim_present(&reopened, 61),
+        "durable commit lost when checkpoint raced {stage:?}"
+    );
+}
+
+#[test]
+fn checkpoint_blocks_until_commit_passes_wal_sync() {
+    checkpoint_blocked_at(CommitStage::AfterWalSync);
+}
+
+#[test]
+fn checkpoint_blocks_until_commit_publishes() {
+    checkpoint_blocked_at(CommitStage::AfterPublish);
+}
+
+#[test]
+fn checkpoint_blocks_until_commit_records() {
+    checkpoint_blocked_at(CommitStage::AfterRecordCommit);
+}
+
+#[test]
+#[ignore = "B4 stress; debug exceeds 5s; run in release"]
+fn concurrent_commits_and_seals_survive_unsynced_crash() {
+    if cfg!(debug_assertions) {
+        eprintln!("skipping B4 stress in debug; run with --release");
+        return;
+    }
+    let started = Instant::now();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        Database::open_with(
+            dir.path(),
+            OpenOptions {
+                checkpoint_commits: 3,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    capture_checkpointed(dir.path());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let seal_db = Arc::clone(&db);
+    let seal_stop = Arc::clone(&stop);
+    let sealer = thread::spawn(move || {
+        while !seal_stop.load(Ordering::SeqCst) {
+            let _ = seal_db.seal();
+        }
+    });
+
+    let next_id = Arc::new(AtomicU64::new(1));
+    let mut writers = Vec::new();
+    for _ in 0..4 {
+        let db = Arc::clone(&db);
+        let next_id = Arc::clone(&next_id);
+        writers.push(thread::spawn(move || {
+            let session = db.open_session().unwrap();
+            for _ in 0..500 {
+                let id = next_id.fetch_add(1, Ordering::SeqCst) as u128;
+                db.assert_claim(&session, member(id, vec![id as u8]))
+                    .unwrap();
+                db.commit(&session).unwrap();
+            }
+        }));
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    sealer.join().unwrap();
+
+    db.checkpoint().unwrap();
+    capture_checkpointed(dir.path());
+
+    db.testing_skip_checkpoint();
+    drop(db);
+
+    lose_unsynced(dir.path());
+    let reopened = Database::open(dir.path()).unwrap();
+    for id in 1..=2_000u128 {
+        assert!(
+            claim_present(&reopened, id),
+            "committed id {id} missing after crash"
+        );
+    }
+    let _ = started;
 }

@@ -141,6 +141,10 @@ impl SessionWalWriter {
     }
 
     /// Drop an uncommitted tail and publish `len` as the durable boundary.
+    ///
+    /// Clears `pending`. Recovery, `Required` `truncate_committed_wal`, and
+    /// `truncate_uncommitted` / `discard` use this because they mean to drop
+    /// the in-memory batch as well as the file tail.
     pub fn truncate_to(&mut self, len: u64) -> io::Result<()> {
         self.pending.clear();
         self.file.set_len(len)?;
@@ -151,7 +155,20 @@ impl SessionWalWriter {
         Ok(())
     }
 
+    /// Truncate the file to the header after a checkpoint, keeping the
+    /// in-memory pending batch. Append no longer touches the file, so bytes
+    /// past the header are committed frames the checkpoint already copied
+    /// onto shards.
+    pub fn truncate_committed_keep_pending(&mut self) -> io::Result<()> {
+        self.file.set_len(HEADER_LEN)?;
+        self.committed_len = HEADER_LEN;
+        self.write_committed_len_header()?;
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
     /// Drop bytes past the last successful sync. Committed frames stay.
+    /// Clears `pending`.
     pub fn truncate_uncommitted(&mut self) -> io::Result<()> {
         let len = self.committed_len;
         self.truncate_to(len)

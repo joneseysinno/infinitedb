@@ -16,7 +16,7 @@ use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 use crate::replication_gate::ReplicationGatePolicy;
-use crate::session_wal::{HEADER_LEN, SessionWalWriter};
+use crate::session_wal::SessionWalWriter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionWalRetirement {
@@ -245,7 +245,7 @@ impl SessionWalStore {
             }
             let mut slot = unwrap_lock(&writer);
             if let Some(writer) = slot.as_mut() {
-                writer.truncate_to(HEADER_LEN)?;
+                writer.truncate_committed_keep_pending()?;
             }
         }
         Ok(())

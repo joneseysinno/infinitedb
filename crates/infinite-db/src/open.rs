@@ -143,6 +143,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let next_commit_seq = rebuild_commit_log(root, &wal_commits)?;
     for session in recovered_sessions {
         let mut writer = SessionWalWriter::open(root, session)?;
+        // Recovery has no live pending batch; clearing it is correct.
         writer.truncate_to(HEADER_LEN)?;
     }
 

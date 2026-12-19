@@ -53,7 +53,8 @@ fn eight_sessions_writing_unrelated_ids_take_no_shared_lock() {
 /// `.lock()`, or `unwrap_lock` fails until it is added here with a reason.
 ///
 /// Indexes publish through `ArcSwap`. The wait condvar wakes a commit when
-/// the derivation thread finishes a batch. `write.rs` has no lock of its own.
+/// the derivation thread finishes a batch. `write.rs` holds the D-050-25
+/// commit gate: embedded commits share it, a checkpoint takes it exclusive.
 const ALLOWED_LOCK_FILES: &[&str] = &[
     "lock_audit.rs",
     "session.rs",
@@ -63,6 +64,7 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "derivation/watermark.rs",
     "branch_overlay.rs",
     "write_queue.rs",
+    "write.rs",
     "server/session.rs",
     "index/mod.rs",
 ];
