@@ -44,10 +44,16 @@ pub struct Profile {
     pub node_kinds: Vec<String>,
     /// Role name to polarity, used when the stored polarity is neutral.
     pub role_polarity: BTreeMap<String, Polarity>,
+    /// When true, [`Self::role_polarity`] wins over a stored polarity.
+    pub orient_by_role: bool,
     /// Kind of a containment edge. Default `place`.
     pub containment_kind: String,
+    /// Further containment kinds read with [`Self::containment_kind`].
+    pub containment_kinds: Vec<String>,
     /// Kinds that mean higraph membership. Default `member`.
     pub membership_kinds: Vec<String>,
+    /// Region value for a membership kind when the claim has no [`Self::region_tag`].
+    pub membership_regions: BTreeMap<String, u64>,
     /// Tag whose value is [`crate::ATTACH_BOUNDARY`] or [`crate::ATTACH_DISTRIBUTIVE`].
     pub attachment_tag: TagId,
     /// Tag whose value labels an orthogonal region.
@@ -150,10 +156,58 @@ impl Profile {
         self
     }
 
+    /// Let [`Self::role_polarity`] override a stored endpoint polarity.
+    pub fn with_orient_by_role(mut self, orient: bool) -> Self {
+        self.orient_by_role = orient;
+        self
+    }
+
+    /// Extra containment kinds, kept with [`Self::containment_kind`].
+    pub fn with_containment_kinds(mut self, kinds: Vec<String>) -> Self {
+        self.containment_kinds = kinds;
+        self
+    }
+
+    /// Membership kinds and the region each one carries when the claim has none.
+    pub fn with_membership(mut self, kinds: Vec<(String, Option<u64>)>) -> Self {
+        self.membership_kinds = kinds.iter().map(|(kind, _)| kind.clone()).collect();
+        self.membership_regions = kinds
+            .into_iter()
+            .filter_map(|(kind, region)| region.map(|value| (kind, value)))
+            .collect();
+        self
+    }
+
+    /// [`Self::containment_kind`] plus [`Self::containment_kinds`], unique, in that order.
+    pub fn containment_kind_list(&self) -> Vec<String> {
+        let mut kinds = vec![self.containment_kind.clone()];
+        for kind in &self.containment_kinds {
+            if !kinds.iter().any(|held| held == kind) {
+                kinds.push(kind.clone());
+            }
+        }
+        kinds
+    }
+
+    /// Whether `kind` is a containment edge for this profile.
+    pub fn is_containment_kind(&self, kind: &str) -> bool {
+        self.containment_kind == kind || self.containment_kinds.iter().any(|held| held == kind)
+    }
+
+    /// Whether `kind` is a membership edge for this profile.
+    pub fn is_membership_kind(&self, kind: &str) -> bool {
+        self.membership_kinds.iter().any(|held| held == kind)
+    }
+
+    /// Region for `kind` when the claim itself carries none.
+    pub fn membership_region(&self, kind: &str) -> Option<u64> {
+        self.membership_regions.get(kind).copied()
+    }
+
     /// Stable bytes. Round-trips through [`Self::decode`].
     pub fn encode(&self) -> Vec<u8> {
         let mut out = b"RPROF".to_vec();
-        out.push(1);
+        out.push(2);
         crate::registry::write_str(&mut out, &self.name);
         self.edge.encode(&mut out);
         write_strings(&mut out, &self.node_kinds);
@@ -186,14 +240,22 @@ impl Profile {
         });
         out.push(u8::from(self.binary_only));
         out.push(u8::from(self.keep_parallel));
+        out.push(u8::from(self.orient_by_role));
+        write_strings(&mut out, &self.containment_kinds);
+        out.extend_from_slice(&(self.membership_regions.len() as u16).to_le_bytes());
+        for (kind, region) in &self.membership_regions {
+            crate::registry::write_str(&mut out, kind);
+            out.extend_from_slice(&region.to_le_bytes());
+        }
         out
     }
 
-    /// Inverse of [`Self::encode`].
+    /// Inverse of [`Self::encode`]. Version 1 bytes decode with the new fields off.
     pub fn decode(bytes: &[u8]) -> Result<Self, ReaderError> {
-        if bytes.len() < 6 || &bytes[..5] != b"RPROF" || bytes[5] != 1 {
+        if bytes.len() < 6 || &bytes[..5] != b"RPROF" || (bytes[5] != 1 && bytes[5] != 2) {
             return Err(ReaderError::BadEncoding("profile magic".into()));
         }
+        let version = bytes[5];
         let mut at = 6;
         let name = read_name(bytes, &mut at)?;
         let edge = Selector::decode(bytes, &mut at)?;
@@ -231,13 +293,35 @@ impl Profile {
         let binary_only = *bytes.get(at).ok_or_else(bad)? != 0;
         at += 1;
         let keep_parallel = *bytes.get(at).ok_or_else(bad)? != 0;
+        at += 1;
+        let mut orient_by_role = false;
+        let mut containment_kinds = Vec::new();
+        let mut membership_regions = BTreeMap::new();
+        if version == 2 {
+            orient_by_role = *bytes.get(at).ok_or_else(bad)? != 0;
+            at += 1;
+            containment_kinds = read_strings(bytes, &mut at)?;
+            let regions = read_u16(bytes, &mut at)? as usize;
+            for _ in 0..regions {
+                let kind = read_name(bytes, &mut at)?;
+                if at + 8 > bytes.len() {
+                    return Err(bad());
+                }
+                let region = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                at += 8;
+                membership_regions.insert(kind, region);
+            }
+        }
         Ok(Self {
             name,
             edge,
             node_kinds,
             role_polarity,
+            orient_by_role,
             containment_kind,
+            containment_kinds,
             membership_kinds,
+            membership_regions,
             attachment_tag,
             region_tag,
             decomposition_kind,
@@ -257,8 +341,11 @@ impl Profile {
             edge,
             node_kinds: Vec::new(),
             role_polarity: BTreeMap::new(),
+            orient_by_role: false,
             containment_kind: "place".into(),
+            containment_kinds: Vec::new(),
             membership_kinds: vec!["member".into()],
+            membership_regions: BTreeMap::new(),
             attachment_tag: TagRegistry::reader_tag("attach").unwrap(),
             region_tag: TagRegistry::reader_tag("region").unwrap(),
             decomposition_kind: "decomposition".into(),
@@ -407,20 +494,37 @@ mod tests {
         let bytes = Profile::graph().encode();
         assert_eq!(
             &bytes[..6],
-            b"RPROF\x01",
+            b"RPROF\x02",
             "magic drifted: {}",
             bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         assert_eq!(bytes, GRAPH_PROFILE_GOLDEN);
     }
 
-    /// Pinned verbatim. Regenerate only when the encoding version changes.
-    const GRAPH_PROFILE_GOLDEN: &[u8] = &[
+    #[test]
+    fn version_one_profiles_still_decode() {
+        let decoded = Profile::decode(GRAPH_PROFILE_GOLDEN_V1).unwrap();
+        assert_eq!(decoded, Profile::graph());
+    }
+
+    /// Version 1 bytes, kept so stored profiles still load.
+    const GRAPH_PROFILE_GOLDEN_V1: &[u8] = &[
         82, 80, 82, 79, 70, 1, 5, 0, 103, 114, 97, 112, 104, 12, 3, 0, 15, 6, 0, 5, 0, 99, 104, 97,
         114, 116, 5, 0, 112, 108, 97, 99, 101, 8, 0, 106, 117, 100, 103, 109, 101, 110, 116, 5, 0,
         101, 114, 114, 111, 114, 5, 0, 102, 114, 97, 109, 101, 6, 0, 109, 101, 109, 98, 101, 114,
         10, 2, 0, 9, 0, 0, 0, 0, 0, 5, 0, 112, 108, 97, 99, 101, 1, 0, 6, 0, 109, 101, 109, 98,
         101, 114, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 1, 3, 0, 0, 1, 4, 0, 0, 1, 13, 0, 100, 101, 99,
         111, 109, 112, 111, 115, 105, 116, 105, 111, 110, 4, 0, 112, 111, 114, 116, 0, 1, 0,
+    ];
+
+    /// Pinned verbatim. Regenerated for encoding version 2.
+    const GRAPH_PROFILE_GOLDEN: &[u8] = &[
+        82, 80, 82, 79, 70, 2, 5, 0, 103, 114, 97, 112, 104, 12, 3, 0, 15, 6, 0, 5, 0, 99, 104, 97,
+        114, 116, 5, 0, 112, 108, 97, 99, 101, 8, 0, 106, 117, 100, 103, 109, 101, 110, 116, 5, 0,
+        101, 114, 114, 111, 114, 5, 0, 102, 114, 97, 109, 101, 6, 0, 109, 101, 109, 98, 101, 114,
+        10, 2, 0, 9, 0, 0, 0, 0, 0, 5, 0, 112, 108, 97, 99, 101, 1, 0, 6, 0, 109, 101, 109, 98,
+        101, 114, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 1, 3, 0, 0, 1, 4, 0, 0, 1, 13, 0, 100, 101, 99,
+        111, 109, 112, 111, 115, 105, 116, 105, 111, 110, 4, 0, 112, 111, 114, 116, 0, 1, 0, 0, 0,
+        0, 0, 0,
     ];
 }

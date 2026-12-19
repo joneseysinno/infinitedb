@@ -22,6 +22,7 @@ pub mod mono;
 pub mod pool;
 pub mod profile;
 pub mod registry;
+pub mod rules;
 pub mod select;
 pub mod source;
 
@@ -31,6 +32,9 @@ pub mod compose;
 #[cfg(feature = "incremental")]
 #[cfg_attr(docsrs, doc(cfg(feature = "incremental")))]
 pub mod incremental;
+#[cfg(feature = "incremental")]
+#[cfg_attr(docsrs, doc(cfg(feature = "incremental")))]
+pub mod projection;
 
 pub use cache::SealCache;
 pub use claim_graph::{ClaimGraph, Edge, End};
@@ -38,9 +42,12 @@ pub use claim_graph::{ClaimGraph, Edge, End};
 pub use mono::sealed_probe;
 pub use mono::{Live, MonoClass, Sealed};
 pub use profile::Profile;
-pub use registry::{ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistry};
+#[cfg(feature = "incremental")]
+pub use projection::Projection;
+pub use registry::{APP_TAG_END, ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistry};
+pub use rules::{staleness_closure, staleness_closure_at, typed_endpoint};
 pub use select::Selector;
-pub use source::{Admitted, CutSource, FeedSource, FrameSource, admit};
+pub use source::{Admitted, CutSource, EndScopeSource, FeedSource, FrameSource, admit};
 
 use infinite_db::engine_error::EngineError;
 use infinite_db::feed::FeedError;

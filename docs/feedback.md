@@ -32,18 +32,18 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.0` (feature
 | F-6 | core | Optional index on tag values | `find` becomes an engine query once Phase 1b moves fields to tags | P2 | 0.5.1 |
 | F-7 | core | `WriteSession::discard()` | A failed command is thrown away explicitly | P3 | 0.5.1 |
 | F-8 | core | Faster cold open; bootstrap that can skip payloads | Desktop starts faster with a large ledger | P3 | 0.5.1 |
-| R-1 | reader | Incremental `FeedSource::apply_chunk` | A live view costs per change, not per ledger size | P1 | open |
-| R-2 | reader | A projection index maintained from the feed | QC and department views can share one derived index | P2 | open |
-| R-3 | reader | An app tag namespace SES can reserve | SES's endpoint space tag (TagId 1) cannot collide with reader tags | P2 | open |
+| R-1 | reader | Incremental `FeedSource::apply_chunk` | A live view costs per change, not per ledger size | P1 | 0.1.1 |
+| R-2 | reader | A projection index maintained from the feed | QC and department views can share one derived index | P2 | 0.1.1 |
+| R-3 | reader | An app tag namespace SES can reserve | SES's endpoint space tag (TagId 1) cannot collide with reader tags | P2 | 0.1.1 |
 | F-9 | core | Revision history of one id as a supported read | Lost in-place edits can be listed and restored; it found aj's "criteria don't save" | P2 | 0.5.1 |
 | F-10 | core | Read a set of ids as of one commit | An old criteria revision shows the surfaces it had then, not today's | P2 | 0.5.1 |
-| R-4 | reader | Keyed lookup: (owner, key) to node | Value sync stops scanning every value of a project per save | P3 | open |
-| R-5 | reader | Per-node staleness closure over `calc.input` with versions | "What is stale because f′c moved?" becomes one reader call | P2 | open |
-| R-6 | reader | A typed-link check: endpoint must denote concept X | The f′c-only-from-f′c rule moves from SES code into a reader profile | P3 | open |
-| R-7 | reader | Let a profile orient an end by role even when the stored polarity is set | `ses-graph/src/lens.rs` stops rebuilding claims before the reader sees them | P2 | open |
-| R-8 | reader | Several containment kinds (and membership kinds with their region) in one profile | `code.contains` and `code.interior` nest without being renamed to `place` | P2 | open |
-| R-9 | reader | A source that loads relationships by the scope of their ends | The code higraph reads ~5k claims however big the project ledger grows | P2 | open |
-| R-10 | reader | `Admitted` from claims the caller re-read, with the cut it came from | No `admit` pass over claims that were just loaded at that cut | P3 | open |
+| R-4 | reader | Keyed lookup: (owner, key) to node | Value sync stops scanning every value of a project per save | P3 | 0.1.1 |
+| R-5 | reader | Per-node staleness closure over `calc.input` with versions | "What is stale because f′c moved?" becomes one reader call | P2 | 0.1.1 |
+| R-6 | reader | A typed-link check: endpoint must denote concept X | The f′c-only-from-f′c rule moves from SES code into a reader profile | P3 | 0.1.1 |
+| R-7 | reader | Let a profile orient an end by role even when the stored polarity is set | `ses-graph/src/lens.rs` stops rebuilding claims before the reader sees them | P2 | 0.1.1 |
+| R-8 | reader | Several containment kinds (and membership kinds with their region) in one profile | `code.contains` and `code.interior` nest without being renamed to `place` | P2 | 0.1.1 |
+| R-9 | reader | A source that loads relationships by the scope of their ends | The code higraph reads ~5k claims however big the project ledger grows | P2 | 0.1.1 |
+| R-10 | reader | `Admitted` from claims the caller re-read, with the cut it came from | No `admit` pass over claims that were just loaded at that cut | P3 | 0.1.1 |
 
 ## Core (infinite-db)
 
@@ -234,9 +234,12 @@ full copy of the visible set.
 Proposal: keep `claims` incrementally (touch only the ids in the chunk)
 and return the changed ids from `apply_chunk`.
 
+Reader change (0.1.1): `apply_chunk` updates only the ids whose winning
+claim changed and returns those ids. `claims` stays a sorted live vec.
+
 SES works better because: SES can build its catalog, the change feed
 (Phase 2) and department views on `FeedSource` without the cost growing
-with the ledger.
+with the ledger. SES still pins 0.1.0; adopting this is a later pass.
 
 ### R-2 A projection index maintained from the feed (P2)
 
@@ -247,6 +250,10 @@ from the feed. SES wrote them by hand (`catalog.rs`).
 Proposal (domain-free, D-R16): `Projection<K>` built from a profile or a
 closure `Fn(&Claim) -> Vec<K>`, maintained by `apply_chunk`, with live and
 sealed reads and a crash-safe cursor like the incremental views.
+
+Reader change (0.1.1): `Projection<K>` under the `incremental` feature,
+keyed by a caller closure, with live and sealed lookup and a crash-safe
+cursor.
 
 SES works better because: the catalog becomes a few lines of profile, and
 the same primitive serves QC queues, "all calcs that read this criteria
@@ -267,6 +274,10 @@ as a weight or name.
 
 Update 2026-12-09: SES node tags use keys from `Tag::FIRST_KEY` (16) up,
 numbered per space. Still not registered with `TagRegistry`.
+
+Reader change (0.1.1): ids below `0x0100_0000` are the application band.
+A kit namespace may sit entirely inside it or entirely above it. Built-in
+profiles still read only the reader range.
 
 ### F-9 Revision history of one id as a supported read (P2)
 
@@ -313,6 +324,9 @@ node for `material/fc`. About 40 values per project today.
 
 Change: a projection index (owner, key) to node, kept from the feed (see R-2).
 
+Reader change (0.1.1): a `Projection` keyed by `(owner, key)` answers the
+lookup. The extractor is the caller's closure.
+
 SES works better because: value sync is O(changed values).
 
 ### R-5 Staleness closure over versioned input edges (P2)
@@ -327,6 +341,11 @@ stale in this project" loads every calc.
 Change: the reader's `staleness_closure` taking SES's `calc.input` edges
 with a `source_version` attr as provenance pins.
 
+Reader change (0.1.1): `staleness_closure` takes the input kind, consumer
+and source roles, a pin extractor, and a version function. Missing sources
+are stale, and staleness closes transitively. The reader does not parse
+SES attrs.
+
 SES works better because: a project dashboard of stale calcs is one call.
 
 ### R-6 Typed links as a reader rule (P3)
@@ -335,6 +354,9 @@ Evidence: `CalcStore::checked_links` refuses a link unless the value's
 `code.denotes` quantity equals the input's concept.
 
 Change: a reader constraint "endpoint role `source` must denote concept X".
+
+Reader change (0.1.1): `typed_endpoint` checks that a named role denotes
+an expected concept through a caller-named denotes kind.
 
 SES works better because: the rule is data in the code graph, so other
 suites (drafting, QC) get the same check without SES code.
@@ -351,6 +373,9 @@ and revision) before handing them to `Higraph::read`.
 Change: a profile option "orient by role", where `role_polarity` wins over
 the stored polarity for the kinds the profile names.
 
+Reader change (0.1.1): `Profile.orient_by_role`, default off. When on,
+`role_polarity` wins over stored polarity.
+
 SES works better because: the lens passes the cut's claims straight
 through; no copies, and the reader's view keeps the real claim kinds.
 
@@ -363,6 +388,10 @@ has one `containment_kind`, so the lens renames both to `place` (and
 
 Change: `containment_kinds: Vec<String>`, and membership kinds paired with
 their region value.
+
+Reader change (0.1.1): `containment_kinds` plus `membership_regions`.
+A claim `region_tag` still wins when present. Profile encoding is version 2;
+version 1 still decodes.
 
 SES works better because: with R-7 the SES side of a higraph is only a
 profile (data), which is what D-R16 wants a domain kit to be.
@@ -379,6 +408,11 @@ Change: a source (or selector pushed into the core read) that keeps
 relationships whose ends are in given scopes, or per-scope link scopes as
 a documented pattern.
 
+Reader change (0.1.1): `EndScopeSource` loads live nodes in the given
+scopes, then `incident` and `fetch_latest` for edges whose every end is
+one of those nodes. Scoped `CutSource` reads `live_ids` instead of
+bootstrapping the whole cut.
+
 SES works better because: reading the code higraph stays at library size
 (about 30 ms) on a ledger with years of project data.
 
@@ -389,6 +423,9 @@ get an `Admitted`, which filters claims it already knows the cut admitted.
 
 Change: an `Admitted::from_cut_claims` for claims that came from a
 `CutSource` at that cut. Disappears with R-7.
+
+Reader change (0.1.1): `Admitted::from_cut_claims` keeps the cut and does
+not run `admits` again. `admit` stays for raw slices.
 
 ## Measurements
 

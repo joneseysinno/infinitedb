@@ -30,8 +30,8 @@ its own crate only if its dependencies diverge (G-R-SPLIT).
 
 ## D-R2 — Independent versioning
 
-The crate starts at `0.1.0`. It depends on `infinite-db` 0.5 and
-`infinite-db-vkey` 0.5. 0.1 publishes when G-R-PUBLISH is green.
+The crate starts at `0.1.0`. Version `0.1.1` depends on `infinite-db` 0.5.1
+and `infinite-db-vkey` 0.5.0. 0.1 publishes when G-R-PUBLISH is green.
 
 ## D-R3 — The reader never writes, except profile claims
 
@@ -50,6 +50,8 @@ because that map is not unique.
 `Profile` has a stable byte encoding owned by this crate. With
 `profiles-as-claims`, the encoding is the payload of a `reader_profile` claim.
 A view built from a stored profile records that claim's `(id, revision)`.
+Encoding version 2 adds `orient_by_role`, extra containment kinds, and
+membership regions. Version 1 bytes still decode, with those fields off.
 
 ## D-R6 — Tag registry with namespaces
 
@@ -61,7 +63,9 @@ so two registries that share a range agree without a counter. A hash collision
 is a registry error, the same way any other conflict is reported (D-R8).
 Overlapping ranges are a registry error, including when a reload sees two
 namespaces. Reload keeps the latest revision of each `tag_registry` claim
-(INV-R-TAG-NAMESPACE).
+(INV-R-TAG-NAMESPACE). Ids below `0x0100_0000` are application-owned. A
+namespace range may sit entirely in that band or entirely at or above it.
+A range that straddles the bound is a registry error.
 
 ## D-R7 — Monotonicity is a type
 
@@ -173,6 +177,9 @@ The reader is domain-free. Application read shapes live in the application.
 This crate carries no application vocabulary, kind list, or shape catalogue.
 An application shapes its reads against the published API.
 G-R-SES is retired by this decision.
+
+Derived indexes, staleness, and typed-link checks take kinds, roles, tags,
+and closures from the caller. They do not parse an application payload.
 
 ## Gates
 

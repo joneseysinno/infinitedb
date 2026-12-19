@@ -250,14 +250,17 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// walks the claim list rather than the link graph.
 pub fn place_sites(claims: &[Claim], profile: &Profile) -> Vec<(NodeId, u64)> {
     let mut sites = Vec::new();
-    for claim in crate::claim_graph::kind_claims(claims, &profile.containment_kind) {
+    for claim in crate::claim_graph::kind_claims_in(claims, &profile.containment_kind_list()) {
         let Some(value) = claim.tags().get(profile.site_tag) else {
             continue;
         };
         if let Some(child) = claim
             .endpoints()
             .iter()
-            .find(|end| end.polarity() == infinite_db::kind::Polarity::Head)
+            .find(|end| {
+                crate::claim_graph::endpoint_polarity(end, profile)
+                    == infinite_db::kind::Polarity::Head
+            })
             .map(|end| end.node())
         {
             sites.push((child, value));

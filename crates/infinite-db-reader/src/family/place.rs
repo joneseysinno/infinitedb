@@ -10,7 +10,7 @@ use infinite_db::ids::NodeId;
 use infinite_db::kind::Polarity;
 
 use crate::cap::{Containment, Incidence};
-use crate::claim_graph::{ClaimGraph, endpoint_polarity, kind_claims};
+use crate::claim_graph::{ClaimGraph, endpoint_polarity};
 use crate::mono::{Resolved, Sealed};
 use crate::profile::Profile;
 use crate::source::Admitted;
@@ -51,7 +51,7 @@ pub struct PlaceForest {
 }
 
 impl PlaceForest {
-    /// Resolve `profile.containment_kind` edges at the cut that admitted `claims`.
+    /// Resolve containment edges at the cut that admitted `claims`.
     pub fn from_claims(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
         Sealed::new(Self::resolve(admitted.claims(), profile), admitted.cut())
     }
@@ -86,7 +86,7 @@ impl PlaceForest {
         let mut nodes = BTreeSet::new();
         let mut placed: BTreeMap<NodeId, Vec<(NodeId, Vec<u8>)>> = BTreeMap::new();
         let mut place_claims = Vec::new();
-        for claim in kind_claims(claims, &profile.containment_kind) {
+        for claim in crate::claim_graph::kind_claims_in(claims, &profile.containment_kind_list()) {
             let Some(container) = endpoint(&claim, Polarity::Tail, profile) else {
                 continue;
             };

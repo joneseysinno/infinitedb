@@ -111,6 +111,11 @@ impl ClaimGraph {
             if profile.binary_only && claim.endpoints().len() != 2 {
                 continue;
             }
+            if profile.is_containment_kind(claim.kind().as_str())
+                || profile.is_membership_kind(claim.kind().as_str())
+            {
+                continue;
+            }
             if !profile.edge.matches(&claim) {
                 continue;
             }
@@ -184,6 +189,11 @@ impl ClaimGraph {
             return;
         }
         if profile.binary_only && claim.endpoints().len() != 2 {
+            return;
+        }
+        if profile.is_containment_kind(claim.kind().as_str())
+            || profile.is_membership_kind(claim.kind().as_str())
+        {
             return;
         }
         if !profile.edge.matches(claim) {
@@ -402,6 +412,11 @@ fn edge_from_claim(claim: &Claim, profile: &Profile) -> Edge {
 }
 
 pub(crate) fn endpoint_polarity(endpoint: &Endpoint, profile: &Profile) -> Polarity {
+    if profile.orient_by_role {
+        if let Some(polarity) = profile.role_polarity.get(endpoint.role().as_str()) {
+            return *polarity;
+        }
+    }
     if endpoint.polarity() == Polarity::Neutral {
         profile
             .role_polarity
@@ -442,6 +457,14 @@ pub fn kind_claims(claims: &[Claim], kind: &str) -> Vec<Claim> {
     latest(claims)
         .into_iter()
         .filter(|claim| claim.kind().as_str() == kind)
+        .collect()
+}
+
+/// Latest claims whose kind is one of `kinds`.
+pub fn kind_claims_in(claims: &[Claim], kinds: &[String]) -> Vec<Claim> {
+    latest(claims)
+        .into_iter()
+        .filter(|claim| kinds.iter().any(|kind| claim.kind().as_str() == kind))
         .collect()
 }
 
@@ -510,5 +533,34 @@ mod tests {
         );
         assert_eq!(graph.weight_of(NodeId::from_raw(10)), 4);
         let _ = Directionality::Undirected;
+    }
+
+    #[test]
+    fn orient_by_role_overrides_stored_polarity() {
+        let claim = Claim::new(
+            NodeId::from_raw(10),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("link"),
+        )
+        .with_directionality(Directionality::Directed)
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("in"), NodeId::from_raw(1)).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("item"), NodeId::from_raw(2)).with_polarity(Polarity::Head),
+        ]);
+        let mut stored = Profile::digraph();
+        stored.role_polarity.insert("in".into(), Polarity::Head);
+        stored.role_polarity.insert("item".into(), Polarity::Tail);
+        let kept = ClaimGraph::from_claims(std::slice::from_ref(&claim), &stored);
+        assert_eq!(
+            kept.endpoints_of(NodeId::from_raw(10))[0].polarity,
+            Polarity::Tail
+        );
+
+        let oriented = stored.with_orient_by_role(true);
+        let graph = ClaimGraph::from_claims(&[claim], &oriented);
+        let ends = graph.endpoints_of(NodeId::from_raw(10));
+        assert_eq!(ends[0].polarity, Polarity::Head);
+        assert_eq!(ends[1].polarity, Polarity::Tail);
     }
 }

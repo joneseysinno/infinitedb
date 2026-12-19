@@ -14,7 +14,7 @@ use infinite_db_vkey::scalar::intersects_box;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::cap::{Position, Positions};
-use crate::claim_graph::{endpoint_polarity, kind_claims};
+use crate::claim_graph::endpoint_polarity;
 use crate::mono::Sealed;
 use crate::profile::Profile;
 use crate::source::{Admitted, latest};
@@ -43,7 +43,7 @@ impl ChartView {
             }
         }
         let mut placed: BTreeMap<NodeId, Vec<(NodeId, VectorKey)>> = BTreeMap::new();
-        for claim in kind_claims(claims, &profile.containment_kind) {
+        for claim in crate::claim_graph::kind_claims_in(claims, &profile.containment_kind_list()) {
             let Some(key) = decode_place_key(claim.payload()) else {
                 continue;
             };

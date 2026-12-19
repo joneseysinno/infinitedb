@@ -4,7 +4,7 @@ Readers over an [InfiniteDB](https://crates.io/crates/infinite-db) claim ledger.
 
 A claim is one asserted fact: an id, a revision, a kind, and zero or more endpoints. The ledger keeps every revision. This crate does not write claims. It reads them as a graph, a hypergraph, a place forest, a bigraph, or a higraph, depending on the profile you pass.
 
-A profile is data. It says which kinds are edges, which kind is containment, which roles are tails or heads, and which tags carry weights, names, and regions. The same claims plus a different profile are a different structure.
+A profile is data. It says which kinds are edges, which kinds are containment, which roles are tails or heads, and which tags carry weights, names, and regions. The same claims plus a different profile are a different structure. `orient_by_role` lets those roles override a stored polarity.
 
 ## Live and sealed
 
@@ -55,12 +55,16 @@ Graph and hypergraph views are always compiled. The rest are optional.
 | `higraph` | enclosure, regions, attachment |
 | `chart` | positions from vector keys |
 | `analytics` | center, periphery, constellations |
-| `incremental` | feed-driven views and a crash-safe cursor |
+| `incremental` | feed-driven views, `Projection`, and a crash-safe cursor |
 | `profiles-as-claims` | store a profile as a claim |
 | `fixtures` | unstable claim fixtures for tests and examples |
+
+Tag ids below `0x0100_0000` belong to the application. A kit namespace sits entirely in that band or entirely above it. Built-in profiles only read tags in the reader range.
+
+`EndScopeSource` loads live nodes in given scopes, then the relationships whose every end is one of those nodes. `Projection` files caller-chosen keys from the feed; an `(owner, key)` extractor is enough for a keyed lookup. `staleness_closure` and `typed_endpoint` take kinds and roles as data.
 
 Decisions are in [`docs/READERS_SEMANTICS.md`](docs/READERS_SEMANTICS.md), including D-R7 (a sealed answer inherits its cut) and D-R16 (the reader is domain-free).
 
 ## Requirements
 
-MSRV is 1.85. The license is MIT.
+MSRV is 1.85. This release depends on `infinite-db` 0.5.1. The license is MIT.

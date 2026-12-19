@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1
+
+Reader answers for feedback R-1 through R-10. Additive for callers on 0.1.0, except stored profiles are now written as encoding version 2. Version 1 profiles still decode. Requires `infinite-db` 0.5.1 for `live_ids`, `fetch_latest`, and `revision_count`.
+
+- `FeedSource::apply_chunk` updates only the ids in the chunk and returns those ids.
+- `Projection<K>` keeps a derived key index from the feed, with a crash-safe cursor (`incremental`).
+- Tag ids below `0x0100_0000` are the application band. A kit range may not straddle that bound.
+- `Profile.orient_by_role` lets `role_polarity` override a stored endpoint polarity.
+- A profile may name several containment kinds, and membership kinds may carry a region when the claim has none.
+- `EndScopeSource` loads nodes in given scopes and the relationships whose ends stay inside those nodes.
+- `Admitted::from_cut_claims` wraps claims already read at a cut.
+- `staleness_closure` and `typed_endpoint` are domain-free checks over kinds, roles, and caller extractors.
+
 ## 0.1.0
 
 First release of the claim-ledger reader.

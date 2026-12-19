@@ -9,7 +9,7 @@ use infinite_db::ids::{NodeId, RevisionId, SpaceId};
 use infinite_db::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::{InfiniteDb, ReadView, SealedCut};
 use infinite_db_reader::admit;
-use infinite_db_reader::cap::{Containment, Incidence, Nodes};
+use infinite_db_reader::cap::{Containment, Enclosure, Incidence, Nodes, Regions};
 use infinite_db_reader::claim_graph::ClaimGraph;
 use infinite_db_reader::family::bigraph::Bigraph;
 use infinite_db_reader::family::chart::ChartView;
@@ -344,4 +344,101 @@ fn a_stored_profile_roundtrips_and_selects_the_same_edges() {
     };
     assert_eq!(keys(&pinned), keys(&direct));
     assert!(!keys(&pinned).is_empty());
+}
+
+#[test]
+fn orient_by_role_reads_a_subject_first_containment_claim() {
+    let claim = Claim::new(
+        id(1),
+        RevisionId::legacy(1),
+        SpaceId(1),
+        Kind::new("contains"),
+    )
+    .with_directionality(Directionality::Directed)
+    .with_endpoints(vec![
+        Endpoint::new(Role::new("item"), id(30)).with_polarity(Polarity::Tail),
+        Endpoint::new(Role::new("in"), id(10)).with_polarity(Polarity::Head),
+    ]);
+    let mut profile = Profile::place_forest().with_orient_by_role(true);
+    profile.containment_kind = "contains".into();
+    profile.role_polarity.insert("in".into(), Polarity::Tail);
+    profile.role_polarity.insert("item".into(), Polarity::Head);
+    let forest =
+        PlaceForest::from_claims(&admit(std::slice::from_ref(&claim), &cut_at(1)), &profile)
+            .into_parts()
+            .0;
+    assert!(matches!(
+        forest.parent_of(id(30)),
+        Resolved::Known(Some(parent)) if parent == id(10)
+    ));
+
+    let mut stored = profile.clone();
+    stored.orient_by_role = false;
+    let unoriented = PlaceForest::from_claims(&admit(&[claim], &cut_at(1)), &stored)
+        .into_parts()
+        .0;
+    assert!(matches!(
+        unoriented.parent_of(id(10)),
+        Resolved::Known(Some(parent)) if parent == id(30)
+    ));
+}
+
+#[test]
+fn two_containment_kinds_and_profile_regions_form_one_higraph() {
+    let nest = |edge: u128, kind: &str, container: u128, part: u128| {
+        Claim::new(id(edge), RevisionId::legacy(1), SpaceId(1), Kind::new(kind))
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("in"), id(container)).with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("item"), id(part)).with_polarity(Polarity::Head),
+            ])
+    };
+    let member = |edge: u128, kind: &str, blob: u128, node: u128| {
+        Claim::new(id(edge), RevisionId::legacy(1), SpaceId(1), Kind::new(kind))
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("blob"), id(blob)).with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("member"), id(node)).with_polarity(Polarity::Head),
+            ])
+    };
+    let claims = vec![
+        nest(1, "contains", 10, 20),
+        nest(2, "interior", 20, 30),
+        member(3, "adopts", 10, 40),
+        member(4, "scope", 10, 50),
+    ];
+    let mut profile = Profile::higraph();
+    profile.containment_kind = "contains".into();
+    profile = profile
+        .with_containment_kinds(vec!["interior".into()])
+        .with_membership(vec![("adopts".into(), Some(1)), ("scope".into(), Some(2))]);
+    let shape = Higraph::read(&admit(&claims, &cut_at(1)), &profile)
+        .into_parts()
+        .0;
+    assert!(matches!(
+        shape.forest().parent_of(id(20)),
+        Resolved::Known(Some(parent)) if parent == id(10)
+    ));
+    assert!(matches!(
+        shape.forest().parent_of(id(30)),
+        Resolved::Known(Some(parent)) if parent == id(20)
+    ));
+    assert!(shape.encloses(id(10), id(30)));
+    assert!(shape.encloses(id(10), id(40)));
+    assert_eq!(shape.regions(), vec![(1, vec![id(40)]), (2, vec![id(50)])]);
+    let bigraph = shape.bigraph();
+    assert!(bigraph.links().edges().is_empty());
+}
+
+#[test]
+fn higraph_reads_claims_already_admitted_at_the_cut() {
+    let claims = vec![place(1, 1, 2)];
+    let cut = cut_at(1);
+    let admitted = infinite_db_reader::Admitted::from_cut_claims(claims, &cut);
+    let shape = Higraph::read(&admitted, &Profile::higraph());
+    assert_eq!(shape.cut(), &cut);
+    assert!(matches!(
+        shape.value().forest().parent_of(id(2)),
+        Resolved::Known(Some(parent)) if parent == id(1)
+    ));
 }

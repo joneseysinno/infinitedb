@@ -4,6 +4,11 @@
 //! ranges so a domain kit cannot collide with the reader crate or with
 //! another kit (INV-R-TAG-NAMESPACE).
 //!
+//! Ids below [`TagRegistry::APP_TAG_END`] are application-owned. A kit
+//! namespace must sit entirely at or above that bound, or entirely inside
+//! the application band. Built-in reader profiles only read tags in the
+//! reader range.
+//!
 //! Ids inside a namespace are `H(namespace, name) mod span`. A span of `S`
 //! ids has about a 50% chance of a collision by `1.2 * sqrt(S)` names: 256
 //! ids collide by roughly 19 names. Prefer a span of 2^16 or wider.
@@ -25,6 +30,8 @@ pub const ATTACH_DISTRIBUTIVE: u64 = 2;
 const READER_NS: &str = "reader";
 const READER_START: u32 = 0x0100_0000;
 const READER_END: u32 = 0x0101_0000;
+/// First id that is not application-owned. Equal to the reader range start.
+pub const APP_TAG_END: u32 = READER_START;
 const PRESET: &[&str] = &["attach", "region", "site", "name", "weight", "profile"];
 
 /// A name in a namespace already has an id, or the range cannot accept it.
@@ -112,6 +119,9 @@ impl Default for TagRegistry {
 }
 
 impl TagRegistry {
+    /// First id that is not application-owned.
+    pub const APP_TAG_END: u32 = APP_TAG_END;
+
     /// Reader tags only. Domain kits register their own ranges.
     pub fn with_reader_namespace() -> Self {
         let mut names = BTreeMap::new();
@@ -168,6 +178,12 @@ impl TagRegistry {
                     requested: namespace.to_string(),
                 });
             }
+        }
+        if straddles_app_band(start, end) {
+            return Err(RegistryError::OverlappingRange {
+                existing: "application".into(),
+                requested: namespace.to_string(),
+            });
         }
         let span = end.saturating_sub(start);
         if namespace != READER_NS && span < 1 << 12 {
@@ -275,6 +291,12 @@ impl TagRegistry {
                     });
                 }
             }
+            if straddles_app_band(merged.start, merged.end) {
+                return Err(RegistryError::OverlappingRange {
+                    existing: "application".into(),
+                    requested: name,
+                });
+            }
             registry.namespaces.insert(name, merged);
         }
         if !registry.namespaces.contains_key(READER_NS) {
@@ -285,6 +307,10 @@ impl TagRegistry {
         }
         Ok(registry)
     }
+}
+
+fn straddles_app_band(start: u32, end: u32) -> bool {
+    start < APP_TAG_END && end > APP_TAG_END
 }
 
 fn union_namespace(namespace: &str, parts: Vec<Namespace>) -> Result<Namespace, RegistryError> {
@@ -444,6 +470,31 @@ mod tests {
         let before = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), before);
+        assert!(TagRegistry::reader_tag("weight").unwrap().0 >= TagRegistry::APP_TAG_END);
+    }
+
+    #[test]
+    fn a_kit_range_cannot_straddle_the_application_band() {
+        let mut registry = TagRegistry::with_reader_namespace();
+        let straddle = registry.register_namespace("kit", 0x00FF_F000, 0x0100_1000);
+        assert!(matches!(
+            straddle,
+            Err(RegistryError::OverlappingRange { .. })
+        ));
+        registry
+            .register_namespace("app", 0x0000_1000, 0x0000_2000)
+            .unwrap();
+        let app = registry.register("app", "space").unwrap();
+        assert!(app.0 < TagRegistry::APP_TAG_END);
+        registry
+            .register_namespace("kit", 0x0200_0000, 0x0200_1000)
+            .unwrap();
+        let kit = registry.register("kit", "wall").unwrap();
+        assert!(kit.0 >= TagRegistry::APP_TAG_END);
+        assert_eq!(
+            TagRegistry::reader_tag("attach").unwrap(),
+            registry.register("reader", "attach").unwrap()
+        );
     }
 
     #[test]

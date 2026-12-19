@@ -13,7 +13,7 @@ use infinite_db::kind::Kind;
 use infinite_db::reader_sdk::FeedConsumer;
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{FeedError, InfiniteDb, NodeId, SpaceId};
+use infinite_db::{FeedError, InfiniteDb, NodeId, ReadView, SpaceId};
 
 use crate::ReaderError;
 
@@ -34,6 +34,19 @@ impl Admitted {
     /// The cut that admitted these claims.
     pub fn cut(&self) -> &SealedCut {
         &self.cut
+    }
+
+    /// Claims that already came from a source at `cut`.
+    ///
+    /// The caller promises the slice is latest-live and already admitted.
+    /// This does not run [`SealedCut::admits`] again.
+    pub fn from_cut_claims(claims: Vec<Claim>, cut: &SealedCut) -> Self {
+        let mut claims = claims;
+        claims.sort_by_key(Claim::id);
+        Self {
+            claims,
+            cut: cut.clone(),
+        }
     }
 }
 
@@ -106,6 +119,25 @@ pub(crate) fn visible(by_id: &BTreeMap<NodeId, Claim>) -> Vec<Claim> {
     out
 }
 
+/// Keep `claims` sorted by id. Insert, replace, or drop one winner.
+fn sync_visible(claims: &mut Vec<Claim>, id: NodeId, winner: Option<&Claim>) {
+    match claims.binary_search_by_key(&id, Claim::id) {
+        Ok(at) => match winner {
+            Some(claim) if !claim.tombstone() => claims[at] = claim.clone(),
+            _ => {
+                claims.remove(at);
+            }
+        },
+        Err(at) => {
+            if let Some(claim) = winner {
+                if !claim.tombstone() {
+                    claims.insert(at, claim.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Claims admitted by a cut, optionally restricted to scopes.
 #[derive(Debug, Clone)]
 pub struct CutSource {
@@ -116,18 +148,88 @@ pub struct CutSource {
 }
 
 impl CutSource {
-    /// Load through `bootstrap`, then keep the latest live revision of each id.
+    /// Load the latest live revision of each id at the cut.
+    ///
+    /// When [`Self::scopes`] is set, each scope is read through `live_ids`
+    /// and `fetch_latest`. An unscoped load still bootstraps the cut.
     pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
-        let (base, _) = db.bootstrap(&self.cut)?;
-        let mut claims = latest(&base);
-        if let Some(scopes) = &self.scopes {
-            claims.retain(|claim| scopes.contains(&claim.scope()));
-        }
+        let claims = if let Some(scopes) = &self.scopes {
+            load_scopes(db, &self.cut, scopes)?
+        } else {
+            let (base, _) = db.bootstrap(&self.cut)?;
+            latest(&base)
+        };
         Ok(Admitted {
             claims,
             cut: self.cut.clone(),
         })
     }
+}
+
+/// Nodes in `node_scopes`, plus relationships whose every end is one of those nodes.
+///
+/// Relationship claims may live in another scope. The load walks `incident`
+/// from the node ids, so it does not scan every relationship in the ledger.
+#[derive(Debug, Clone)]
+pub struct EndScopeSource {
+    /// The cut the claims are admitted by.
+    pub cut: SealedCut,
+    /// Scopes whose live nodes seed the read.
+    pub node_scopes: Vec<SpaceId>,
+}
+
+impl EndScopeSource {
+    /// Load node claims and the relationships that stay inside those nodes.
+    pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
+        let nodes = load_scopes(db, &self.cut, &self.node_scopes)?;
+        let mut ids: std::collections::BTreeSet<NodeId> = nodes.iter().map(Claim::id).collect();
+        let view = ReadView::Sealed(&self.cut);
+        let mut edge_ids = std::collections::BTreeSet::new();
+        for id in &ids {
+            for (edge, _) in db.incident(*id, None, view)? {
+                edge_ids.insert(edge);
+            }
+        }
+        let mut claims = nodes;
+        for edge in edge_ids {
+            let Some(claim) = db.fetch_latest(edge, view) else {
+                continue;
+            };
+            if claim.endpoints().is_empty() {
+                continue;
+            }
+            if claim
+                .endpoints()
+                .iter()
+                .all(|end| ids.contains(&end.node()))
+            {
+                ids.insert(claim.id());
+                claims.push(claim);
+            }
+        }
+        claims.sort_by_key(Claim::id);
+        claims.dedup_by_key(|claim| claim.id());
+        Ok(Admitted::from_cut_claims(claims, &self.cut))
+    }
+}
+
+fn load_scopes(
+    db: &InfiniteDb,
+    cut: &SealedCut,
+    scopes: &[SpaceId],
+) -> Result<Vec<Claim>, ReaderError> {
+    let view = ReadView::Sealed(cut);
+    let mut claims = Vec::new();
+    for scope in scopes {
+        for id in db.live_ids(*scope, None, view) {
+            if let Some(claim) = db.fetch_latest(id, view) {
+                claims.push(claim);
+            }
+        }
+    }
+    claims.sort_by_key(Claim::id);
+    claims.dedup_by_key(|claim| claim.id());
+    Ok(claims)
 }
 
 /// Claims a frame admits in one scope at a cut.
@@ -190,7 +292,11 @@ impl FeedSource {
     }
 
     /// Merge one feed chunk. The join keeps tombstones, so a later older revision cannot return.
-    pub fn apply_chunk(&mut self, chunk: &[Claim]) {
+    ///
+    /// Only ids whose winning claim changes are touched in [`Self::claims`].
+    /// The returned ids are those winners, including ids that became tombstones.
+    pub fn apply_chunk(&mut self, chunk: &[Claim]) -> Vec<NodeId> {
+        let mut changed = Vec::new();
         for claim in chunk {
             let seen = self
                 .cursor
@@ -199,9 +305,21 @@ impl FeedSource {
             if claim.revision() > seen {
                 self.cursor.0.insert(claim.session(), claim.revision());
             }
+            let replaces = self
+                .by_id
+                .get(&claim.id())
+                .is_none_or(|current| claim_beats(claim, current));
+            if !replaces {
+                continue;
+            }
             join_claim(&mut self.by_id, claim);
+            let winner = self.by_id.get(&claim.id());
+            sync_visible(&mut self.claims, claim.id(), winner);
+            changed.push(claim.id());
         }
-        self.claims = visible(&self.by_id);
+        changed.sort();
+        changed.dedup();
+        changed
     }
 
     /// Persist the cursor with [`FeedConsumer::save_cursor`].
@@ -347,5 +465,139 @@ mod tests {
                 .iter()
                 .all(|claim| claim.id() != NodeId::from_raw(2))
         );
+    }
+
+    #[test]
+    fn apply_chunk_matches_a_cold_visible_rebuild() {
+        let mut source = FeedSource {
+            by_id: BTreeMap::new(),
+            claims: Vec::new(),
+            cursor: infinite_db::session::VersionVector::default(),
+        };
+        let first = item(1, 1);
+        let second = item(2, 2);
+        source.apply_chunk(&[first.clone(), second.clone()]);
+        let revised = item(1, 9).at_revision(RevisionId::legacy(2));
+        let changed = source.apply_chunk(std::slice::from_ref(&revised));
+        assert_eq!(changed, vec![NodeId::from_raw(1)]);
+        let mut join = BTreeMap::new();
+        join_claim(&mut join, &first);
+        join_claim(&mut join, &second);
+        join_claim(&mut join, &revised);
+        assert_eq!(source.claims, visible(&join));
+        assert_eq!(
+            source
+                .claims
+                .iter()
+                .find(|claim| claim.id() == NodeId::from_raw(2))
+                .map(|claim| claim.payload().to_vec()),
+            Some(vec![2])
+        );
+
+        let tombstone = Claim::new(
+            NodeId::from_raw(2),
+            RevisionId::legacy(2),
+            SpaceId(1),
+            Kind::new("item"),
+        )
+        .with_tombstone(true);
+        let gone = source.apply_chunk(std::slice::from_ref(&tombstone));
+        assert_eq!(gone, vec![NodeId::from_raw(2)]);
+        assert!(
+            source
+                .claims
+                .iter()
+                .all(|claim| claim.id() != NodeId::from_raw(2))
+        );
+        join_claim(&mut join, &tombstone);
+        assert_eq!(source.claims, visible(&join));
+    }
+
+    #[test]
+    fn from_cut_claims_keeps_the_cut_without_readmitting() {
+        let cut = infinite_db::SealedCut::at_ceiling(RevisionId::legacy(1));
+        let claims = vec![item(2, 2), item(1, 1)];
+        let admitted = Admitted::from_cut_claims(claims, &cut);
+        assert_eq!(admitted.cut(), &cut);
+        assert_eq!(
+            ids_of(admitted.claims()),
+            vec![NodeId::from_raw(1), NodeId::from_raw(2)]
+        );
+    }
+
+    #[test]
+    fn end_scope_source_keeps_links_whose_ends_stay_inside() {
+        let (_dir, db) = open();
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, item(1, 1)).unwrap();
+        db.assert_claim(&session, item(2, 2)).unwrap();
+        db.assert_claim(
+            &session,
+            Claim::new(
+                NodeId::from_raw(3),
+                RevisionId::ZERO,
+                SpaceId(2),
+                Kind::new("item"),
+            ),
+        )
+        .unwrap();
+        let link = |edge: u128, left: u128, right: u128| {
+            Claim::new(
+                NodeId::from_raw(edge),
+                RevisionId::ZERO,
+                SpaceId(9),
+                Kind::new("link"),
+            )
+            .with_endpoints(vec![
+                infinite_db::claim::Endpoint::new(
+                    infinite_db::kind::Role::new("n"),
+                    NodeId::from_raw(left),
+                ),
+                infinite_db::claim::Endpoint::new(
+                    infinite_db::kind::Role::new("n"),
+                    NodeId::from_raw(right),
+                ),
+            ])
+        };
+        db.assert_claim(&session, link(10, 1, 2)).unwrap();
+        db.assert_claim(&session, link(11, 1, 3)).unwrap();
+        db.commit(&session).unwrap();
+        let cut = db.seal(Duration::from_secs(5)).unwrap();
+
+        let loaded = EndScopeSource {
+            cut: cut.clone(),
+            node_scopes: vec![SpaceId(1)],
+        }
+        .load(&db)
+        .unwrap();
+        assert_eq!(loaded.cut(), &cut);
+        assert_eq!(
+            ids_of(loaded.claims()),
+            vec![
+                NodeId::from_raw(1),
+                NodeId::from_raw(2),
+                NodeId::from_raw(10)
+            ]
+        );
+
+        let full = CutSource {
+            cut: cut.clone(),
+            scopes: None,
+        }
+        .load(&db)
+        .unwrap();
+        let inside: Vec<NodeId> = full
+            .claims()
+            .iter()
+            .filter(|claim| {
+                claim.scope() == SpaceId(1)
+                    || (claim.scope() == SpaceId(9)
+                        && claim.endpoints().iter().all(|end| {
+                            end.node() == NodeId::from_raw(1) || end.node() == NodeId::from_raw(2)
+                        }))
+            })
+            .map(Claim::id)
+            .collect();
+        assert_eq!(ids_of(loaded.claims()), inside);
     }
 }

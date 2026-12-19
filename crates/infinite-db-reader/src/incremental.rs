@@ -185,7 +185,7 @@ impl IncrementalGraph {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -238,7 +238,7 @@ unsafe extern "system" {
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
 }
 
-fn encode_cursor(cursor: &VersionVector) -> Vec<u8> {
+pub(crate) fn encode_cursor(cursor: &VersionVector) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(cursor.0.len() as u32).to_le_bytes());
     for (session, revision) in &cursor.0 {
@@ -248,7 +248,7 @@ fn encode_cursor(cursor: &VersionVector) -> Vec<u8> {
     bytes
 }
 
-fn encode_lattice<'a>(claims: impl Iterator<Item = &'a Claim>) -> Vec<u8> {
+pub(crate) fn encode_lattice<'a>(claims: impl Iterator<Item = &'a Claim>) -> Vec<u8> {
     let claims: Vec<&Claim> = claims.collect();
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(claims.len() as u32).to_le_bytes());
@@ -260,7 +260,7 @@ fn encode_lattice<'a>(claims: impl Iterator<Item = &'a Claim>) -> Vec<u8> {
     bytes
 }
 
-fn load_saved(path: &Path) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
+pub(crate) fn load_saved(path: &Path) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
     let bytes = std::fs::read(path).map_err(ReaderError::Io)?;
     if bytes.starts_with(b"IDR1") {
         return decode_combined(&bytes);
@@ -270,8 +270,15 @@ fn load_saved(path: &Path) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
     Ok((rewind_cursor(loaded.cursor(), &saved), saved))
 }
 
-fn decode_combined(bytes: &[u8]) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
-    if bytes.len() < 12 || &bytes[..4] != b"IDR1" {
+pub(crate) fn decode_combined(bytes: &[u8]) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
+    decode_combined_magic(bytes, b"IDR1")
+}
+
+pub(crate) fn decode_combined_magic(
+    bytes: &[u8],
+    magic: &[u8; 4],
+) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
+    if bytes.len() < 12 || &bytes[..4] != magic {
         return Err(ReaderError::BadEncoding("truncated cursor".into()));
     }
     let cursor_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;

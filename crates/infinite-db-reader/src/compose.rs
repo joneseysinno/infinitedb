@@ -411,7 +411,13 @@ fn place_from(
         NodeId::from_raw(derived_id(&[salt, parent.raw(), child.raw()]).raw()),
         revision,
         scope,
-        Kind::new(&profile.containment_kind),
+        Kind::new(
+            profile
+                .containment_kind_list()
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&profile.containment_kind),
+        ),
     )
     .with_directionality(Directionality::Directed)
     .with_provenance(provenance)

@@ -227,7 +227,10 @@ fn member_edges(claims: &[Claim], profile: &Profile) -> (Vec<Member>, Vec<NodeId
     let mut unoriented = Vec::new();
     for kind in &profile.membership_kinds {
         for claim in kind_claims(claims, kind) {
-            let region = claim.tags().get(profile.region_tag);
+            let region = claim
+                .tags()
+                .get(profile.region_tag)
+                .or_else(|| profile.membership_region(claim.kind().as_str()));
             let tails: Vec<NodeId> = claim
                 .endpoints()
                 .iter()
