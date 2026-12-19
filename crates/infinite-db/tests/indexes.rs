@@ -118,7 +118,7 @@ fn appending_a_live_claim_only_grows_the_surface() {
     commit(&db, vec![edge(2, 200, 201), place(10, 110, &[true])]);
     let hub = NodeId::from_raw(200);
     let before_edges: Vec<_> = db
-        .incident(hub, Some(Polarity::Tail))
+        .incident(hub, Some(Polarity::Tail), None)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
@@ -126,7 +126,7 @@ fn appending_a_live_claim_only_grows_the_surface() {
     let before_cells = db.chart_cell(NodeId::from_raw(1), &query);
     commit(&db, vec![edge(3, 200, 202), place(11, 111, &[true, false])]);
     let after_edges: Vec<_> = db
-        .incident(hub, Some(Polarity::Tail))
+        .incident(hub, Some(Polarity::Tail), None)
         .into_iter()
         .map(|(id, _)| id)
         .collect();

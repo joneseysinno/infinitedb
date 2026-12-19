@@ -120,6 +120,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    fn remaining(&self) -> bool {
+        self.at < self.buf.len()
+    }
+
     fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
         let end = self
             .at
@@ -155,10 +159,18 @@ pub fn encode_request(request: &Request) -> io::Result<Vec<u8>> {
             out.u8(4);
             out.u128(id.raw());
         }
-        Request::Incident { node, polarity } => {
+        Request::Incident {
+            node,
+            polarity,
+            kind,
+        } => {
             out.u8(5);
             out.u128(node.raw());
             out.u8(polarity_byte(*polarity));
+            match kind {
+                Some(kind) => out.str(kind.as_str())?,
+                None => out.str("")?,
+            }
         }
         Request::ChartCell { container, cell } => {
             out.u8(6);
@@ -241,10 +253,25 @@ pub fn decode_request(bytes: &[u8]) -> io::Result<Request> {
         4 => Request::Fetch {
             id: NodeId::from_raw(input.u128()?),
         },
-        5 => Request::Incident {
-            node: NodeId::from_raw(input.u128()?),
-            polarity: polarity_of(input.u8()?)?,
-        },
+        5 => {
+            let node = NodeId::from_raw(input.u128()?);
+            let polarity = polarity_of(input.u8()?)?;
+            let kind = if !input.remaining() {
+                None
+            } else {
+                let text = input.str()?;
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(Kind::new(text))
+                }
+            };
+            Request::Incident {
+                node,
+                polarity,
+                kind,
+            }
+        }
         6 => Request::ChartCell {
             container: NodeId::from_raw(input.u128()?),
             cell: decode_key(input.bytes()?).map_err(codec_err)?,

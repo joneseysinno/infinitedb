@@ -1,7 +1,7 @@
 # Spec-port ledger
 
 One row per 0.4.1 integration test (30 files, still on branch `0.4.x` at tag `v0.4.1`).
-Status is **core** (ported in the named task), **reader** (moves to `READERS_PLAN.md`), **retired** (the decision record in the note), or **sync** (0.5.2).
+Status is **core** (ported in the named task), **reader** (moves to `READERS_PLAN.md`), **retired** (the decision record in the note), or **sync** (0.5.3).
 `scripts/check.sh` fails if any row has another status.
 Unit tests inside `src/` travel with the module they sit in; they are not a second ledger.
 
@@ -155,8 +155,8 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | server_phase_d | tcp_roundtrip_ping | core | S2 | wire round-trip |
 | server_phase_d | tcp_query_write_roundtrip | core | S2 | wire round-trip |
 | server_phase_d | concurrent_connections_parallel_writes | core | S2 | wire round-trip |
-| server_phase_d | two_node_sync_merge | sync | 0.5.2 | D-050-3 |
-| server_phase_d | conflict_survives_restart | sync | 0.5.2 | D-050-3: ConflictQueue |
+| server_phase_d | two_node_sync_merge | sync | 0.5.3 | D-050-3 |
+| server_phase_d | conflict_survives_restart | sync | 0.5.3 | D-050-3: ConflictQueue |
 | session_stamping | implicit_session_zero_stays_legacy_compatible | core | W1 | HLC sessions |
 | session_stamping | open_session_mints_distinct_hlc_stamps | core | W1 | HLC sessions |
 | session_stamping | concurrent_session_stamps_are_monotone_per_session | core | W1 | HLC sessions |

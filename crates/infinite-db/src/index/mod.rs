@@ -24,9 +24,9 @@ pub(crate) mod shared_vec;
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{FeedError, FeedStream};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
-use crate::kind::Polarity;
+use crate::kind::{Kind, Polarity};
 use crate::sealed_cut::SealedCut;
 use crate::session::VersionVector;
 use crate::void::{Presence, classify_presence};
@@ -93,8 +93,35 @@ pub struct Indexes {
     state: Arc<ArcSwap<IndexState>>,
     tx: SyncSender<Cmd>,
     submitted: Arc<AtomicU64>,
-    applied: Arc<AtomicU64>,
+    progress: Arc<IndexProgress>,
     join: Option<JoinHandle<()>>,
+}
+
+/// Applied-batch counter. Waiters sleep on the condvar so a commit does
+/// not sit on the Windows timer quantum after the derivation thread finishes.
+struct IndexProgress {
+    applied: AtomicU64,
+    lock: Mutex<()>,
+    ready: Condvar,
+}
+
+impl IndexProgress {
+    fn new() -> Self {
+        Self {
+            applied: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn note_applied(&self) {
+        self.applied.fetch_add(1, Ordering::Release);
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.ready.notify_all();
+    }
 }
 
 impl Indexes {
@@ -105,17 +132,17 @@ impl Indexes {
         // batch, which is after the previous batch has been applied.
         let (tx, rx) = mpsc::sync_channel(64);
         let worker_state = Arc::clone(&state);
-        let applied = Arc::new(AtomicU64::new(0));
-        let worker_applied = Arc::clone(&applied);
+        let progress = Arc::new(IndexProgress::new());
+        let worker_progress = Arc::clone(&progress);
         let join = thread::Builder::new()
             .name("index-derive".into())
-            .spawn(move || derivation_thread(rx, worker_state, worker_applied))
+            .spawn(move || derivation_thread(rx, worker_state, worker_progress))
             .expect("derivation thread");
         Self {
             state,
             tx,
             submitted: Arc::new(AtomicU64::new(0)),
-            applied,
+            progress,
             join: Some(join),
         }
     }
@@ -161,7 +188,7 @@ impl Indexes {
         &self,
         deadline: Duration,
     ) -> Result<(), crate::engine_error::EngineError> {
-        wait_counts(&self.submitted, &self.applied, deadline)
+        wait_counts(&self.submitted, &self.progress, deadline)
     }
 
     pub(crate) fn persist_floor(&self, root: &Path) -> io::Result<()> {
@@ -190,7 +217,7 @@ impl Drop for Indexes {
 fn derivation_thread(
     rx: Receiver<Cmd>,
     published: Arc<ArcSwap<IndexState>>,
-    applied: Arc<AtomicU64>,
+    progress: Arc<IndexProgress>,
 ) {
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
     let mut working = IndexState::default();
@@ -201,12 +228,12 @@ fn derivation_thread(
                 apply_bus(&mut bus, &claims);
                 working.admit(&claims);
                 publish(published.as_ref(), &working);
-                applied.fetch_add(1, Ordering::Release);
+                progress.note_applied();
             }
             Cmd::Floor(floor, done) => {
                 working.set_floor(&floor);
                 publish(published.as_ref(), &working);
-                applied.fetch_add(1, Ordering::Release);
+                progress.note_applied();
                 let _ = done.send(());
             }
             Cmd::Rebuild(claims, done) => {
@@ -214,7 +241,7 @@ fn derivation_thread(
                 working = IndexState::from_claims(&claims);
                 working.set_floor(&floor);
                 publish(published.as_ref(), &working);
-                applied.fetch_add(1, Ordering::Release);
+                progress.note_applied();
                 let _ = done.send(());
             }
         }
@@ -236,11 +263,16 @@ fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
 }
 
 impl Database {
-    pub fn incident(&self, node: NodeId, polarity: Option<Polarity>) -> Vec<(NodeId, Polarity)> {
+    pub fn incident(
+        &self,
+        node: NodeId,
+        polarity: Option<Polarity>,
+        kind: Option<&Kind>,
+    ) -> Vec<(NodeId, Polarity)> {
         self.indexes
             .load_for_live_read()
             .incidence
-            .incident(node, polarity)
+            .incident(node, polarity, kind)
             .into_iter()
             .map(|row| (row.claim, row.polarity))
             .collect()
@@ -250,6 +282,7 @@ impl Database {
         &self,
         node: NodeId,
         polarity: Option<Polarity>,
+        kind: Option<&Kind>,
         cut: &SealedCut,
     ) -> Result<Vec<(NodeId, Polarity)>, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
@@ -257,7 +290,7 @@ impl Database {
             .indexes
             .load()
             .incidence
-            .incident_at(node, polarity, |session, revision| {
+            .incident_at(node, polarity, kind, |session, revision| {
                 cut.admits_revision(session, revision)
             })
             .into_iter()
@@ -397,9 +430,9 @@ impl Database {
         let cursor = advance_cursor(cursor, &claims);
         let pull_state = Arc::clone(&self.indexes.state);
         let submitted = Arc::clone(&self.indexes.submitted);
-        let applied = Arc::clone(&self.indexes.applied);
+        let progress = Arc::clone(&self.indexes.progress);
         let pull = Box::new(move |cursor: &VersionVector| {
-            let _ = wait_counts(&submitted, &applied, Duration::from_secs(30));
+            let _ = wait_counts(&submitted, &progress, Duration::from_secs(30));
             pull_state
                 .load_full()
                 .feed
@@ -452,19 +485,28 @@ impl Database {
 
 fn wait_counts(
     submitted: &AtomicU64,
-    applied: &AtomicU64,
+    progress: &IndexProgress,
     deadline: Duration,
 ) -> Result<(), crate::engine_error::EngineError> {
     let target = submitted.load(Ordering::Acquire);
     let deadline_at = Instant::now() + deadline;
+    let mut guard = progress
+        .lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     loop {
-        if applied.load(Ordering::Acquire) >= target {
+        if progress.applied.load(Ordering::Acquire) >= target {
             return Ok(());
         }
-        if Instant::now() >= deadline_at {
+        let now = Instant::now();
+        if now >= deadline_at {
             return Err(crate::engine_error::EngineError::IndexLag);
         }
-        thread::park_timeout(Duration::from_micros(200));
+        let (next, _) = progress
+            .ready
+            .wait_timeout(guard, deadline_at.saturating_duration_since(now))
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard = next;
     }
 }
 
@@ -570,7 +612,7 @@ mod tests {
         indexes.admit(&[claim(1, 1)]);
         indexes.wait_caught_up().unwrap();
         let held = indexes.load();
-        assert_eq!(held.incidence.count(NodeId::from_raw(1), None), 0);
+        assert_eq!(held.incidence.count(NodeId::from_raw(1), None, None), 0);
         assert_eq!(held.feed.after(&VersionVector::default()).unwrap().len(), 1);
 
         indexes.admit(&[claim(2, 2)]);

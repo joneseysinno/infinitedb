@@ -46,7 +46,7 @@ fn ingest(n: usize, batch: usize, reader: bool) -> (Duration, Duration) {
         thread::spawn(move || {
             let hub = NodeId::from_raw(1);
             while !stop.load(Ordering::Relaxed) {
-                let _ = db.incident(hub, None, ReadView::Live);
+                let _ = db.incident(hub, None, None, ReadView::Live);
             }
         })
     });

@@ -21,6 +21,8 @@ pub struct IntentCheckpoint {
     pub first_revision: RevisionId,
     pub last_revision: RevisionId,
     pub kind: IntentOperationKind,
+    /// Global commit order. Zero on a checkpoint that has not been published.
+    pub commit_seq: u64,
 }
 
 impl IntentCheckpoint {
@@ -33,7 +35,13 @@ impl IntentCheckpoint {
             first_revision,
             last_revision,
             kind,
+            commit_seq: 0,
         }
+    }
+
+    pub fn with_commit_seq(mut self, commit_seq: u64) -> Self {
+        self.commit_seq = commit_seq;
+        self
     }
 
     pub fn revision_range(&self) -> OperationRevisionRange {

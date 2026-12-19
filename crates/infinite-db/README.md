@@ -44,8 +44,8 @@ Storage does not compute or guarantee:
 - flow vectors, density, grazes, or other geometric statistics
 
 Those are readers. They consume the claim feed. The list of 0.4 tests that
-belong to them is `docs/READERS_LEDGER.md`. Replication is 0.5.2
-(`docs/SYNC_0_5_2_LEDGER.md`).
+belong to them is `docs/READERS_LEDGER.md`. Replication is 0.5.3
+(`docs/SYNC_0_5_3_LEDGER.md`).
 
 ## Embedded use
 
@@ -60,7 +60,10 @@ db.commit(&session)?;
 When `commit` returns, `fetch`, `incident`, chart, judgments, and
 `subscribe` all see that intent. Seal is the repeatable-cut and as-of tool.
 `fetch_latest`, `live_ids`, `find_by_tag`, and `history` are the latest-live
-reads. `cut_for_revision` pins those reads to one commit.
+reads. `incident(node, polarity, kind, view)` with `Some(kind)` returns only
+that relationship kind. `cut_for_revision` pins those reads to one commit.
+On the embedded profile a commit fsyncs the session WAL once; shard logs
+and `commits.bin` are checkpointed.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

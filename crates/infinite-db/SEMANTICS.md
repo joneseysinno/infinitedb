@@ -55,8 +55,8 @@ class is removed, not fixed.
 
 The list is id, incidence, chart, judgment, and feed (§9 of the contract, feed
 included by D-SC7). D-050-22 adds the latest-claim, live-id, and tag maps on
-each shard view. Adding an index needs a decision record. No registration API
-for subscribers is exported.
+each shard view. D-050-24 adds kind to incidence rows. Adding an index needs
+a decision record. No registration API for subscribers is exported.
 
 ### D-SC7 — Claim feed
 
@@ -69,7 +69,7 @@ returns `FeedError::BehindRetention { oldest_available }` and never a partial
 stream. Storage never waits on a reader. Bootstrap is snapshot plus tail.
 
 The feed index joins the closed list. Its physical shape is a `(session, revision)`
-map, recorded at F3. Session WALs are truncated to the header after commit and
+map, recorded at F3. Session WALs are truncated at an embedded checkpoint and
 again after recovery, so sealed log segments are not there to resume from. The
 ordered index is what still answers "claims after this version vector". P2
 timings were not available, so the choice is this durability constraint. The
@@ -165,13 +165,16 @@ core was transplanted. X5 removed that directory. Branch `0.4.x` at tag
 `infinite-db-vkey`: `no_std`-friendly core, `std` default. Readers are separate
 crates later. The vkey crate is versioned with the core and usable alone.
 
-### D-050-3 — Sync ships in 0.5.2
+### D-050-3 — Sync ships in 0.5.3
 
 0.5.0 is embedded plus server. 0.5.1 is F-1 through F-10: session-log
 retirement, atomic commit visibility, and the latest, live, tag, history,
-and as-of reads. Sync needs Merkle leaves keyed by id and a rewrite of
-delta, outbox, and replicate around claims. `merkle.rs` and the conflict
-queue transplant in 0.5.2. Callers who need 0.4.1 replication stay on `0.4.x`.
+and as-of reads. 0.5.2 is F-11, F-12, and F-13: one WAL sync per embedded
+commit, `incident` filtered by kind, and scope-cost `live_ids` /
+`find_by_tag` / sealed latest reads. Sync needs Merkle leaves keyed by id and a
+rewrite of delta, outbox, and replicate around claims. `merkle.rs` and the
+conflict queue transplant in 0.5.3. Callers who need 0.4.1 replication stay
+on `0.4.x`.
 
 ### D-050-4 — Residence engine
 
@@ -355,45 +358,84 @@ confirmed through it. Embedded `commit` now records those facts itself.
 - [`ReplicationGatePolicy::NotApplicable`](src/replication_gate.rs) certifies
   replication. `Required` waits for an explicit replication mark.
 
-After those marks, `commit` truncates the live session WAL to its header, so
-a long-lived session does not keep a second copy of every claim. The intent
-checkpoint stays on the log until shard publish succeeds. Recovery still
-needs it if the process dies between that fsync and the shard write.
+Embedded `commit` certifies those marks in memory. A checkpoint (every 64
+commits, and on seal, compact, and drop of the database) fsyncs shard tails
+and `commits.bin`, persists the `.retire` markers, then truncates live
+session WALs and deletes idle finished logs. Until that checkpoint the WAL
+still holds a second copy of the claims; recovery rebuilds shards and
+`commits.bin` from it (D-050-23). The intent checkpoint stays on the log
+until shard publish succeeds. Recovery still needs it if the process dies
+between that WAL fsync and the shard write.
 
-`WriteSession::close` and the last drop of a session delete a finished
-`.wal` and its `.retire` marker. A pending intent is left on disk so reopen
-can record `InterruptedSessionIntent`. A live writer blocks
-`retire_session_wal`. Open replays leftover logs, then deletes finished
-`.wal` and orphan `.retire` files. Quarantined corrupt logs stay.
+`WriteSession::close` and the last drop of a session leave a finished WAL
+until the next checkpoint, unless the log is already truncated to its
+header. A pending intent is left on disk so reopen can record
+`InterruptedSessionIntent`. A live writer blocks `retire_session_wal`. Open
+replays leftover logs, then deletes finished `.wal` and orphan `.retire`
+files. Quarantined corrupt logs stay. `Required` replication still
+truncates the WAL on commit and waits for an explicit replication mark
+before a log may be deleted.
 
 Embedded callers rely on `commit` to mark the gates. The public mark and
 retire methods remain for a replication target.
 
 ### D-050-21 — An intent is visible entirely or not at all
 
-`commit` holds every shard of the intent unpublished, writes and fsyncs
-every shard tail, then publishes every shard view together. A concurrent
-reader sees none of the intent or all of it. If a shard fails before
-publish, none of the views change. The intent checkpoint stays on the
-session log until publish succeeds. Recovery finishes the intent from that
-checkpoint, or records `InterruptedSessionIntent` when the checkpoint never
-landed. A reopen therefore sees all of a checkpointed intent or none of an
-uncheckpointed one.
+`commit` holds every shard of the intent unpublished, writes every shard
+tail, then publishes every shard view together. A concurrent reader sees
+none of the intent or all of it. If a shard fails before publish, none of
+the views change. On the embedded profile the returned commit is durable
+because the session WAL was fsynced; shard tails are fsynced at the next
+checkpoint (D-050-23). `Required` still fsyncs every shard tail before
+publish. The intent checkpoint stays on the session log until publish
+succeeds. Recovery finishes the intent from that checkpoint, or records
+`InterruptedSessionIntent` when the checkpoint never landed. A reopen
+therefore sees all of a checkpointed intent or none of an uncheckpointed
+one.
 
 ### D-050-22 — Latest-live tag index
 
 Each shard view keeps the latest claim of every id, the revision count
-since the last tombstone, and a latest-live tag index
-`(scope, kind, TagId, value) → NodeId set`. Those maps update when a
-segment is published, sealed, or compacted, and they rebuild from claims
-on open. They have the same visibility as `fetch`, not the derivation
-thread. Tags stay opaque: the index keys the `(TagId, value)` pairs the
-claim already stores. `find_by_tag`, `live_ids`, `fetch_latest`, and
-`revision_count` read these maps. A sealed read uses the latest revision
-admitted by the cut.
+since the last tombstone, a latest-live tag index
+`(scope, TagId, value) → NodeId set`, a live-id set per scope, every id
+ever written in a scope, and a per-id revision list of revision, session,
+tombstone, scope, and kind. Kind is a filter after a tag lookup. Those
+maps update when a segment is published, sealed, or compacted, and they
+rebuild from claims on open. They have the same visibility as `fetch`,
+not the derivation thread. Tags stay opaque: the index keys the
+`(TagId, value)` pairs the claim already stores. `find_by_tag`,
+`live_ids`, `query`, `fetch_latest`, and `revision_count` read these
+maps. A live list costs the ids in that scope. A sealed latest read
+walks the revision list and loads one claim when the payload is needed.
 
 As-of of one commit is the version vector recorded in `meta/commits.bin`
 when that commit published. The file stores the sessions whose ceiling
 moved, and `cut_for_revision` replays those deltas to recover the vector.
 `SealedCut::at_ceiling` remains an HLC stamp ceiling for tests that want
-one.
+one. After a crash before the next embedded checkpoint, open rebuilds a
+lagging `commits.bin` from the session WALs before the handle is served.
+
+### D-050-23 — Embedded commit durability is one WAL sync
+
+On `ReplicationGatePolicy::NotApplicable`, `commit` writes the pending
+claim frames and the intent as one buffer, then fsyncs the session WAL
+once. That fsync is the durability boundary. Shard tails, `commits.bin`,
+and `.retire` markers are written without fsync and become durable at a
+checkpoint. Each intent frame carries a monotonic commit sequence so
+recovery can rebuild `commits.bin` in commit order across sessions.
+
+A checkpoint fsyncs every dirty shard tail, fsyncs `commits.bin`, persists
+retirement markers, truncates live WALs, and deletes idle logs whose last
+frame is an intent. Drop of `Database` checkpoints. `Required` keeps the
+0.5.1 path: shard and `commits.bin` fsync on every commit, and the WAL
+truncates when `commit` returns.
+
+### D-050-24 — Incidence rows carry kind
+
+The incidence index stores the claim `Kind` on every row and keeps a second
+map keyed `(node, kind)`. `incident(node, polarity, kind, view)` with
+`kind = None` is the previous lookup. `Some(kind)` walks only that kind's
+rows, then applies the same latest-live or latest-admitted and polarity
+filters. A later revision that changes kind is visible only under the
+latest admitted kind. This extends the closed incidence index (D-SC6). It
+is not a new subscriber.

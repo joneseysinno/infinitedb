@@ -93,7 +93,12 @@ fn live_incident_sees_every_returned_link_commit() {
         db.assert_claim(&session, edge).unwrap();
         db.commit(&session).unwrap();
         let hits = db
-            .incident(NodeId::from_raw(1), Some(Polarity::Tail), ReadView::Live)
+            .incident(
+                NodeId::from_raw(1),
+                Some(Polarity::Tail),
+                None,
+                ReadView::Live,
+            )
             .unwrap();
         assert_eq!(hits.len(), (n + 1) as usize, "commit {n} was not visible");
     }
@@ -310,5 +315,375 @@ fn commit_log_grows_with_commits_not_sessions_squared() {
         reopened
             .fetch_latest(NodeId::from_raw(139), ReadView::Sealed(&cut))
             .is_none()
+    );
+}
+
+#[test]
+fn crash_before_checkpoint_recovers_the_commit_from_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    db.testing_skip_checkpoint();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(21, vec![9])).unwrap();
+    db.commit(&session).unwrap();
+    let revision = db
+        .fetch_latest(NodeId::from_raw(21), ReadView::Live)
+        .unwrap()
+        .revision();
+    let sid = session.id();
+    drop(session);
+    drop(db);
+
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened
+            .fetch_latest(NodeId::from_raw(21), ReadView::Live)
+            .unwrap()
+            .payload(),
+        &[9]
+    );
+    let cut = reopened.cut_for_revision(sid, revision).unwrap();
+    assert_eq!(
+        reopened
+            .fetch_latest(NodeId::from_raw(21), ReadView::Sealed(&cut))
+            .unwrap()
+            .payload(),
+        &[9]
+    );
+}
+
+fn edge(id: u128, kind: &str, tail: u128, head: u128) -> Claim {
+    Claim::new(
+        NodeId::from_raw(id),
+        RevisionId::ZERO,
+        SpaceId(1),
+        Kind::new(kind),
+    )
+    .with_directionality(Directionality::Directed)
+    .with_endpoints(vec![
+        Endpoint::new(Role::new("from"), NodeId::from_raw(tail)).with_polarity(Polarity::Tail),
+        Endpoint::new(Role::new("to"), NodeId::from_raw(head)).with_polarity(Polarity::Head),
+    ])
+}
+
+#[test]
+fn incident_kind_filter_reads_only_that_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, vec![1])).unwrap();
+    db.assert_claim(&session, member(2, vec![2])).unwrap();
+    db.assert_claim(&session, member(3, vec![3])).unwrap();
+    db.assert_claim(&session, edge(10, "flow", 1, 2)).unwrap();
+    db.assert_claim(&session, edge(11, "link", 1, 3)).unwrap();
+    db.assert_claim(&session, edge(12, "flow", 1, 3)).unwrap();
+    db.commit(&session).unwrap();
+
+    let hub = NodeId::from_raw(1);
+    let flow = Kind::new("flow");
+    let all = db.incident(hub, None, None, ReadView::Live).unwrap();
+    assert_eq!(all.len(), 3);
+    let only_flow = db.incident(hub, None, Some(&flow), ReadView::Live).unwrap();
+    assert_eq!(
+        only_flow.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![NodeId::from_raw(10), NodeId::from_raw(12)]
+    );
+    let tails = db
+        .incident(hub, Some(Polarity::Tail), Some(&flow), ReadView::Live)
+        .unwrap();
+    assert_eq!(tails.len(), 2);
+
+    db.assert_claim(&session, edge(10, "flow", 1, 2).with_tombstone(true))
+        .unwrap();
+    db.commit(&session).unwrap();
+    assert_eq!(
+        db.incident(hub, None, Some(&flow), ReadView::Live)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let revision = db
+        .fetch_latest(NodeId::from_raw(12), ReadView::Live)
+        .unwrap()
+        .revision();
+    let cut = db.cut_for_revision(session.id(), revision).unwrap();
+    assert_eq!(
+        db.incident(hub, None, Some(&flow), ReadView::Sealed(&cut))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    db.assert_claim(&session, edge(12, "link", 1, 3)).unwrap();
+    db.commit(&session).unwrap();
+    assert!(
+        db.incident(hub, None, Some(&flow), ReadView::Live)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.incident(hub, None, Some(&Kind::new("link")), ReadView::Live)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn scoped(id: u128, scope: u64, payload: Vec<u8>) -> Claim {
+    Claim::new(
+        NodeId::from_raw(id),
+        RevisionId::ZERO,
+        SpaceId(scope),
+        Kind::new("member"),
+    )
+    .with_payload(payload)
+}
+
+#[test]
+fn live_ids_of_one_scope_ignores_other_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, scoped(1, 1, vec![1])).unwrap();
+    for i in 0..200u128 {
+        db.assert_claim(&session, scoped(100 + i, 2, vec![i as u8]))
+            .unwrap();
+    }
+    db.commit(&session).unwrap();
+    assert_eq!(
+        db.live_ids(SpaceId(1), None, ReadView::Live),
+        vec![NodeId::from_raw(1)]
+    );
+    let revision = db
+        .fetch_latest(NodeId::from_raw(1), ReadView::Live)
+        .unwrap()
+        .revision();
+    db.tombstone(
+        &session,
+        NodeId::from_raw(1),
+        SpaceId(1),
+        Kind::new("member"),
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+    assert!(db.live_ids(SpaceId(1), None, ReadView::Live).is_empty());
+    let cut = db.cut_for_revision(session.id(), revision).unwrap();
+    assert_eq!(
+        db.live_ids(SpaceId(1), None, ReadView::Sealed(&cut)),
+        vec![NodeId::from_raw(1)]
+    );
+}
+
+#[test]
+fn find_by_tag_filters_kind_after_a_kind_or_tag_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let mut tags = TagSet::new();
+    tags.insert(TagId(16), 9);
+    db.assert_claim(&session, member(4, vec![1]).with_tags(tags))
+        .unwrap();
+    db.commit(&session).unwrap();
+    let member_kind = Kind::new("member");
+    let other_kind = Kind::new("other");
+    assert_eq!(
+        db.find_by_tag(SpaceId(1), None, TagId(16), 9, ReadView::Live),
+        vec![NodeId::from_raw(4)]
+    );
+    assert_eq!(
+        db.find_by_tag(SpaceId(1), Some(&member_kind), TagId(16), 9, ReadView::Live),
+        vec![NodeId::from_raw(4)]
+    );
+    assert!(
+        db.find_by_tag(SpaceId(1), Some(&other_kind), TagId(16), 9, ReadView::Live)
+            .is_empty()
+    );
+
+    let mut next = TagSet::new();
+    next.insert(TagId(16), 8);
+    db.assert_claim(
+        &session,
+        Claim::new(
+            NodeId::from_raw(4),
+            RevisionId::ZERO,
+            SpaceId(1),
+            Kind::new("other"),
+        )
+        .with_payload(vec![2])
+        .with_tags(next),
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+    assert!(
+        db.find_by_tag(SpaceId(1), None, TagId(16), 9, ReadView::Live)
+            .is_empty()
+    );
+    assert_eq!(
+        db.find_by_tag(SpaceId(1), None, TagId(16), 8, ReadView::Live),
+        vec![NodeId::from_raw(4)]
+    );
+    assert!(
+        db.find_by_tag(SpaceId(1), Some(&member_kind), TagId(16), 8, ReadView::Live)
+            .is_empty()
+    );
+    assert_eq!(
+        db.find_by_tag(SpaceId(1), Some(&other_kind), TagId(16), 8, ReadView::Live),
+        vec![NodeId::from_raw(4)]
+    );
+}
+
+#[test]
+fn sealed_fetch_latest_and_revision_count_match_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(7, vec![1])).unwrap();
+    db.commit(&session).unwrap();
+    db.assert_claim(&session, member(7, vec![2])).unwrap();
+    db.commit(&session).unwrap();
+    let second = db
+        .fetch_latest(NodeId::from_raw(7), ReadView::Live)
+        .unwrap()
+        .revision();
+    db.assert_claim(&session, member(7, vec![3])).unwrap();
+    db.commit(&session).unwrap();
+    db.tombstone(
+        &session,
+        NodeId::from_raw(7),
+        SpaceId(1),
+        Kind::new("member"),
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+
+    let cut = db.cut_for_revision(session.id(), second).unwrap();
+    let sealed = db
+        .fetch_latest(NodeId::from_raw(7), ReadView::Sealed(&cut))
+        .unwrap();
+    assert_eq!(sealed.payload(), &[2]);
+    assert_eq!(
+        db.revision_count(NodeId::from_raw(7), ReadView::Sealed(&cut), false),
+        2
+    );
+    assert_eq!(
+        db.revision_count(NodeId::from_raw(7), ReadView::Sealed(&cut), true),
+        2
+    );
+    assert_eq!(
+        db.revision_count(NodeId::from_raw(7), ReadView::Live, false),
+        4
+    );
+    assert_eq!(
+        db.revision_count(NodeId::from_raw(7), ReadView::Live, true),
+        0
+    );
+    assert!(
+        db.fetch_latest(NodeId::from_raw(7), ReadView::Live)
+            .is_none()
+    );
+
+    let history: Vec<_> = db
+        .fetch(NodeId::from_raw(7), ReadView::Sealed(&cut))
+        .into_iter()
+        .filter(|claim| !claim.tombstone())
+        .collect();
+    assert_eq!(history.last().unwrap().payload(), sealed.payload());
+    assert_eq!(history.len() as u64, 2);
+}
+
+fn median_ns(mut samples: Vec<u128>) -> u128 {
+    samples.sort();
+    samples[samples.len() / 2]
+}
+
+#[test]
+#[ignore]
+fn f13_scope_and_commit_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, scoped(1, 1, vec![1])).unwrap();
+    db.commit(&session).unwrap();
+
+    let mut live_small = Vec::new();
+    for _ in 0..50 {
+        let started = std::time::Instant::now();
+        let ids = db.live_ids(SpaceId(1), None, ReadView::Live);
+        live_small.push(started.elapsed().as_nanos());
+        assert_eq!(ids, vec![NodeId::from_raw(1)]);
+    }
+
+    for i in 0..2_000u128 {
+        db.assert_claim(&session, scoped(1_000 + i, 2, vec![1]))
+            .unwrap();
+    }
+    db.commit(&session).unwrap();
+    let mut live_large = Vec::new();
+    for _ in 0..50 {
+        let started = std::time::Instant::now();
+        let ids = db.live_ids(SpaceId(1), None, ReadView::Live);
+        live_large.push(started.elapsed().as_nanos());
+        assert_eq!(ids, vec![NodeId::from_raw(1)]);
+    }
+
+    let mut tags = TagSet::new();
+    tags.insert(TagId(16), 9);
+    db.assert_claim(&session, scoped(2, 1, vec![2]).with_tags(tags))
+        .unwrap();
+    db.commit(&session).unwrap();
+    let mut tag_samples = Vec::new();
+    for _ in 0..50 {
+        let started = std::time::Instant::now();
+        let ids = db.find_by_tag(SpaceId(1), None, TagId(16), 9, ReadView::Live);
+        tag_samples.push(started.elapsed().as_nanos());
+        assert_eq!(ids, vec![NodeId::from_raw(2)]);
+    }
+
+    for n in 0..400u16 {
+        db.assert_claim(&session, member(7, n.to_le_bytes().to_vec()))
+            .unwrap();
+        db.commit(&session).unwrap();
+    }
+    let revision = db
+        .fetch_latest(NodeId::from_raw(7), ReadView::Live)
+        .unwrap()
+        .revision();
+    let cut = db.cut_for_revision(session.id(), revision).unwrap();
+    let mut sealed_latest = Vec::new();
+    for _ in 0..50 {
+        let started = std::time::Instant::now();
+        let claim = db
+            .fetch_latest(NodeId::from_raw(7), ReadView::Sealed(&cut))
+            .unwrap();
+        sealed_latest.push(started.elapsed().as_nanos());
+        assert_eq!(claim.payload(), &399u16.to_le_bytes());
+    }
+
+    let mut fresh_puts = Vec::new();
+    for i in 0..40u128 {
+        db.assert_claim(&session, member(10_000 + i, vec![1]))
+            .unwrap();
+        let started = std::time::Instant::now();
+        db.commit(&session).unwrap();
+        fresh_puts.push(started.elapsed().as_nanos());
+    }
+    let mut long_puts = Vec::new();
+    for n in 0..40u16 {
+        db.assert_claim(&session, member(7, n.to_le_bytes().to_vec()))
+            .unwrap();
+        let started = std::time::Instant::now();
+        db.commit(&session).unwrap();
+        long_puts.push(started.elapsed().as_nanos());
+    }
+
+    eprintln!(
+        "live_ids small p50 {} ns; live_ids after 2000 other ids p50 {} ns; find_by_tag p50 {} ns; sealed fetch_latest 400-rev p50 {} ns; fresh put p50 {} ns; 400-rev put p50 {} ns",
+        median_ns(live_small),
+        median_ns(live_large),
+        median_ns(tag_samples),
+        median_ns(sealed_latest),
+        median_ns(fresh_puts),
+        median_ns(long_puts),
     );
 }

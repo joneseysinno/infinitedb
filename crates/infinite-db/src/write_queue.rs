@@ -175,7 +175,11 @@ impl ShardQueue {
     }
 
     pub fn flush_held(&self, token: u64) -> io::Result<()> {
-        self.call(|done| IoCommand::FlushHold { token, done })
+        self.flush_held_sync(token, true)
+    }
+
+    pub fn flush_held_sync(&self, token: u64, sync: bool) -> io::Result<()> {
+        self.call(|done| IoCommand::FlushHold { token, sync, done })
     }
 
     pub fn publish_held(&self, token: u64) -> io::Result<()> {
@@ -254,8 +258,8 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 let _ = done.send(Ok(()));
                 continue;
             }
-            IoCommand::FlushHold { token, done } => {
-                let _ = done.send(state.flush_held(token, &mut file));
+            IoCommand::FlushHold { token, sync, done } => {
+                let _ = done.send(state.flush_held(token, &mut file, sync));
                 continue;
             }
             IoCommand::PublishHold { token, done } => {

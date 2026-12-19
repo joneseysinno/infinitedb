@@ -260,6 +260,7 @@ fn adjacency_from_incidence(edges: &[Edge]) -> BTreeMap<NodeId, Vec<usize>> {
                 space: SpaceId(0),
                 revision: RevisionId::ZERO,
                 session: crate::hlc::SessionId(0),
+                kind: crate::kind::Kind::new(""),
             });
         }
     }

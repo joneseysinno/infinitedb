@@ -4,8 +4,15 @@
 //! length + payload + blake3. Payloads are claim bytes or an intent
 //! checkpoint. Hilbert `WalEntry` values are not stored.
 //!
-//! Replay reads only up to the committed length, so a crash between append
-//! and `sync_group` loses the tail. A checksum mismatch is corruption.
+//! Append encodes into an in-memory batch. `sync_group` writes that batch
+//! once, writes the committed-length header, and fsyncs once. Replay reads
+//! only up to the committed length, so a crash between append and
+//! `sync_group` loses the tail. A checksum mismatch is corruption.
+//!
+//! Creating a new log writes the header without an extra fsync; the first
+//! `sync_group` is the durability barrier. On Windows a write-through
+//! handle made session open and close pay an extra flush, so the WAL uses
+//! one `sync_all` instead.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -43,6 +50,7 @@ pub struct SessionWalWriter {
     file: File,
     committed_len: u64,
     pending_bytes: u64,
+    pending: Vec<u8>,
 }
 
 impl SessionWalWriter {
@@ -54,16 +62,12 @@ impl SessionWalWriter {
     }
 
     fn open_at_path(session: SessionId, path: PathBuf) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        let mut file = options.open(&path)?;
         let committed_len = if path.metadata()?.len() == 0 {
             file.write_all(MAGIC)?;
             file.write_all(&HEADER_LEN.to_le_bytes())?;
-            file.sync_all()?;
             HEADER_LEN
         } else {
             read_header(&mut file, &path)?
@@ -75,6 +79,7 @@ impl SessionWalWriter {
             file,
             committed_len,
             pending_bytes: 0,
+            pending: Vec::new(),
         })
     }
 
@@ -106,36 +111,50 @@ impl SessionWalWriter {
     fn append_payload(&mut self, payload: &[u8]) -> io::Result<usize> {
         let len = payload.len() as u64;
         let checksum = blake3::hash(payload);
-        self.file.write_all(&len.to_le_bytes())?;
-        self.file.write_all(payload)?;
-        self.file.write_all(checksum.as_bytes())?;
+        self.pending.extend_from_slice(&len.to_le_bytes());
+        self.pending.extend_from_slice(payload);
+        self.pending.extend_from_slice(checksum.as_bytes());
         let added = 8 + payload.len() + 32;
         self.pending_bytes = self.pending_bytes.saturating_add(added as u64);
         Ok(added)
     }
 
-    /// Fsync and publish the durable length. Injected failures leave the
-    /// header where the caller last observed it.
+    /// Write the pending batch, publish the durable length, and fsync once.
+    /// Injected failures leave the header where the caller last observed it.
     pub fn sync_group(&mut self) -> io::Result<()> {
         if TEST_FAIL_SESSION_WAL_SYNC_ARMED.load(Ordering::SeqCst)
             && TEST_FAIL_SESSION_WAL_SYNC.swap(false, Ordering::SeqCst)
         {
             return Err(io::Error::other("injected session wal fsync failure"));
         }
+        if !self.pending.is_empty() {
+            self.file.write_all(&self.pending)?;
+            self.pending.clear();
+        }
         self.committed_len = self.committed_len.saturating_add(self.pending_bytes);
         self.pending_bytes = 0;
+        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        self.file.write_all(&self.committed_len.to_le_bytes())?;
         self.file.sync_all()?;
-        self.write_committed_len_header()
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
     }
 
     /// Drop an uncommitted tail and publish `len` as the durable boundary.
     pub fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+        self.pending.clear();
         self.file.set_len(len)?;
         self.committed_len = len;
         self.pending_bytes = 0;
         self.write_committed_len_header()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
+    }
+
+    /// Drop bytes past the last successful sync. Committed frames stay.
+    pub fn truncate_uncommitted(&mut self) -> io::Result<()> {
+        let len = self.committed_len;
+        self.truncate_to(len)
     }
 
     fn write_committed_len_header(&mut self) -> io::Result<()> {
@@ -252,7 +271,7 @@ fn read_frames_up_to(file: &mut File, end_offset: u64) -> io::Result<Vec<Session
 }
 
 fn encode_intent(checkpoint: &IntentCheckpoint) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 32 + 1 + 4);
+    let mut out = Vec::with_capacity(1 + 32 + 1 + 4 + 8);
     out.push(TAG_INTENT);
     out.extend_from_slice(&checkpoint.first_revision.stamp().pack().to_le_bytes());
     out.extend_from_slice(&checkpoint.last_revision.stamp().pack().to_le_bytes());
@@ -265,6 +284,7 @@ fn encode_intent(checkpoint: &IntentCheckpoint) -> Vec<u8> {
             out.extend_from_slice(&id.to_le_bytes());
         }
     }
+    out.extend_from_slice(&checkpoint.commit_seq.to_le_bytes());
     out
 }
 
@@ -299,10 +319,10 @@ fn decode_intent(bytes: &[u8]) -> io::Result<SessionWalFrame> {
     let last = RevisionId::from_stamp(HlcStamp::unpack(u128::from_le_bytes(
         bytes[16..32].try_into().unwrap(),
     )));
-    let kind = match bytes[32] {
-        1 => IntentOperationKind::General,
-        2 => IntentOperationKind::Insert,
-        3 => IntentOperationKind::HypergraphWrite,
+    let (kind, rest) = match bytes[32] {
+        1 => (IntentOperationKind::General, &bytes[33..]),
+        2 => (IntentOperationKind::Insert, &bytes[33..]),
+        3 => (IntentOperationKind::HypergraphWrite, &bytes[33..]),
         4 => {
             if bytes.len() < 37 {
                 return Err(io::Error::new(
@@ -310,7 +330,10 @@ fn decode_intent(bytes: &[u8]) -> io::Result<SessionWalFrame> {
                     "truncated custom intent kind",
                 ));
             }
-            IntentOperationKind::Custom(u32::from_le_bytes(bytes[33..37].try_into().unwrap()))
+            (
+                IntentOperationKind::Custom(u32::from_le_bytes(bytes[33..37].try_into().unwrap())),
+                &bytes[37..],
+            )
         }
         other => {
             return Err(io::Error::new(
@@ -319,9 +342,14 @@ fn decode_intent(bytes: &[u8]) -> io::Result<SessionWalFrame> {
             ));
         }
     };
-    Ok(SessionWalFrame::Intent(IntentCheckpoint::new(
-        first, last, kind,
-    )))
+    let commit_seq = if rest.len() >= 8 {
+        u64::from_le_bytes(rest[..8].try_into().unwrap())
+    } else {
+        0
+    };
+    Ok(SessionWalFrame::Intent(
+        IntentCheckpoint::new(first, last, kind).with_commit_seq(commit_seq),
+    ))
 }
 
 #[cfg(test)]
@@ -404,7 +432,8 @@ mod tests {
             RevisionId::legacy(1),
             RevisionId::legacy(2),
             IntentOperationKind::Insert,
-        );
+        )
+        .with_commit_seq(9);
         wal.append_intent(&checkpoint).unwrap();
         wal.sync_group().unwrap();
         let frames = SessionWalReader::open(dir.path(), sid)

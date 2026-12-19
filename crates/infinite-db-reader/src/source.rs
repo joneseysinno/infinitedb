@@ -186,7 +186,7 @@ impl EndScopeSource {
         let view = ReadView::Sealed(&self.cut);
         let mut edge_ids = std::collections::BTreeSet::new();
         for id in &ids {
-            for (edge, _) in db.incident(*id, None, view)? {
+            for (edge, _) in db.incident(*id, None, None, view)? {
                 edge_ids.insert(edge);
             }
         }

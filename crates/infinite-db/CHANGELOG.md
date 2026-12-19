@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.2
+
+Embedded `commit` fsyncs the session WAL once (feedback F-11, D-050-23).
+Claim frames are buffered and written as one batch. Shard tails,
+`commits.bin`, and `.retire` markers are fsynced at a checkpoint every 64
+commits, and on seal, compact, and drop. Recovery rebuilds a lagging
+`commits.bin` from the WAL. `incident` takes `kind: Option<&Kind>` and
+reads a `(node, kind)` map (feedback F-12, D-050-24).
+`live_ids`, `find_by_tag`, `query`, and sealed `fetch_latest` /
+`revision_count` cost the scope or the id (feedback F-13, D-050-22).
+Each shard view keeps live ids per scope, every id written in a scope,
+and a per-id revision list. The tag key is `(scope, TagId, value)`.
+
+### Breaking
+
+- `InfiniteDb::incident` and `Database::incident` take `kind: Option<&Kind>`.
+  Pass `None` for the previous unfiltered lookup.
+
+Replication is not in this release. The two sync rows move to 0.5.3
+(`docs/SYNC_0_5_3_LEDGER.md`).
+
 ## 0.5.1
 
 A commit is visible all at once (D-050-21) and visible to every read when
@@ -27,8 +48,8 @@ its `.retire` marker. Open garbage-collects leftover session files and
 leaves quarantined logs in place. `Required` replication still needs an
 explicit replication mark before a log may be deleted.
 
-Replication is not in this release. The two sync rows move to 0.5.2
-(`docs/SYNC_0_5_2_LEDGER.md`).
+Replication is not in this release. The two sync rows later moved to 0.5.3
+(`docs/SYNC_0_5_3_LEDGER.md`).
 
 ## 0.5.0
 
@@ -63,5 +84,5 @@ D-050-18.
   directories.
 - **Removed from storage.** The place forest, flow vectors, density, universe
   graph, and sync. Reader rows are listed in `docs/READERS_LEDGER.md`. The two
-  sync rows are listed in `docs/SYNC_0_5_2_LEDGER.md`. Hilbert order lives only
+  sync rows are listed in `docs/SYNC_0_5_3_LEDGER.md`. Hilbert order lives only
   in `infinite-db-vkey` as `Order::Hilbert` and affects block order, not answers.

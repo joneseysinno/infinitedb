@@ -1,17 +1,18 @@
 //! Durable commit log.
 //!
-//! Session WALs truncate after commit (D-050-20), so the version vector of a
-//! past commit cannot be rebuilt from claims alone. Each successful commit
-//! appends `(session, first, last, delta)`. The delta is the sessions whose
-//! ceiling moved since the previous commit, so the file grows with the number
-//! of commits, not with commits times sessions. As-of reads replay deltas up
-//! to that commit and recover the full vector.
+//! Each successful commit appends `(session, first, last, delta)`. The delta
+//! is the sessions whose ceiling moved since the previous commit, so the file
+//! grows with the number of commits, not with commits times sessions. As-of
+//! reads replay deltas up to that commit and recover the full vector.
+//!
+//! Embedded commits append without fsync; a checkpoint fsyncs the file, and
+//! recovery rebuilds a lagging log from session WALs (D-050-23).
 //!
 //! One I/O thread owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -39,8 +40,10 @@ struct Stored {
 }
 
 enum Cmd {
-    Append(CommitRecord, mpsc::Sender<io::Result<()>>),
+    Append(CommitRecord, bool, mpsc::Sender<io::Result<()>>),
+    Sync(mpsc::Sender<io::Result<()>>),
     Find(SessionId, RevisionId, mpsc::Sender<Option<CommitRecord>>),
+    Records(mpsc::Sender<Vec<CommitRecord>>),
     Shutdown,
 }
 
@@ -70,11 +73,29 @@ impl CommitLog {
     }
 
     pub fn append(&self, record: CommitRecord) -> io::Result<()> {
+        self.append_sync(record, true)
+    }
+
+    pub fn append_sync(&self, record: CommitRecord, sync: bool) -> io::Result<()> {
         let (done_tx, done_rx) = mpsc::channel();
         self.tx
-            .send(Cmd::Append(record, done_tx))
+            .send(Cmd::Append(record, sync, done_tx))
             .map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.tx.send(Cmd::Sync(done_tx)).map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())?
+    }
+
+    pub fn records(&self) -> Vec<CommitRecord> {
+        let (done_tx, done_rx) = mpsc::channel();
+        if self.tx.send(Cmd::Records(done_tx)).is_err() {
+            return Vec::new();
+        }
+        done_rx.recv().unwrap_or_default()
     }
 
     pub fn find(&self, session: SessionId, revision: RevisionId) -> Option<CommitRecord> {
@@ -95,12 +116,16 @@ impl Drop for CommitLog {
 
 fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
     let mut current = replay(&records, records.len());
+    let mut file = open_log(&path).ok();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
-            Cmd::Append(record, done) => {
+            Cmd::Append(record, sync, done) => {
                 let delta = delta_from(&current, &record.vector);
-                let result = append_record(&path, &record, &delta);
+                let result = match file.as_mut() {
+                    Some(file) => append_record(file, &path, &record, &delta, sync),
+                    None => Err(broken()),
+                };
                 if result.is_ok() {
                     apply_delta(&mut current, &delta);
                     records.push(Stored {
@@ -112,12 +137,83 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
                 }
                 let _ = done.send(result);
             }
+            Cmd::Sync(done) => {
+                let result = match file.as_mut() {
+                    Some(file) => file.sync_all(),
+                    None => Err(broken()),
+                };
+                let _ = done.send(result);
+            }
             Cmd::Find(session, revision, done) => {
                 let found = find_record(&records, session, revision);
                 let _ = done.send(found);
             }
+            Cmd::Records(done) => {
+                let out = (0..records.len())
+                    .map(|index| {
+                        let stored = &records[index];
+                        CommitRecord {
+                            session: stored.session,
+                            first: stored.first,
+                            last: stored.last,
+                            vector: VersionVector(replay(&records, index + 1)),
+                        }
+                    })
+                    .collect();
+                let _ = done.send(out);
+            }
         }
     }
+}
+
+fn open_log(path: &Path) -> io::Result<File> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)?;
+    if file.metadata()?.len() == 0 {
+        file.write_all(MAGIC)?;
+        file.sync_all()?;
+    }
+    Ok(file)
+}
+
+/// Replace `meta/commits.bin` with `records`. Recovery uses this after
+/// rebuilding a lagging log from session WALs.
+pub fn rewrite(root: &Path, records: &[CommitRecord]) -> io::Result<()> {
+    let dir = root.join("meta");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("commits.bin");
+    let mut bytes = Vec::from(MAGIC.as_slice());
+    let mut current = BTreeMap::new();
+    for record in records {
+        let delta = delta_from(&current, &record.vector);
+        write_record(&mut bytes, record, &delta);
+        apply_delta(&mut current, &delta);
+    }
+    fs::write(&path, bytes)?;
+    let file = OpenOptions::new().write(true).open(&path)?;
+    file.sync_all()
+}
+
+pub fn load(root: &Path) -> io::Result<Vec<CommitRecord>> {
+    let path = root.join("meta").join("commits.bin");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let stored = read_records(&path)?;
+    Ok((0..stored.len())
+        .map(|index| {
+            let record = &stored[index];
+            CommitRecord {
+                session: record.session,
+                first: record.first,
+                last: record.last,
+                vector: VersionVector(replay(&stored, index + 1)),
+            }
+        })
+        .collect())
 }
 
 fn find_record(
@@ -162,22 +258,23 @@ fn delta_from(
 }
 
 fn append_record(
+    file: &mut File,
     path: &Path,
     record: &CommitRecord,
     delta: &[(SessionId, RevisionId)],
+    sync: bool,
 ) -> io::Result<()> {
     let mut bytes = Vec::new();
-    if !path.exists() || fs::metadata(path)?.len() == 0 {
+    if file.metadata()?.len() == 0 {
         bytes.extend_from_slice(MAGIC);
     }
     write_record(&mut bytes, record, delta);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(path)?;
     file.write_all(&bytes)?;
-    file.sync_all()
+    if sync {
+        file.sync_all()?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 fn broken() -> io::Error {

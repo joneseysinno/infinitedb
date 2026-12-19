@@ -11,18 +11,40 @@ use arc_swap::ArcSwap;
 
 use crate::block::SealedBlock;
 use crate::claim::Claim;
+use crate::hlc::SessionId;
 use crate::id_index::IdIndex;
-use crate::ids::{NodeId, SpaceId};
+use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::Kind;
 use crate::tags::TagId;
 
-/// Latest-live tag key. Kind is stored so a scoped lookup can filter.
+/// Latest-live tag key. Kind is a filter after lookup (D-050-22).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TagIndexKey {
     pub scope: SpaceId,
-    pub kind: Kind,
     pub tag: TagId,
     pub value: u64,
+}
+
+/// One stored revision without its payload. Sealed latest reads walk this list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionMeta {
+    pub revision: RevisionId,
+    pub session: SessionId,
+    pub tombstone: bool,
+    pub scope: SpaceId,
+    pub kind: Kind,
+}
+
+impl RevisionMeta {
+    fn from_claim(claim: &Claim) -> Self {
+        Self {
+            revision: claim.revision(),
+            session: claim.session(),
+            tombstone: claim.tombstone(),
+            scope: claim.scope(),
+            kind: claim.kind().clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -39,8 +61,14 @@ pub struct ShardView {
     pub since_tombstone: Arc<HashMap<NodeId, u64>>,
     /// Every stored revision of each id, including tombstones.
     pub revision_total: Arc<HashMap<NodeId, u64>>,
-    /// Latest-live `(scope, kind, TagId, value) → ids`.
+    /// Latest-live `(scope, TagId, value) → ids`.
     pub tags: Arc<HashMap<TagIndexKey, HashSet<NodeId>>>,
+    /// Live ids whose latest revision is in that scope.
+    pub live_by_scope: Arc<HashMap<SpaceId, HashSet<NodeId>>>,
+    /// Every id that has ever been written in that scope.
+    pub ids_by_scope: Arc<HashMap<SpaceId, HashSet<NodeId>>>,
+    /// Sorted revision metadata for each id.
+    pub revisions: Arc<HashMap<NodeId, Vec<RevisionMeta>>>,
 }
 
 impl ShardView {
@@ -54,6 +82,9 @@ impl ShardView {
             since_tombstone: Arc::new(HashMap::new()),
             revision_total: Arc::new(HashMap::new()),
             tags: Arc::new(HashMap::new()),
+            live_by_scope: Arc::new(HashMap::new()),
+            ids_by_scope: Arc::new(HashMap::new()),
+            revisions: Arc::new(HashMap::new()),
         }
     }
 
@@ -130,6 +161,9 @@ impl ShardViewHandle {
             since_tombstone: Arc::new(derived.since_tombstone),
             revision_total: Arc::new(derived.revision_total),
             tags: Arc::new(derived.tags),
+            live_by_scope: Arc::new(derived.live_by_scope),
+            ids_by_scope: Arc::new(derived.ids_by_scope),
+            revisions: Arc::new(derived.revisions),
         };
         self.view.store(Arc::new(view));
     }
@@ -175,8 +209,11 @@ impl ShardViewHandle {
             since_tombstone: Arc::clone(&prev.since_tombstone),
             revision_total: Arc::clone(&prev.revision_total),
             tags: Arc::clone(&prev.tags),
+            live_by_scope: Arc::clone(&prev.live_by_scope),
+            ids_by_scope: Arc::clone(&prev.ids_by_scope),
+            revisions: Arc::clone(&prev.revisions),
         };
-        refresh_ids(&mut next, &prev, segment.as_ref());
+        refresh_ids(&mut next, segment.as_ref());
         self.view.store(Arc::new(next));
     }
 }
@@ -223,11 +260,54 @@ pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
     out
 }
 
+/// One revision of `id`, without cloning the rest of its history.
+pub fn claim_at(view: &ShardView, id: NodeId, revision: RevisionId) -> Option<Claim> {
+    for block_id in view.index.blocks_for(id) {
+        if let Some(block) = view.blocks.iter().find(|block| block.id == *block_id) {
+            if let Some(claim) = block
+                .claims
+                .iter()
+                .find(|claim| claim.id() == id && claim.revision() == revision)
+            {
+                return Some(claim.clone());
+            }
+        }
+    }
+    for (segment, ids) in view.segments.iter().zip(view.tail_ids.iter()) {
+        if let Some(offsets) = ids.get(&id) {
+            for offset in offsets {
+                if let Some(claim) = segment.get(*offset as usize) {
+                    if claim.revision() == revision {
+                        return Some(claim.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Latest revision of `id` admitted by `admits`.
+pub fn latest_admitted_meta(
+    view: &ShardView,
+    id: NodeId,
+    admits: impl Fn(SessionId, RevisionId) -> bool,
+) -> Option<&RevisionMeta> {
+    view.revisions
+        .get(&id)?
+        .iter()
+        .rev()
+        .find(|meta| admits(meta.session, meta.revision))
+}
+
 struct DerivedMaps {
     latest: HashMap<NodeId, Claim>,
     since_tombstone: HashMap<NodeId, u64>,
     revision_total: HashMap<NodeId, u64>,
     tags: HashMap<TagIndexKey, HashSet<NodeId>>,
+    live_by_scope: HashMap<SpaceId, HashSet<NodeId>>,
+    ids_by_scope: HashMap<SpaceId, HashSet<NodeId>>,
+    revisions: HashMap<NodeId, Vec<RevisionMeta>>,
 }
 
 fn derive_maps(claims: &[Claim]) -> DerivedMaps {
@@ -235,81 +315,117 @@ fn derive_maps(claims: &[Claim]) -> DerivedMaps {
     for claim in claims {
         by_id.entry(claim.id()).or_default().push(claim.clone());
     }
-    let mut latest = HashMap::new();
-    let mut since_tombstone = HashMap::new();
-    let mut revision_total = HashMap::new();
-    let mut tags = HashMap::new();
+    let mut maps = DerivedMaps {
+        latest: HashMap::new(),
+        since_tombstone: HashMap::new(),
+        revision_total: HashMap::new(),
+        tags: HashMap::new(),
+        live_by_scope: HashMap::new(),
+        ids_by_scope: HashMap::new(),
+        revisions: HashMap::new(),
+    };
     for (id, mut history) in by_id {
         history.sort_by_key(Claim::revision);
-        apply_history(
-            id,
-            &history,
-            &mut latest,
-            &mut since_tombstone,
-            &mut revision_total,
-            &mut tags,
-        );
+        apply_history(id, &history, &mut maps);
     }
-    DerivedMaps {
-        latest,
-        since_tombstone,
-        revision_total,
-        tags,
-    }
+    maps
 }
 
-fn refresh_ids(next: &mut ShardView, prev: &ShardView, added: &[Claim]) {
+fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
     let mut ids: HashSet<NodeId> = HashSet::new();
     for claim in added {
         ids.insert(claim.id());
     }
-    let mut latest = (*next.latest).clone();
-    let mut since_tombstone = (*next.since_tombstone).clone();
-    let mut revision_total = (*next.revision_total).clone();
-    let mut tags = (*next.tags).clone();
+    let mut maps = DerivedMaps {
+        latest: (*next.latest).clone(),
+        since_tombstone: (*next.since_tombstone).clone(),
+        revision_total: (*next.revision_total).clone(),
+        tags: (*next.tags).clone(),
+        live_by_scope: (*next.live_by_scope).clone(),
+        ids_by_scope: (*next.ids_by_scope).clone(),
+        revisions: (*next.revisions).clone(),
+    };
     for id in ids {
-        if let Some(old) = latest.get(&id) {
-            unindex_tags(&mut tags, old);
+        if let Some(old) = maps.latest.get(&id).cloned() {
+            unindex_latest(&mut maps, &old);
         }
-        let mut history = claims_for(prev, id);
-        history.extend(added.iter().filter(|claim| claim.id() == id).cloned());
-        history.sort_by_key(Claim::revision);
-        apply_history(
-            id,
-            &history,
-            &mut latest,
-            &mut since_tombstone,
-            &mut revision_total,
-            &mut tags,
-        );
+        let mut history_meta = maps.revisions.get(&id).cloned().unwrap_or_default();
+        let mut latest_claim = maps.latest.get(&id).cloned();
+        for claim in added.iter().filter(|claim| claim.id() == id) {
+            history_meta.push(RevisionMeta::from_claim(claim));
+            maps.ids_by_scope
+                .entry(claim.scope())
+                .or_default()
+                .insert(id);
+            if latest_claim
+                .as_ref()
+                .is_none_or(|current| claim.revision() >= current.revision())
+            {
+                latest_claim = Some(claim.clone());
+            }
+        }
+        history_meta.sort_by_key(|meta| meta.revision);
+        apply_meta(id, &history_meta, latest_claim, &mut maps);
     }
-    next.latest = Arc::new(latest);
-    next.since_tombstone = Arc::new(since_tombstone);
-    next.revision_total = Arc::new(revision_total);
-    next.tags = Arc::new(tags);
+    next.latest = Arc::new(maps.latest);
+    next.since_tombstone = Arc::new(maps.since_tombstone);
+    next.revision_total = Arc::new(maps.revision_total);
+    next.tags = Arc::new(maps.tags);
+    next.live_by_scope = Arc::new(maps.live_by_scope);
+    next.ids_by_scope = Arc::new(maps.ids_by_scope);
+    next.revisions = Arc::new(maps.revisions);
 }
 
-fn apply_history(
-    id: NodeId,
-    history: &[Claim],
-    latest: &mut HashMap<NodeId, Claim>,
-    since_tombstone: &mut HashMap<NodeId, u64>,
-    revision_total: &mut HashMap<NodeId, u64>,
-    tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>,
-) {
-    revision_total.insert(id, history.len() as u64);
-    let mut count = 0u64;
+fn apply_history(id: NodeId, history: &[Claim], maps: &mut DerivedMaps) {
     for claim in history {
-        if claim.tombstone() {
+        maps.ids_by_scope
+            .entry(claim.scope())
+            .or_default()
+            .insert(id);
+    }
+    let metas: Vec<RevisionMeta> = history.iter().map(RevisionMeta::from_claim).collect();
+    apply_meta(id, &metas, history.last().cloned(), maps);
+}
+
+fn apply_meta(
+    id: NodeId,
+    history: &[RevisionMeta],
+    latest_claim: Option<Claim>,
+    maps: &mut DerivedMaps,
+) {
+    maps.revision_total.insert(id, history.len() as u64);
+    let mut count = 0u64;
+    for meta in history {
+        if meta.tombstone {
             count = 0;
         } else {
             count = count.saturating_add(1);
         }
     }
-    since_tombstone.insert(id, count);
-    if let Some(claim) = history.last() {
-        latest.insert(id, claim.clone());
-        index_tags(tags, claim);
+    maps.since_tombstone.insert(id, count);
+    maps.revisions.insert(id, history.to_vec());
+    if let Some(claim) = latest_claim {
+        if !claim.tombstone() {
+            maps.live_by_scope
+                .entry(claim.scope())
+                .or_default()
+                .insert(id);
+            index_tags(&mut maps.tags, &claim);
+        }
+        maps.latest.insert(id, claim);
+    }
+}
+
+fn unindex_latest(maps: &mut DerivedMaps, claim: &Claim) {
+    if claim.tombstone() {
+        return;
+    }
+    unindex_tags(&mut maps.tags, claim);
+    if let Some(ids) = maps.live_by_scope.get_mut(&claim.scope()) {
+        ids.remove(&claim.id());
+        if ids.is_empty() {
+            maps.live_by_scope.remove(&claim.scope());
+        }
     }
 }
 
@@ -320,7 +436,6 @@ fn index_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
     for (tag, value) in claim.tags().iter() {
         tags.entry(TagIndexKey {
             scope: claim.scope(),
-            kind: claim.kind().clone(),
             tag,
             value,
         })
@@ -336,7 +451,6 @@ fn unindex_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim)
     for (tag, value) in claim.tags().iter() {
         let key = TagIndexKey {
             scope: claim.scope(),
-            kind: claim.kind().clone(),
             tag,
             value,
         };
@@ -355,6 +469,7 @@ mod tests {
     use crate::ids::{RevisionId, SpaceId};
     use crate::kind::Kind;
     use crate::live_tail::LiveTail;
+    use crate::tags::{TagId, TagSet};
 
     fn claim(id: u128, seq: u64) -> Claim {
         Claim::new(
@@ -425,6 +540,76 @@ mod tests {
             view.tail_len()
         );
         assert_scan(&view, &all);
+    }
+
+    #[test]
+    fn scope_maps_follow_tombstone_move_and_tag_rewrite() {
+        let handle = ShardViewHandle::new();
+        let mut tags = TagSet::new();
+        tags.insert(TagId(16), 9);
+        handle.append_segment(vec![claim(1, 1).with_tags(tags)]);
+        let view = handle.load();
+        assert!(view.live_by_scope[&SpaceId(1)].contains(&NodeId::from_raw(1)));
+        assert!(view.tags.contains_key(&TagIndexKey {
+            scope: SpaceId(1),
+            tag: TagId(16),
+            value: 9,
+        }));
+
+        handle.append_segment(vec![
+            Claim::new(
+                NodeId::from_raw(1),
+                RevisionId::legacy(2),
+                SpaceId(2),
+                Kind::new("member"),
+            )
+            .with_tags({
+                let mut next = TagSet::new();
+                next.insert(TagId(16), 8);
+                next
+            }),
+        ]);
+        let view = handle.load();
+        assert!(
+            view.live_by_scope
+                .get(&SpaceId(1))
+                .is_none_or(|ids| !ids.contains(&NodeId::from_raw(1)))
+        );
+        assert!(view.live_by_scope[&SpaceId(2)].contains(&NodeId::from_raw(1)));
+        assert!(view.ids_by_scope[&SpaceId(1)].contains(&NodeId::from_raw(1)));
+        assert!(view.tags.contains_key(&TagIndexKey {
+            scope: SpaceId(2),
+            tag: TagId(16),
+            value: 8,
+        }));
+        assert!(!view.tags.contains_key(&TagIndexKey {
+            scope: SpaceId(1),
+            tag: TagId(16),
+            value: 9,
+        }));
+
+        handle.append_segment(vec![
+            Claim::new(
+                NodeId::from_raw(1),
+                RevisionId::legacy(3),
+                SpaceId(2),
+                Kind::new("member"),
+            )
+            .with_tombstone(true),
+        ]);
+        let view = handle.load();
+        assert!(
+            view.live_by_scope
+                .get(&SpaceId(2))
+                .is_none_or(|ids| !ids.contains(&NodeId::from_raw(1)))
+        );
+        assert_eq!(view.revisions[&NodeId::from_raw(1)].len(), 3);
+        assert_eq!(
+            claim_at(&view, NodeId::from_raw(1), RevisionId::legacy(2))
+                .unwrap()
+                .scope(),
+            SpaceId(2)
+        );
     }
 
     fn assert_scan(view: &ShardView, all: &[Claim]) {

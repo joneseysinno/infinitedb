@@ -85,6 +85,7 @@ pub fn seal_vector(
         if lagging.is_empty() {
             let remaining = deadline.saturating_sub(started.elapsed());
             db.indexes.wait_caught_up_for(remaining)?;
+            db.checkpoint()?;
             return Ok(SealedCut {
                 vector: wanted.clone(),
                 ceiling: None,
@@ -135,9 +136,13 @@ impl Database {
     }
 
     pub fn query_cut_scope(&self, cut: &SealedCut, scope: SpaceId) -> Vec<Claim> {
-        self.query_cut(cut)
-            .into_iter()
-            .filter(|claim| claim.scope() == scope)
-            .collect()
+        let mut claims = Vec::new();
+        for id in self.live_ids(scope, None, crate::sealed_cut::ReadView::Sealed(cut)) {
+            if let Some(claim) = self.fetch_latest(id, crate::sealed_cut::ReadView::Sealed(cut)) {
+                claims.push(claim);
+            }
+        }
+        claims.sort_by_key(|claim| (claim.id(), claim.revision()));
+        claims
     }
 }

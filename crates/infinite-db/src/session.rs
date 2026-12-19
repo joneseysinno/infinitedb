@@ -259,7 +259,7 @@ struct SessionInner {
     id: SessionId,
     watermark: Arc<RevisionWatermark>,
     clock: Option<Mutex<HlcClock>>,
-    writer: Mutex<Option<SessionWalWriter>>,
+    writer: Arc<Mutex<Option<SessionWalWriter>>>,
     retirement: Arc<Mutex<SessionWalRetirement>>,
     pending: Mutex<PendingIntentState>,
     store: Arc<SessionWalStore>,
@@ -273,15 +273,23 @@ impl SessionInner {
     }
 
     fn truncate_committed_wal(&self) -> std::io::Result<()> {
-        let mut writer = unwrap_lock(&self.writer);
+        let mut writer = unwrap_lock(self.writer.as_ref());
         let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
         writer.truncate_to(HEADER_LEN)
     }
 
+    fn truncate_uncommitted_wal(&self) -> std::io::Result<()> {
+        let mut writer = unwrap_lock(self.writer.as_ref());
+        let Some(writer) = writer.as_mut() else {
+            return Ok(());
+        };
+        writer.truncate_uncommitted()
+    }
+
     fn drop_writer(&self) {
-        unwrap_lock(&self.writer).take();
+        unwrap_lock(self.writer.as_ref()).take();
     }
 
     /// Close the WAL handle and delete finished log files.
@@ -341,19 +349,19 @@ impl WriteSession {
         let id = watermarks.mint_session_id()?;
         let writer = SessionWalWriter::open(store.root(), id)?;
         store.mark_live(id);
-        Ok(Self {
-            inner: Arc::new(SessionInner {
-                id,
-                watermark: watermarks.watermark_for(id),
-                clock: Some(Mutex::new(HlcClock::new(id))),
-                writer: Mutex::new(Some(writer)),
-                retirement: store.retirement_handle(id),
-                pending: Mutex::new(PendingIntentState::default()),
-                store,
-                handles: AtomicUsize::new(1),
-                finished: AtomicBool::new(false),
-            }),
-        })
+        let inner = Arc::new(SessionInner {
+            id,
+            watermark: watermarks.watermark_for(id),
+            clock: Some(Mutex::new(HlcClock::new(id))),
+            writer: Arc::new(Mutex::new(Some(writer))),
+            retirement: store.retirement_handle(id),
+            pending: Mutex::new(PendingIntentState::default()),
+            store: Arc::clone(&store),
+            handles: AtomicUsize::new(1),
+            finished: AtomicBool::new(false),
+        });
+        store.register_writer(id, Arc::downgrade(&inner.writer));
+        Ok(Self { inner })
     }
 
     /// Hydrate the clock so the next stamp is past `observed`.
@@ -368,7 +376,7 @@ impl WriteSession {
     }
 
     pub fn uses_session_wal(&self) -> bool {
-        unwrap_lock(&self.inner.writer).is_some() && self.inner.id.0 != GLOBAL_SESSION
+        unwrap_lock(self.inner.writer.as_ref()).is_some() && self.inner.id.0 != GLOBAL_SESSION
     }
 
     pub fn has_pending_intent(&self) -> bool {
@@ -417,7 +425,7 @@ impl WriteSession {
         for claim in &pending {
             self.retire_failed(claim.revision(), "discarded");
         }
-        self.truncate_committed_wal()?;
+        self.truncate_uncommitted_wal()?;
         Ok(())
     }
 
@@ -456,7 +464,7 @@ impl WriteSession {
     }
 
     pub(crate) fn append_wal(&self, claim: &Claim) -> std::io::Result<()> {
-        let mut writer = unwrap_lock(&self.inner.writer);
+        let mut writer = unwrap_lock(self.inner.writer.as_ref());
         let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
@@ -465,7 +473,7 @@ impl WriteSession {
     }
 
     pub(crate) fn append_intent(&self, checkpoint: &IntentCheckpoint) -> std::io::Result<()> {
-        let mut writer = unwrap_lock(&self.inner.writer);
+        let mut writer = unwrap_lock(self.inner.writer.as_ref());
         let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
@@ -474,7 +482,7 @@ impl WriteSession {
     }
 
     pub(crate) fn sync_wal(&self) -> std::io::Result<()> {
-        let mut writer = unwrap_lock(&self.inner.writer);
+        let mut writer = unwrap_lock(self.inner.writer.as_ref());
         let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
@@ -483,6 +491,25 @@ impl WriteSession {
 
     pub(crate) fn truncate_committed_wal(&self) -> std::io::Result<()> {
         self.inner.truncate_committed_wal()
+    }
+
+    pub(crate) fn truncate_uncommitted_wal(&self) -> std::io::Result<()> {
+        self.inner.truncate_uncommitted_wal()
+    }
+
+    pub(crate) fn take_pending(&self) -> Result<(IntentCheckpoint, Vec<Claim>), String> {
+        let mut pending = unwrap_lock(&self.inner.pending);
+        let checkpoint = pending.build_checkpoint()?;
+        if pending.buffered.is_empty() {
+            return Err("no pending session intent to commit".into());
+        }
+        let buffered = std::mem::take(&mut pending.buffered);
+        pending.first = None;
+        pending.last = None;
+        pending.kind = None;
+        pending.wal_synced = false;
+        pending.durability_medium = None;
+        Ok((checkpoint, buffered))
     }
 
     pub(crate) fn note(&self, claim: Claim, kind: IntentOperationKind) {
@@ -526,7 +553,11 @@ impl WriteSession {
         if rev > record.highest {
             record.highest = rev;
         }
-        self.inner.store.persist(self.inner.id, &record)
+        if self.inner.store.defer_persist() {
+            Ok(())
+        } else {
+            self.inner.store.persist(self.inner.id, &record)
+        }
     }
 }
 

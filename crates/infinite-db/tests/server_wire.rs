@@ -55,6 +55,7 @@ fn samples() -> Vec<Request> {
         Request::Incident {
             node: NodeId::from_raw(1),
             polarity: Some(Polarity::Tail),
+            kind: None,
         },
         Request::ChartCell {
             container: NodeId::from_raw(1),
@@ -270,6 +271,7 @@ fn the_live_requests_run_and_the_feed_has_no_gaps() {
             Request::Incident {
                 node: NodeId::from_raw(1),
                 polarity: None,
+                kind: None,
             },
         ),
         Response::Ids(_)

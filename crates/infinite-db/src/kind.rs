@@ -7,7 +7,7 @@
 use std::fmt;
 
 /// Open relationship or record kind. Storage interprets only the reserved ones.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Kind(String);
 
 impl Kind {

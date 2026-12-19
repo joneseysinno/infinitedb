@@ -25,6 +25,7 @@ pub enum IoCommand {
     /// Write a held batch to the tail without publishing the view.
     FlushHold {
         token: u64,
+        sync: bool,
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
     /// Publish a previously held batch to readers.

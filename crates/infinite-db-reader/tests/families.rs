@@ -133,7 +133,9 @@ fn incidence_matches_the_core_index() {
     profile.edge = Selector::True;
     profile.binary_only = false;
     let graph = ClaimGraph::from_claims(&claims, &profile);
-    let from_core = db.incident(id(2), None, ReadView::Sealed(&cut)).unwrap();
+    let from_core = db
+        .incident(id(2), None, None, ReadView::Sealed(&cut))
+        .unwrap();
     let core_ids: BTreeSet<NodeId> = from_core.into_iter().map(|(edge, _)| edge).collect();
     let reader_ids: BTreeSet<NodeId> = graph.incident_edges(id(2)).iter().copied().collect();
     assert_eq!(reader_ids, core_ids);

@@ -94,7 +94,7 @@ fn answer_bytes(db: &Database) -> Vec<u8> {
         out.extend_from_slice(&encode_claim(&claim));
     }
     for node in 1..=64 {
-        for (id, polarity) in db.incident(NodeId::from_raw(node), None) {
+        for (id, polarity) in db.incident(NodeId::from_raw(node), None, None) {
             out.extend_from_slice(&id.raw().to_le_bytes());
             out.push(match polarity {
                 Polarity::Tail => 1,

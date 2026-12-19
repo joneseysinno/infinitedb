@@ -69,7 +69,7 @@ fn answers(db: &Database, cut: &SealedCut) -> Vec<u8> {
     nodes.sort();
     nodes.dedup();
     for node in nodes {
-        for (id, polarity) in db.incident(node, None) {
+        for (id, polarity) in db.incident(node, None, None) {
             out.extend_from_slice(&node.raw().to_le_bytes());
             out.extend_from_slice(&id.raw().to_le_bytes());
             out.push(match polarity {

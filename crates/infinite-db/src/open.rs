@@ -3,9 +3,10 @@
 //! Per session, committed frames replay in WAL order. A run closed by an
 //! intent checkpoint is admitted. A durable tail with no checkpoint is an
 //! interrupted intent: it is not admitted, and one error claim records
-//! `InterruptedSessionIntent`. A corrupt file is quarantined and does not
-//! block the rest of open. Checksums and the committed-length header are the
-//! same gates as 0.4.1.
+//! `InterruptedSessionIntent`. Missing shard claims and a lagging
+//! `commits.bin` are written from the WAL before those logs are truncated.
+//! A corrupt file is quarantined and does not block the rest of open.
+//! Checksums and the committed-length header are the same gates as 0.4.1.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::block_codec::load_shard_blocks;
 use crate::claim::Claim;
+use crate::commit_log::{self, CommitRecord};
 use crate::engine_error::EngineError;
 use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
@@ -21,10 +23,11 @@ use crate::error_record_codec::encode_error_record;
 use crate::format::{self, FORMAT_VERSION_V6};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
+use crate::intent::IntentCheckpoint;
 use crate::io_thread::IoThreadConfig;
 use crate::kind::{KIND_ERROR, Kind};
 use crate::replication_gate::ReplicationGatePolicy;
-use crate::session::SessionWatermarks;
+use crate::session::{SessionWatermarks, VersionVector};
 use crate::session_wal::{
     HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids,
 };
@@ -40,6 +43,9 @@ pub struct OpenOptions {
     pub replication: ReplicationGatePolicy,
     pub io: IoThreadConfig,
     pub fast_path: TimedFastPathPolicy,
+    /// Embedded commits between checkpoints. Zero means checkpoint only on
+    /// seal, compact, close, and drop.
+    pub checkpoint_commits: u64,
 }
 
 impl Default for OpenOptions {
@@ -49,6 +55,7 @@ impl Default for OpenOptions {
             replication: ReplicationGatePolicy::NotApplicable,
             io: IoThreadConfig::default(),
             fast_path: TimedFastPathPolicy::default(),
+            checkpoint_commits: 64,
         }
     }
 }
@@ -60,6 +67,7 @@ pub(crate) struct Recovered {
     pub store: std::sync::Arc<SessionWalStore>,
     pub options: OpenOptions,
     pub next_snapshot: u64,
+    pub next_commit_seq: u64,
 }
 
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
@@ -97,6 +105,8 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let watermarks = SessionWatermarks::open(root)?;
     let wal_ids = list_session_wal_ids(root)?;
     let mut fresh = vec![Vec::new(); shard_count];
+    let mut wal_commits = Vec::new();
+    let mut recovered_sessions = Vec::new();
 
     for session in wal_ids {
         match SessionWalReader::open(root, session)
@@ -105,7 +115,11 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
             Err(err) => store.quarantine(session, err.to_string()),
             Ok(frames) => {
                 let (groups, trailing) = split_frames(frames);
-                for group in groups {
+                for (group, checkpoint) in groups {
+                    wal_commits.push(WalCommit {
+                        session,
+                        checkpoint,
+                    });
                     stage(&mut tails, &mut fresh, &mut present, group);
                 }
                 if !trailing.is_empty() {
@@ -116,14 +130,20 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
                         vec![interrupted_claim(session, &trailing)],
                     );
                 }
-                let mut writer = SessionWalWriter::open(root, session)?;
-                writer.truncate_to(HEADER_LEN)?;
+                recovered_sessions.push(session);
             }
         }
     }
 
+    // Shards and `commits.bin` become durable before the WAL is truncated.
+    // A crash between those steps still has the WAL as the recovery source.
     for (index, claims) in fresh.iter().enumerate() {
         append_claims(&shard_path(root, index), claims)?;
+    }
+    let next_commit_seq = rebuild_commit_log(root, &wal_commits)?;
+    for session in recovered_sessions {
+        let mut writer = SessionWalWriter::open(root, session)?;
+        writer.truncate_to(HEADER_LEN)?;
     }
 
     let mut highest: BTreeMap<u32, RevisionId> = BTreeMap::new();
@@ -152,7 +172,61 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         store,
         options,
         next_snapshot: snapshot_store::next_snapshot_id(root)?,
+        next_commit_seq,
     })
+}
+
+struct WalCommit {
+    session: SessionId,
+    checkpoint: IntentCheckpoint,
+}
+
+fn rebuild_commit_log(root: &Path, wal_commits: &[WalCommit]) -> Result<u64, EngineError> {
+    let mut records = commit_log::load(root)?;
+    let mut seen: HashSet<(u32, RevisionId, RevisionId)> = records
+        .iter()
+        .map(|record| (record.session.0, record.first, record.last))
+        .collect();
+    let mut missing: Vec<&WalCommit> = wal_commits
+        .iter()
+        .filter(|commit| {
+            seen.insert((
+                commit.session.0,
+                commit.checkpoint.first_revision,
+                commit.checkpoint.last_revision,
+            ))
+        })
+        .collect();
+    missing.sort_by_key(|commit| {
+        (
+            commit.checkpoint.commit_seq,
+            commit.checkpoint.last_revision,
+        )
+    });
+    let mut vector = records
+        .last()
+        .map(|record| record.vector.clone())
+        .unwrap_or_else(|| VersionVector(BTreeMap::new()));
+    let mut next_seq = records.len() as u64 + 1;
+    for commit in missing {
+        vector
+            .0
+            .insert(commit.session, commit.checkpoint.last_revision);
+        records.push(CommitRecord {
+            session: commit.session,
+            first: commit.checkpoint.first_revision,
+            last: commit.checkpoint.last_revision,
+            vector: vector.clone(),
+        });
+        next_seq = next_seq.max(commit.checkpoint.commit_seq.saturating_add(1));
+    }
+    if !wal_commits.is_empty() {
+        commit_log::rewrite(root, &records)?;
+    }
+    for commit in wal_commits {
+        next_seq = next_seq.max(commit.checkpoint.commit_seq.saturating_add(1));
+    }
+    Ok(next_seq.max(1))
 }
 
 fn note_session(highest: &mut BTreeMap<u32, RevisionId>, sid: u32, revision: RevisionId) {
@@ -166,13 +240,15 @@ fn note_session(highest: &mut BTreeMap<u32, RevisionId>, sid: u32, revision: Rev
         .or_insert(revision);
 }
 
-fn split_frames(frames: Vec<SessionWalFrame>) -> (Vec<Vec<Claim>>, Vec<Claim>) {
+fn split_frames(frames: Vec<SessionWalFrame>) -> (Vec<(Vec<Claim>, IntentCheckpoint)>, Vec<Claim>) {
     let mut groups = Vec::new();
     let mut current = Vec::new();
     for frame in frames {
         match frame {
             SessionWalFrame::Claim(claim) => current.push(claim),
-            SessionWalFrame::Intent(_) => groups.push(std::mem::take(&mut current)),
+            SessionWalFrame::Intent(checkpoint) => {
+                groups.push((std::mem::take(&mut current), checkpoint));
+            }
         }
     }
     (groups, current)

@@ -1,4 +1,6 @@
 //! `NodeId → (claim id, polarity)` for the latest live revision of each claim.
+//! A second map keys the same rows by `(node, kind)` so a kind-filtered
+//! lookup does not walk every edge on a hub (D-050-24).
 
 use std::collections::BTreeMap;
 
@@ -7,7 +9,7 @@ use imbl::OrdMap;
 
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
-use crate::kind::Polarity;
+use crate::kind::{Kind, Polarity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidenceRow {
@@ -17,11 +19,13 @@ pub struct IncidenceRow {
     pub space: SpaceId,
     pub revision: RevisionId,
     pub session: crate::hlc::SessionId,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
     by_node: OrdMap<NodeId, SharedVec<IncidenceRow>>,
+    by_node_kind: OrdMap<(NodeId, Kind), SharedVec<IncidenceRow>>,
     /// Claim → nodes that hold one of its rows. Removal touches those nodes only.
     by_claim: OrdMap<NodeId, SharedVec<NodeId>>,
     /// Every admitted revision, oldest first. Live queries keep the latest.
@@ -40,7 +44,14 @@ impl IncidenceIndex {
     }
 
     pub fn record(&mut self, row: IncidenceRow) {
-        self.by_node.entry(row.node).or_default().push_back(row);
+        self.by_node
+            .entry(row.node)
+            .or_default()
+            .push_back(row.clone());
+        self.by_node_kind
+            .entry((row.node, row.kind.clone()))
+            .or_default()
+            .push_back(row);
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
@@ -60,13 +71,12 @@ impl IncidenceIndex {
         &self,
         node: NodeId,
         polarity: Option<Polarity>,
+        kind: Option<&Kind>,
         admits: impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
     ) -> Vec<IncidenceRow> {
-        let Some(rows) = self.by_node.get(&node) else {
-            return Vec::new();
-        };
+        let rows = self.rows_for(node, kind);
         let mut chosen: BTreeMap<NodeId, RevisionId> = BTreeMap::new();
-        for row in rows.iter() {
+        for row in &rows {
             if chosen.contains_key(&row.claim) {
                 continue;
             }
@@ -75,9 +85,10 @@ impl IncidenceIndex {
             };
             chosen.insert(row.claim, visible);
         }
-        rows.iter()
+        rows.into_iter()
             .filter(|row| chosen.get(&row.claim) == Some(&row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
+            .filter(|row| kind.is_none_or(|want| &row.kind == want))
             .cloned()
             .collect()
     }
@@ -86,35 +97,59 @@ impl IncidenceIndex {
         self.by_node.values().flat_map(|rows| rows.iter())
     }
 
-    pub fn incident(&self, node: NodeId, polarity: Option<Polarity>) -> Vec<IncidenceRow> {
-        self.by_node
-            .get(&node)
+    pub fn incident(
+        &self,
+        node: NodeId,
+        polarity: Option<Polarity>,
+        kind: Option<&Kind>,
+    ) -> Vec<IncidenceRow> {
+        self.rows_for(node, kind)
             .into_iter()
-            .flat_map(|rows| rows.iter())
             .filter(|row| self.latest_live(row.claim) == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
+            .filter(|row| kind.is_none_or(|want| &row.kind == want))
             .cloned()
             .collect()
     }
 
-    pub fn count(&self, node: NodeId, polarity: Option<Polarity>) -> usize {
-        self.incident(node, polarity).len()
+    pub fn count(&self, node: NodeId, polarity: Option<Polarity>, kind: Option<&Kind>) -> usize {
+        self.incident(node, polarity, kind).len()
+    }
+
+    fn rows_for(&self, node: NodeId, kind: Option<&Kind>) -> Vec<&IncidenceRow> {
+        match kind {
+            Some(kind) => self
+                .by_node_kind
+                .get(&(node, kind.clone()))
+                .into_iter()
+                .flat_map(|rows| rows.iter())
+                .collect(),
+            None => self
+                .by_node
+                .get(&node)
+                .into_iter()
+                .flat_map(|rows| rows.iter())
+                .collect(),
+        }
     }
 
     fn insert_claim(&mut self, claim: &Claim) {
         for endpoint in claim.endpoints() {
             let node = endpoint.node();
-            self.by_node
-                .entry(node)
+            let row = IncidenceRow {
+                node,
+                claim: claim.id(),
+                polarity: endpoint.polarity(),
+                space: claim.scope(),
+                revision: claim.revision(),
+                session: claim.session(),
+                kind: claim.kind().clone(),
+            };
+            self.by_node.entry(node).or_default().push_back(row.clone());
+            self.by_node_kind
+                .entry((node, row.kind.clone()))
                 .or_default()
-                .push_back(IncidenceRow {
-                    node,
-                    claim: claim.id(),
-                    polarity: endpoint.polarity(),
-                    space: claim.scope(),
-                    revision: claim.revision(),
-                    session: claim.session(),
-                });
+                .push_back(row);
             let nodes = self.by_claim.entry(claim.id()).or_default();
             if !nodes.contains(&node) {
                 nodes.push(node);
@@ -147,12 +182,27 @@ impl IncidenceIndex {
             return;
         };
         for node in nodes {
-            let Some(rows) = self.by_node.get_mut(&node) else {
-                continue;
-            };
-            rows.retain(|row| row.claim != id);
-            if rows.is_empty() {
-                self.by_node.remove(&node);
+            if let Some(rows) = self.by_node.get_mut(&node) {
+                rows.retain(|row| row.claim != id);
+                if rows.is_empty() {
+                    self.by_node.remove(&node);
+                }
+            }
+            let kinds: Vec<Kind> = self
+                .by_node_kind
+                .keys()
+                .filter(|(n, _)| *n == node)
+                .map(|(_, kind)| kind.clone())
+                .collect();
+            for kind in kinds {
+                let key = (node, kind);
+                let Some(rows) = self.by_node_kind.get_mut(&key) else {
+                    continue;
+                };
+                rows.retain(|row| row.claim != id);
+                if rows.is_empty() {
+                    self.by_node_kind.remove(&key);
+                }
             }
         }
         self.revisions.remove(&id);
@@ -163,14 +213,18 @@ impl IncidenceIndex {
 mod tests {
     use super::*;
     use crate::claim::Endpoint;
-    use crate::kind::{Directionality, Kind, Role};
+    use crate::kind::{Directionality, Role};
 
     fn directed(id: u128, tail: u128, head: u128) -> Claim {
+        directed_kind(id, tail, head, "flow")
+    }
+
+    fn directed_kind(id: u128, tail: u128, head: u128, kind: &str) -> Claim {
         Claim::new(
             NodeId::from_raw(id),
             RevisionId::legacy(1),
             SpaceId(1),
-            Kind::new("flow"),
+            Kind::new(kind),
         )
         .with_directionality(Directionality::Directed)
         .with_endpoints(vec![
@@ -193,17 +247,51 @@ mod tests {
         }
         let index = IncidenceIndex::from_claims(&claims);
         let hub = NodeId::from_raw(200);
-        assert_eq!(index.count(hub, Some(Polarity::Tail)), 80);
-        assert_eq!(index.count(hub, Some(Polarity::Head)), 40);
-        assert_eq!(index.incident(hub, Some(Polarity::Tail)).len(), 80);
+        assert_eq!(index.count(hub, Some(Polarity::Tail), None), 80);
+        assert_eq!(index.count(hub, Some(Polarity::Head), None), 40);
+        assert_eq!(index.incident(hub, Some(Polarity::Tail), None).len(), 80);
+    }
+
+    #[test]
+    fn kind_filter_reads_only_that_kind() {
+        let index = IncidenceIndex::from_claims(&[
+            directed_kind(1, 200, 2, "flow"),
+            directed_kind(2, 200, 3, "link"),
+            directed_kind(3, 200, 4, "flow"),
+        ]);
+        let hub = NodeId::from_raw(200);
+        let flow = Kind::new("flow");
+        assert_eq!(index.incident(hub, None, None).len(), 3);
+        assert_eq!(index.incident(hub, None, Some(&flow)).len(), 2);
+        assert_eq!(
+            index.incident(hub, Some(Polarity::Tail), Some(&flow)).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_kind_change_moves_the_row() {
+        let first = directed_kind(1, 2, 3, "flow");
+        let second = directed_kind(1, 2, 3, "link").at_revision(RevisionId::legacy(2));
+        let index = IncidenceIndex::from_claims(&[first, second]);
+        let node = NodeId::from_raw(2);
+        assert!(
+            index
+                .incident(node, None, Some(&Kind::new("flow")))
+                .is_empty()
+        );
+        assert_eq!(
+            index.incident(node, None, Some(&Kind::new("link"))).len(),
+            1
+        );
     }
 
     #[test]
     fn removal_touches_only_the_claim_s_nodes() {
         let mut index = IncidenceIndex::from_claims(&[directed(1, 2, 3), directed(4, 5, 6)]);
         index.remove_claim(NodeId::from_raw(1));
-        assert_eq!(index.count(NodeId::from_raw(2), None), 0);
-        assert_eq!(index.count(NodeId::from_raw(5), None), 1);
+        assert_eq!(index.count(NodeId::from_raw(2), None, None), 0);
+        assert_eq!(index.count(NodeId::from_raw(5), None, None), 1);
     }
 
     #[test]
@@ -214,13 +302,13 @@ mod tests {
             .at_revision(RevisionId::legacy(2))
             .with_tombstone(true);
         let index = IncidenceIndex::from_claims(&[live, dead]);
-        let rows = index.incident_at(NodeId::from_raw(2), None, |_session, revision| {
+        let rows = index.incident_at(NodeId::from_raw(2), None, None, |_session, revision| {
             revision <= RevisionId::legacy(1)
         });
         assert_eq!(rows.len(), 1);
         assert!(
             index
-                .incident_at(NodeId::from_raw(2), None, |_session, _revision| true)
+                .incident_at(NodeId::from_raw(2), None, None, |_session, _revision| true)
                 .is_empty()
         );
     }
@@ -233,6 +321,11 @@ mod tests {
             .at_revision(RevisionId::legacy(2))
             .with_tombstone(true);
         let index = IncidenceIndex::from_claims(&[live, dead]);
-        assert_eq!(index.count(NodeId::from_raw(2), None), 0);
+        assert_eq!(index.count(NodeId::from_raw(2), None, None), 0);
+        assert!(
+            index
+                .incident(NodeId::from_raw(2), None, Some(&Kind::new("flow")))
+                .is_empty()
+        );
     }
 }

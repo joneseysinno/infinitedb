@@ -47,6 +47,7 @@ pub enum Request {
     Incident {
         node: NodeId,
         polarity: Option<Polarity>,
+        kind: Option<Kind>,
     },
     ChartCell {
         container: NodeId,
@@ -146,7 +147,11 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
             }
         }
         Request::Fetch { id } => Response::Claims(db.fetch(id, ReadView::Live)),
-        Request::Incident { node, polarity } => match db.incident(node, polarity, ReadView::Live) {
+        Request::Incident {
+            node,
+            polarity,
+            kind,
+        } => match db.incident(node, polarity, kind.as_ref(), ReadView::Live) {
             Ok(rows) => Response::Ids(rows.into_iter().map(|(id, _)| id).collect()),
             Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
         },

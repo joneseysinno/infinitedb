@@ -880,6 +880,7 @@ fn session_wal_retains_intent_checkpoint_frame() {
     db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
+    db.checkpoint().unwrap();
     let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
     assert_eq!(
         std::fs::metadata(&wal).unwrap().len(),
@@ -1151,6 +1152,7 @@ fn retirement_requires_gates_through_highest_revision() {
         "a live writer still owns the log"
     );
     session.close().unwrap();
+    db.checkpoint().unwrap();
     assert!(
         !dir.path()
             .join("sessions")
@@ -1207,7 +1209,8 @@ fn try_insert_hyperedge_surfaces_derivation_backpressure() {
     assert_eq!(parked.remaining(), 0);
     assert_eq!(db.query(SpaceId(1)).len(), 3);
     assert_eq!(
-        db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(),
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail), None)
+            .len(),
         1
     );
 }
@@ -1250,7 +1253,7 @@ fn hyperedge_insert_query_and_delete() {
 fn endpoint_index_returns_incident_edges_only() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3), edge(4, 8, 9)]);
-    let hits = db.incident(NodeId::from_raw(2), None);
+    let hits = db.incident(NodeId::from_raw(2), None, None);
     assert_eq!(hits, vec![(NodeId::from_raw(1), Polarity::Tail)]);
 }
 
@@ -1259,11 +1262,13 @@ fn directed_hub_post_filter() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 7, 8), edge(2, 9, 7)]);
     assert_eq!(
-        db.incident(NodeId::from_raw(7), Some(Polarity::Tail)).len(),
+        db.incident(NodeId::from_raw(7), Some(Polarity::Tail), None)
+            .len(),
         1
     );
     assert_eq!(
-        db.incident(NodeId::from_raw(7), Some(Polarity::Head)).len(),
+        db.incident(NodeId::from_raw(7), Some(Polarity::Head), None)
+            .len(),
         1
     );
 }
@@ -1326,11 +1331,13 @@ fn directional_incidence_index_resident_hub() {
         .collect();
     commit(&db, claims);
     assert_eq!(
-        db.incident(NodeId::from_raw(7), Some(Polarity::Tail)).len(),
+        db.incident(NodeId::from_raw(7), Some(Polarity::Tail), None)
+            .len(),
         reference_out
     );
     assert_eq!(
-        db.incident(NodeId::from_raw(7), Some(Polarity::Head)).len(),
+        db.incident(NodeId::from_raw(7), Some(Polarity::Head), None)
+            .len(),
         reference_in
     );
 }
@@ -1339,8 +1346,8 @@ fn directional_incidence_index_resident_hub() {
 fn symmetric_incidence_matches_v1_semantics() {
     let (_dir, db) = open();
     commit(&db, vec![undirected(1, 2, 3)]);
-    assert_eq!(db.incident(NodeId::from_raw(2), None).len(), 1);
-    assert_eq!(db.incident(NodeId::from_raw(3), None).len(), 1);
+    assert_eq!(db.incident(NodeId::from_raw(2), None, None).len(), 1);
+    assert_eq!(db.incident(NodeId::from_raw(3), None, None).len(), 1);
 }
 
 #[test]
@@ -1348,14 +1355,14 @@ fn delete_tombstones_polarity_specific_rows() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3)]);
     commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
-    assert!(db.incident(NodeId::from_raw(2), None).is_empty());
+    assert!(db.incident(NodeId::from_raw(2), None, None).is_empty());
 }
 
 #[test]
 fn degree_count_matches_incidence_without_extra_fetch() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3), edge(4, 2, 5)]);
-    let rows = db.incident(NodeId::from_raw(2), Some(Polarity::Tail));
+    let rows = db.incident(NodeId::from_raw(2), Some(Polarity::Tail), None);
     assert_eq!(rows.len(), 2);
 }
 
@@ -1581,7 +1588,8 @@ fn derivation_bus_processes_on_sync() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3)]);
     assert_eq!(
-        db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(),
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail), None)
+            .len(),
         1
     );
 }
@@ -1591,7 +1599,7 @@ fn index_only_matches_full_query_after_sync() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3), edge(4, 8, 9)]);
     let indexed: BTreeSet<_> = db
-        .incident(NodeId::from_raw(2), None)
+        .incident(NodeId::from_raw(2), None, None)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
@@ -1615,16 +1623,17 @@ fn delete_tombstone_ordering_on_bus() {
     let (_dir, db) = open();
     commit(&db, vec![edge(1, 2, 3)]);
     assert_eq!(
-        db.incident(NodeId::from_raw(2), Some(Polarity::Tail)).len(),
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail), None)
+            .len(),
         1
     );
     commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
     assert!(
-        db.incident(NodeId::from_raw(2), Some(Polarity::Tail))
+        db.incident(NodeId::from_raw(2), Some(Polarity::Tail), None)
             .is_empty()
     );
     assert!(
-        db.incident(NodeId::from_raw(3), Some(Polarity::Head))
+        db.incident(NodeId::from_raw(3), Some(Polarity::Head), None)
             .is_empty()
     );
 }
@@ -1676,7 +1685,7 @@ fn delete_recovery_on_reopen_rederives_tombstone() {
     commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
     drop(db);
     let again = Database::open(dir.path()).unwrap();
-    assert!(again.incident(NodeId::from_raw(2), None).is_empty());
+    assert!(again.incident(NodeId::from_raw(2), None, None).is_empty());
 }
 
 #[test]
@@ -1687,7 +1696,7 @@ fn crash_recovery_reopen_rederives_index() {
     let again = Database::open(dir.path()).unwrap();
     assert_eq!(
         again
-            .incident(NodeId::from_raw(3), Some(Polarity::Head))
+            .incident(NodeId::from_raw(3), Some(Polarity::Head), None)
             .len(),
         1
     );
@@ -2130,6 +2139,7 @@ fn retirement_requires_all_three_gates() {
         "a live writer still owns the log"
     );
     drop(session);
+    db.checkpoint().unwrap();
     assert!(
         !dir.path()
             .join("sessions")

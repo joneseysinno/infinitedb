@@ -83,14 +83,13 @@ impl InfiniteDb {
         )
     }
 
-    /// Sync the session WAL and publish the pending group.
+    /// Sync the session WAL once and publish the pending group.
     ///
-    /// On the embedded profile this also certifies the session-log gates and
-    /// truncates the log to its header. Drop or [`WriteSession::close`] then
-    /// deletes the finished files.
+    /// On the embedded profile the WAL is the durability boundary. Shard logs
+    /// and `commits.bin` are fsynced at a checkpoint. Drop of the database
+    /// checkpoints, then finished session files can be deleted.
     pub fn commit(&self, session: &WriteSession) -> Result<IntentCommitOutcome, EngineError> {
-        let durable = self.inner.sync_session_wal(session)?;
-        self.inner.commit_session_intent(session, &durable)
+        self.inner.commit(session)
     }
 
     /// Every stored revision of `id` visible in `view`, revision order.
@@ -178,11 +177,12 @@ impl InfiniteDb {
         &self,
         node: NodeId,
         polarity: Option<Polarity>,
+        kind: Option<&Kind>,
         view: ReadView<'_>,
     ) -> Result<Vec<(NodeId, Polarity)>, EngineError> {
         let mut rows = match view {
-            ReadView::Live => self.inner.incident(node, polarity),
-            ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, cut)?,
+            ReadView::Live => self.inner.incident(node, polarity, kind),
+            ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, kind, cut)?,
         };
         rows.sort_by_key(|(id, _)| *id);
         Ok(rows)

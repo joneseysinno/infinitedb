@@ -92,7 +92,7 @@ impl ShardState {
         );
     }
 
-    pub fn flush_held(&mut self, token: u64, tail_file: &mut File) -> io::Result<()> {
+    pub fn flush_held(&mut self, token: u64, tail_file: &mut File, sync: bool) -> io::Result<()> {
         let Some(batch) = self.held.get_mut(&token) else {
             return Ok(());
         };
@@ -107,7 +107,9 @@ impl ShardState {
             tail_file.write_all(&len.to_le_bytes())?;
             tail_file.write_all(&bytes)?;
         }
-        tail_file.sync_all()?;
+        if sync {
+            tail_file.sync_all()?;
+        }
         batch.flushed = true;
         Ok(())
     }

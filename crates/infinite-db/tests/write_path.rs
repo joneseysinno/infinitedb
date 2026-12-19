@@ -199,9 +199,10 @@ fn retirement_requires_the_sealed_and_collision_gates() {
         "a live writer still owns the log"
     );
     drop(session);
+    db.checkpoint().unwrap();
     assert!(
         session_files(dir.path()).is_empty(),
-        "embedded commit plus drop retires the log: {:?}",
+        "embedded commit plus checkpoint retires the log: {:?}",
         session_files(dir.path())
     );
 }
@@ -264,8 +265,19 @@ fn session_wal_retains_the_intent_checkpoint_frame() {
         .read_committed_frames()
         .unwrap();
     assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, infinite_db::SessionWalFrame::Intent(_))),
+        "a successful commit leaves the intent checkpoint on the WAL until checkpoint"
+    );
+    db.checkpoint().unwrap();
+    let frames = SessionWalReader::open(dir.path(), sid)
+        .unwrap()
+        .read_committed_frames()
+        .unwrap();
+    assert!(
         frames.is_empty(),
-        "a successful commit truncates the live log to its header"
+        "checkpoint truncates the live log to its header"
     );
     let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
     assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
@@ -365,6 +377,7 @@ fn fifty_one_command_sessions_leave_no_session_files() {
         commit(&db, &session);
         drop(session);
     }
+    db.checkpoint().unwrap();
     assert!(
         session_files(dir.path()).is_empty(),
         "one session per command leaked files: {:?}",
@@ -384,8 +397,11 @@ fn long_lived_session_truncates_the_wal_after_each_commit() {
             .unwrap();
         commit(&db, &session);
         let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
-        assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
+        assert!(std::fs::metadata(&wal).unwrap().len() > HEADER_LEN);
     }
+    db.checkpoint().unwrap();
+    let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
     assert_eq!(db.query(SpaceId(1)).len(), 8);
     drop(session);
     drop(db);
@@ -401,6 +417,7 @@ fn close_after_commit_removes_wal_and_retire_marker() {
     db.assert_claim(&session, claim(30, 1, vec![3])).unwrap();
     commit(&db, &session);
     session.close().unwrap();
+    db.checkpoint().unwrap();
     assert!(session_files(dir.path()).is_empty());
 }
 

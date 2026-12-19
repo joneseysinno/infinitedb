@@ -16,6 +16,7 @@ use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 use crate::replication_gate::ReplicationGatePolicy;
+use crate::session_wal::{HEADER_LEN, SessionWalWriter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionWalRetirement {
@@ -110,7 +111,10 @@ pub struct SessionWalStore {
     retirements: RwLock<BTreeMap<u32, Arc<Mutex<SessionWalRetirement>>>>,
     quarantined: Mutex<BTreeMap<u32, String>>,
     live: Mutex<BTreeSet<u32>>,
+    writers: Mutex<BTreeMap<u32, std::sync::Weak<Mutex<Option<SessionWalWriter>>>>>,
+    held: Mutex<BTreeSet<u32>>,
     policy: ReplicationGatePolicy,
+    defer_persist: bool,
 }
 
 impl SessionWalStore {
@@ -121,7 +125,10 @@ impl SessionWalStore {
             retirements: RwLock::new(BTreeMap::new()),
             quarantined: Mutex::new(BTreeMap::new()),
             live: Mutex::new(BTreeSet::new()),
+            writers: Mutex::new(BTreeMap::new()),
+            held: Mutex::new(BTreeSet::new()),
             policy,
+            defer_persist: policy == ReplicationGatePolicy::NotApplicable,
         });
         store.load_retirements();
         store
@@ -188,7 +195,60 @@ impl SessionWalStore {
         let handle = self.retirement_handle(session);
         let mut record = unwrap_lock(&handle);
         update(&mut record);
-        self.persist(session, &record)
+        if self.defer_persist {
+            Ok(())
+        } else {
+            self.persist(session, &record)
+        }
+    }
+
+    pub fn persist_markers(&self) -> io::Result<()> {
+        let handles: Vec<(u32, Arc<Mutex<SessionWalRetirement>>)> = unwrap_read(&self.retirements)
+            .iter()
+            .map(|(id, handle)| (*id, Arc::clone(handle)))
+            .collect();
+        for (id, handle) in handles {
+            let record = unwrap_lock(&handle);
+            self.persist(SessionId(id), &record)?;
+        }
+        Ok(())
+    }
+
+    pub fn register_writer(
+        &self,
+        session: SessionId,
+        writer: std::sync::Weak<Mutex<Option<SessionWalWriter>>>,
+    ) {
+        unwrap_lock(&self.writers).insert(session.0, writer);
+    }
+
+    pub fn hold_unpublished(&self, session: SessionId) {
+        unwrap_lock(&self.held).insert(session.0);
+    }
+
+    pub fn release_unpublished(&self, session: SessionId) {
+        unwrap_lock(&self.held).remove(&session.0);
+    }
+
+    fn is_held(&self, session: SessionId) -> bool {
+        unwrap_lock(&self.held).contains(&session.0)
+    }
+
+    pub fn truncate_live_wals(&self) -> io::Result<()> {
+        let writers: Vec<_> = unwrap_lock(&self.writers)
+            .iter()
+            .filter_map(|(id, writer)| writer.upgrade().map(|writer| (*id, writer)))
+            .collect();
+        for (id, writer) in writers {
+            if self.is_held(SessionId(id)) {
+                continue;
+            }
+            let mut slot = unwrap_lock(&writer);
+            if let Some(writer) = slot.as_mut() {
+                writer.truncate_to(HEADER_LEN)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn persist(
@@ -198,6 +258,10 @@ impl SessionWalStore {
     ) -> io::Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
         fs::write(retirement_path(&self.root, session), record.encode())
+    }
+
+    pub fn defer_persist(&self) -> bool {
+        self.defer_persist
     }
 
     pub fn mark_live(&self, session: SessionId) {
@@ -260,6 +324,47 @@ impl SessionWalStore {
         }
     }
 
+    /// After a checkpoint, delete idle logs whose last frame is an intent.
+    /// A durable tail with no intent stays so reopen can record
+    /// `InterruptedSessionIntent`.
+    pub fn gc_checkpointed_logs(&self) -> io::Result<()> {
+        let dir = self.root.join("sessions");
+        if !dir.exists() {
+            return Ok(());
+        }
+        let quarantined = self.quarantined();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            let Some(stem) = text.strip_suffix(".wal") else {
+                continue;
+            };
+            let Ok(id) = stem.parse::<u32>() else {
+                continue;
+            };
+            if quarantined.contains_key(&id) {
+                continue;
+            }
+            let session = SessionId(id);
+            if self.is_live(session) || self.is_held(session) {
+                continue;
+            }
+            let frames = crate::session_wal::SessionWalReader::open(&self.root, session)
+                .and_then(|reader| reader.read_committed_frames())
+                .unwrap_or_default();
+            let finished = frames.is_empty()
+                || matches!(
+                    frames.last(),
+                    Some(crate::session_wal::SessionWalFrame::Intent(_))
+                );
+            if finished {
+                let _ = self.remove_log_files(session);
+            }
+        }
+        Ok(())
+    }
+
     /// After recovery, drop finished logs. Quarantined files stay.
     ///
     /// Embedded (`NotApplicable`) recovery has already copied committed claims
@@ -292,6 +397,9 @@ impl SessionWalStore {
                 continue;
             }
             let session = SessionId(id);
+            if self.is_live(session) || self.is_held(session) {
+                continue;
+            }
             let keep = match self.policy {
                 ReplicationGatePolicy::NotApplicable => false,
                 ReplicationGatePolicy::Required => {

@@ -1,6 +1,6 @@
 //! Feed index: claims ordered by `(session, revision)`.
 //!
-//! Session logs are truncated once a commit is applied, so a resume cannot
+//! Session logs are truncated at a checkpoint, so a resume cannot
 //! replay retained log segments. The ordered index is the shape that still
 //! answers "claims after this version vector".
 

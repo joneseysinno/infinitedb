@@ -138,7 +138,7 @@ fn main() {
                 let _ = db.fetch(id, ReadView::Live);
                 f.push(t.elapsed());
                 let t = Instant::now();
-                let _ = db.incident(hot[k % hot.len()], None, ReadView::Live);
+                let _ = db.incident(hot[k % hot.len()], None, None, ReadView::Live);
                 i.push(t.elapsed());
                 if places && k % 20 == 0 {
                     let t = Instant::now();
@@ -210,14 +210,14 @@ fn main() {
             })
             .collect();
         let live: BTreeSet<(NodeId, u8)> = db
-            .incident(*node, None, ReadView::Live)
+            .incident(*node, None, None, ReadView::Live)
             .unwrap()
             .into_iter()
             .map(|(c, p)| (c, p as u8))
             .collect();
         let sealed: BTreeSet<(NodeId, u8)> = db
             .inner()
-            .incident_sealed(*node, None, &cut)
+            .incident_sealed(*node, None, None, &cut)
             .unwrap()
             .into_iter()
             .map(|(c, p)| (c, p as u8))

@@ -11,7 +11,7 @@
 //!
 //! Decisions: `SEMANTICS.md`. The storage shape is `STORAGE_CONTRACT.md`.
 
-/// Crate version. 0.5.1 is the storage-contract core plus F-1 through F-10.
+/// Crate version. 0.5.2 is the storage-contract core plus F-1 through F-13.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -127,7 +127,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_5_1() {
-        assert_eq!(crate::VERSION, "0.5.1");
+    fn crate_version_is_0_5_2() {
+        assert_eq!(crate::VERSION, "0.5.2");
     }
 }

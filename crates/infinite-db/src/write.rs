@@ -30,6 +30,7 @@ use crate::replication_gate::ReplicationGatePolicy;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
+use crate::shard_view::{TagIndexKey, claim_at, latest_admitted_meta};
 use crate::snapshot::Snapshot;
 use crate::snapshot_store;
 use crate::tags::TagId;
@@ -52,8 +53,13 @@ pub struct Database {
     next_snapshot: AtomicU64,
     fail_sync: Arc<AtomicBool>,
     fail_shard_hold: Arc<AtomicBool>,
+    fail_checkpoint: Arc<AtomicBool>,
     next_hold: AtomicU64,
     commits: CommitLog,
+    next_commit_seq: AtomicU64,
+    since_checkpoint: AtomicU64,
+    checkpoint_commits: u64,
+    replication: ReplicationGatePolicy,
 }
 
 pub struct ReadTxn<'a> {
@@ -97,8 +103,13 @@ impl Database {
             next_snapshot: AtomicU64::new(recovered.next_snapshot),
             fail_sync: Arc::new(AtomicBool::new(false)),
             fail_shard_hold: Arc::new(AtomicBool::new(false)),
+            fail_checkpoint: Arc::new(AtomicBool::new(false)),
             next_hold: AtomicU64::new(1),
             commits,
+            next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
+            since_checkpoint: AtomicU64::new(0),
+            checkpoint_commits: recovered.options.checkpoint_commits,
+            replication: recovered.options.replication,
         };
         db.rebuild_indexes()?;
         if !floor.0.is_empty() {
@@ -119,6 +130,16 @@ impl Database {
         self.fail_shard_hold.store(true, Ordering::SeqCst);
     }
 
+    /// Embedded checkpoints are skipped until the handle drops without
+    /// clearing this flag. Recovery then rebuilds from the session WAL.
+    pub fn testing_skip_checkpoint(&self) {
+        self.fail_checkpoint.store(true, Ordering::SeqCst);
+    }
+
+    fn embedded(&self) -> bool {
+        self.replication == ReplicationGatePolicy::NotApplicable
+    }
+
     pub fn occupancy(&self) -> Vec<usize> {
         self.shards.iter().map(|shard| shard.occupancy()).collect()
     }
@@ -127,12 +148,18 @@ impl Database {
         for shard in &self.shards {
             shard.seal()?;
         }
+        if self.embedded() {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
     pub fn compact(&self, policy: CompactionPolicy) -> Result<(), EngineError> {
         for shard in &self.shards {
             shard.compact(policy)?;
+        }
+        if self.embedded() {
+            self.checkpoint()?;
         }
         Ok(())
     }
@@ -154,6 +181,9 @@ impl Database {
             .max()
             .unwrap_or(RevisionId::ZERO);
         self.record_commit(session, first, last)?;
+        if self.embedded() {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -183,11 +213,11 @@ impl Database {
         if !snapshot.admits(scope) {
             return Vec::new();
         }
-        self.latest_in_scope(scope, |claim| {
+        self.latest_in_scope(scope, |session, revision| {
             snapshot
                 .vector
-                .get(claim.session())
-                .is_some_and(|ceiling| claim.revision() <= ceiling)
+                .get(session)
+                .is_some_and(|ceiling| revision <= ceiling)
         })
     }
 
@@ -274,6 +304,22 @@ impl Database {
         Ok(session.mark_durable(medium))
     }
 
+    /// One WAL sync of the pending claims and the intent, then publish.
+    pub fn commit(&self, session: &WriteSession) -> Result<IntentCommitOutcome, EngineError> {
+        if self.fail_sync.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Io(std::io::Error::other(
+                "injected sync failure",
+            )));
+        }
+        let (checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
+        let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
+        let checkpoint = checkpoint.with_commit_seq(seq);
+        session.append_intent(&checkpoint)?;
+        session.sync_wal()?;
+        self.store.hold_unpublished(session.id());
+        self.finish_commit(session, checkpoint, claims)
+    }
+
     pub fn commit_session_intent(
         &self,
         session: &WriteSession,
@@ -282,15 +328,32 @@ impl Database {
         let (checkpoint, claims, _medium) = session
             .take_durable_pending(durable)
             .map_err(EngineError::Intent)?;
+        let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
+        let checkpoint = checkpoint.with_commit_seq(seq);
         session.append_intent(&checkpoint)?;
         session.sync_wal()?;
+        self.store.hold_unpublished(session.id());
+        self.finish_commit(session, checkpoint, claims)
+    }
+
+    fn finish_commit(
+        &self,
+        session: &WriteSession,
+        checkpoint: crate::intent::IntentCheckpoint,
+        claims: Vec<Claim>,
+    ) -> Result<IntentCommitOutcome, EngineError> {
         let collisions = collision::evaluate_with(&claims, |id| {
             let index = shard_index(id, self.shards.len());
             self.shards[index]
-                .claims_for(id)
-                .into_iter()
-                .map(|claim| (claim.session(), claim.revision()))
-                .collect()
+                .view()
+                .revisions
+                .get(&id)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|meta| (meta.session, meta.revision))
+                        .collect()
+                })
+                .unwrap_or_default()
         });
         self.publish_intent(&claims)?;
         for claim in &claims {
@@ -306,13 +369,47 @@ impl Database {
             }
             let first = claims.first().map(Claim::revision).unwrap_or(through);
             self.record_commit(session.id(), first, through)?;
-            session.truncate_committed_wal()?;
+            if !self.embedded() {
+                session.truncate_committed_wal()?;
+            }
+        }
+        self.store.release_unpublished(session.id());
+        if self.embedded() {
+            self.maybe_checkpoint()?;
         }
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
             vector: self.watermarks.capture_version_vector(),
         })
+    }
+
+    fn maybe_checkpoint(&self) -> Result<(), EngineError> {
+        let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Fsync shards and `commits.bin`, persist retirement markers, then
+    /// truncate live WALs and delete idle finished logs.
+    pub fn checkpoint(&self) -> Result<(), EngineError> {
+        if self.fail_checkpoint.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !self.embedded() {
+            return Ok(());
+        }
+        for shard in &self.shards {
+            shard.sync()?;
+        }
+        self.commits.sync()?;
+        self.store.persist_markers()?;
+        self.store.truncate_live_wals()?;
+        self.store.gc_checkpointed_logs()?;
+        self.since_checkpoint.store(0, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Session-0 allocator. One legacy stream, applied directly to its shard.
@@ -337,6 +434,9 @@ impl Database {
         self.watermarks.retire(revision);
         self.watermarks.note_legacy_revision(revision)?;
         self.record_commit(SessionId(0), revision, revision)?;
+        if self.embedded() {
+            self.checkpoint()?;
+        }
         Ok(revision)
     }
 
@@ -375,8 +475,9 @@ impl Database {
                 )));
             }
         }
+        let sync_shards = !self.embedded();
         for index in &held {
-            if let Err(err) = self.shards[*index].flush_held(token) {
+            if let Err(err) = self.shards[*index].flush_held_sync(token, sync_shards) {
                 return Err(err.into());
             }
         }
@@ -402,12 +503,15 @@ impl Database {
         last: RevisionId,
     ) -> Result<(), EngineError> {
         let vector = self.watermarks.capture_version_vector();
-        self.commits.append(CommitRecord {
-            session,
-            first,
-            last,
-            vector,
-        })?;
+        self.commits.append_sync(
+            CommitRecord {
+                session,
+                first,
+                last,
+                vector,
+            },
+            !self.embedded(),
+        )?;
         Ok(())
     }
 
@@ -449,7 +553,14 @@ impl Database {
 
     /// Latest live revision of each id in `scope`. A tombstone hides the id.
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
-        self.latest_in_scope(scope, |_| true)
+        let mut out = Vec::new();
+        for id in self.live_ids(scope, None, ReadView::Live) {
+            if let Some(claim) = self.fetch_latest(id, ReadView::Live) {
+                out.push(claim);
+            }
+        }
+        out.sort_by_key(|claim| (claim.id(), claim.revision()));
+        out
     }
 
     /// Every non-tombstone revision in `scope`, including superseded ones.
@@ -483,35 +594,71 @@ impl Database {
                 }
             }
             ReadView::Sealed(cut) => {
-                let history: Vec<_> = self
-                    .claims_for(id)
-                    .into_iter()
-                    .filter(|claim| cut.admits(claim))
+                let index = shard_index(id, self.shards.len());
+                let shard = self.shards[index].view();
+                let Some(history) = shard.revisions.get(&id) else {
+                    return 0;
+                };
+                let admitted: Vec<_> = history
+                    .iter()
+                    .filter(|meta| cut.admits_revision(meta.session, meta.revision))
                     .collect();
                 if since_tombstone {
-                    history
+                    admitted
                         .iter()
                         .rev()
-                        .take_while(|claim| !claim.tombstone())
+                        .take_while(|meta| !meta.tombstone)
                         .count() as u64
                 } else {
-                    history.len() as u64
+                    admitted.len() as u64
                 }
             }
         }
     }
 
     pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>, view: ReadView<'_>) -> Vec<NodeId> {
-        let mut ids: Vec<NodeId> = self
-            .latest_visible(view)
-            .into_iter()
-            .filter(|claim| {
-                claim.scope() == scope
-                    && !claim.tombstone()
-                    && kind.is_none_or(|wanted| claim.kind() == wanted)
-            })
-            .map(|claim| claim.id())
-            .collect();
+        let mut ids = Vec::new();
+        match view {
+            ReadView::Live => {
+                for shard in &self.shards {
+                    let loaded = shard.view();
+                    let Some(set) = loaded.live_by_scope.get(&scope) else {
+                        continue;
+                    };
+                    for id in set {
+                        if kind.is_none_or(|wanted| {
+                            loaded
+                                .latest
+                                .get(id)
+                                .is_some_and(|claim| claim.kind() == wanted)
+                        }) {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
+            ReadView::Sealed(cut) => {
+                for shard in &self.shards {
+                    let loaded = shard.view();
+                    let Some(set) = loaded.ids_by_scope.get(&scope) else {
+                        continue;
+                    };
+                    for id in set {
+                        let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
+                            cut.admits_revision(session, revision)
+                        }) else {
+                            continue;
+                        };
+                        if !meta.tombstone
+                            && meta.scope == scope
+                            && kind.is_none_or(|wanted| &meta.kind == wanted)
+                        {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
+        }
         ids.sort();
         ids.dedup();
         ids
@@ -525,37 +672,58 @@ impl Database {
         value: u64,
         view: ReadView<'_>,
     ) -> Vec<NodeId> {
+        let mut ids = Vec::new();
         match view {
             ReadView::Live => {
-                let mut ids = Vec::new();
+                let key = TagIndexKey { scope, tag, value };
                 for shard in &self.shards {
                     let loaded = shard.view();
-                    for (key, set) in loaded.tags.iter() {
-                        if key.scope == scope
-                            && key.tag == tag
-                            && key.value == value
-                            && kind.is_none_or(|wanted| &key.kind == wanted)
-                        {
-                            ids.extend(set.iter().copied());
+                    let Some(set) = loaded.tags.get(&key) else {
+                        continue;
+                    };
+                    for id in set {
+                        if kind.is_none_or(|wanted| {
+                            loaded
+                                .latest
+                                .get(id)
+                                .is_some_and(|claim| claim.kind() == wanted)
+                        }) {
+                            ids.push(*id);
                         }
                     }
                 }
-                ids.sort();
-                ids.dedup();
-                ids
             }
-            ReadView::Sealed(_) => self
-                .latest_visible(view)
-                .into_iter()
-                .filter(|claim| {
-                    claim.scope() == scope
-                        && !claim.tombstone()
-                        && kind.is_none_or(|wanted| claim.kind() == wanted)
-                        && claim.tags().get(tag) == Some(value)
-                })
-                .map(|claim| claim.id())
-                .collect(),
+            ReadView::Sealed(cut) => {
+                for shard in &self.shards {
+                    let loaded = shard.view();
+                    let Some(set) = loaded.ids_by_scope.get(&scope) else {
+                        continue;
+                    };
+                    for id in set {
+                        let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
+                            cut.admits_revision(session, revision)
+                        }) else {
+                            continue;
+                        };
+                        if meta.tombstone
+                            || meta.scope != scope
+                            || kind.is_some_and(|wanted| &meta.kind != wanted)
+                        {
+                            continue;
+                        }
+                        let Some(claim) = claim_at(&loaded, *id, meta.revision) else {
+                            continue;
+                        };
+                        if claim.tags().get(tag) == Some(value) {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
         }
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Revisions of `id` since the last tombstone, oldest first.
@@ -573,76 +741,45 @@ impl Database {
         }
     }
 
-    fn latest_in_scope(&self, scope: SpaceId, admit: impl Fn(&Claim) -> bool) -> Vec<Claim> {
-        let mut out: Vec<Claim> = self
-            .latest_visible_with(&admit)
-            .into_iter()
-            .filter(|claim| claim.scope() == scope && !claim.tombstone())
-            .collect();
+    fn latest_in_scope(
+        &self,
+        scope: SpaceId,
+        admit: impl Fn(SessionId, RevisionId) -> bool,
+    ) -> Vec<Claim> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let loaded = shard.view();
+            let Some(set) = loaded.ids_by_scope.get(&scope) else {
+                continue;
+            };
+            for id in set {
+                let Some(meta) = latest_admitted_meta(&loaded, *id, &admit) else {
+                    continue;
+                };
+                if meta.tombstone || meta.scope != scope {
+                    continue;
+                }
+                if let Some(claim) = claim_at(&loaded, *id, meta.revision) {
+                    out.push(claim);
+                }
+            }
+        }
         out.sort_by_key(|claim| (claim.id(), claim.revision()));
         out
     }
 
-    fn latest_visible(&self, view: ReadView<'_>) -> Vec<Claim> {
-        match view {
-            ReadView::Live => self.latest_visible_with(&|_| true),
-            ReadView::Sealed(cut) => self.latest_visible_with(&|claim| cut.admits(claim)),
-        }
-    }
-
-    fn latest_visible_with(&self, admit: &dyn Fn(&Claim) -> bool) -> Vec<Claim> {
-        let live_only = true;
-        let mut out = Vec::new();
-        if live_only {
-            // Fast path when every claim is admitted: use the latest map.
-            let mut all_live = true;
-            let mut probe = Vec::new();
-            for shard in &self.shards {
-                let view = shard.view();
-                for claim in view.latest.values() {
-                    if !admit(claim) {
-                        all_live = false;
-                        break;
-                    }
-                    probe.push(claim.clone());
-                }
-                if !all_live {
-                    break;
-                }
-            }
-            if all_live {
-                return probe;
-            }
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for shard in &self.shards {
-            for claim in shard.snapshot() {
-                ids.insert(claim.id());
-            }
-        }
-        for id in ids {
-            if let Some(claim) = self.latest_admitted_with(id, admit) {
-                out.push(claim);
-            }
-        }
-        out
-    }
-
     fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        let index = shard_index(id, self.shards.len());
+        let loaded = self.shards[index].view();
         match view {
-            ReadView::Live => {
-                let index = shard_index(id, self.shards.len());
-                self.shards[index].view().latest.get(&id).cloned()
+            ReadView::Live => loaded.latest.get(&id).cloned(),
+            ReadView::Sealed(cut) => {
+                let meta = latest_admitted_meta(&loaded, id, |session, revision| {
+                    cut.admits_revision(session, revision)
+                })?;
+                claim_at(&loaded, id, meta.revision)
             }
-            ReadView::Sealed(cut) => self.latest_admitted_with(id, &|claim| cut.admits(claim)),
         }
-    }
-
-    fn latest_admitted_with(&self, id: NodeId, admit: &dyn Fn(&Claim) -> bool) -> Option<Claim> {
-        self.claims_for(id)
-            .into_iter()
-            .filter(|claim| admit(claim))
-            .max_by_key(Claim::revision)
     }
 
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
@@ -747,22 +884,29 @@ impl Database {
     }
 }
 
+impl Drop for Database {
+    fn drop(&mut self) {
+        let _ = self.checkpoint();
+    }
+}
+
 impl ReadTxn<'_> {
     pub fn version_vector(&self) -> &VersionVector {
         &self.vector
     }
 
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
-        self.db.latest_in_scope(scope, |claim| self.visible(claim))
+        self.db
+            .latest_in_scope(scope, |session, revision| self.visible(session, revision))
     }
 
     pub fn seal(&self, deadline: Duration) -> Result<crate::sealed_cut::SealedCut, EngineError> {
         crate::sealed_cut::seal_vector(self.db, &self.vector, deadline)
     }
 
-    fn visible(&self, claim: &Claim) -> bool {
+    fn visible(&self, session: SessionId, revision: RevisionId) -> bool {
         self.vector
-            .get(claim.session())
-            .is_some_and(|ceiling| claim.revision() <= ceiling)
+            .get(session)
+            .is_some_and(|ceiling| revision <= ceiling)
     }
 }
