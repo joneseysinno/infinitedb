@@ -44,8 +44,8 @@ Storage does not compute or guarantee:
 - flow vectors, density, grazes, or other geometric statistics
 
 Those are readers. They consume the claim feed. The list of 0.4 tests that
-belong to them is `docs/READERS_LEDGER.md`. Replication is 0.5.1
-(`docs/SYNC_0_5_1_LEDGER.md`).
+belong to them is `docs/READERS_LEDGER.md`. Replication is 0.5.2
+(`docs/SYNC_0_5_2_LEDGER.md`).
 
 ## Embedded use
 

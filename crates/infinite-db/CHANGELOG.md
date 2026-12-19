@@ -27,11 +27,14 @@ its `.retire` marker. Open garbage-collects leftover session files and
 leaves quarantined logs in place. `Required` replication still needs an
 explicit replication mark before a log may be deleted.
 
+Replication is not in this release. The two sync rows move to 0.5.2
+(`docs/SYNC_0_5_2_LEDGER.md`).
+
 ## 0.5.0
 
 A new core against the storage contract. For an application, 0.5.0 stores and
 serves claims. It does not include the 0.4 place forest, zoom, higraph
-interpretation, or sync. Those stay readers or 0.5.1. crates.io's latest
+interpretation, or sync. Those stay readers or a later release. crates.io's latest
 `infinite-db` before this release is 0.4.0. Tag `v0.4.1` was not published
 there. 0.4.1 stays on branch `0.4.x` at tag `v0.4.1`. There is no automatic
 migration of a 0.4 directory.
@@ -60,5 +63,5 @@ D-050-18.
   directories.
 - **Removed from storage.** The place forest, flow vectors, density, universe
   graph, and sync. Reader rows are listed in `docs/READERS_LEDGER.md`. The two
-  sync rows are listed in `docs/SYNC_0_5_1_LEDGER.md`. Hilbert order lives only
+  sync rows are listed in `docs/SYNC_0_5_2_LEDGER.md`. Hilbert order lives only
   in `infinite-db-vkey` as `Order::Hilbert` and affects block order, not answers.

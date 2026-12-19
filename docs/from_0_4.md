@@ -5,8 +5,8 @@ an application than 0.4: there is no place forest, zoom, higraph, or sync.
 crates.io's published `infinite-db` before this release is 0.4.0. Read this
 as the move from 0.4.0 (crates.io) or 0.4.1 (git tag `v0.4.1`).
 
-Live index reads are eventually consistent with `commit`. Seal for
-read-your-writes. `fetch` observes a committed claim without sealing.
+When `commit` returns, `fetch` and live index reads see that intent. Seal
+is the repeatable-cut and as-of tool.
 
 Open a directory with `InfiniteDb::open`. Assert claims on a `WriteSession`,
 then `commit`. A claim is invisible until that commit. Reopen reads it back
@@ -31,7 +31,7 @@ What moved:
 | position / Hilbert key | a `place` claim whose key is an `infinite-db-vkey` vector key; order is a residence cost |
 | frame, judgment, branch, merge | the truth layer, still in this crate |
 | flow vectors, density, universe graph | readers; see `docs/READERS_LEDGER.md` |
-| two-node sync | 0.5.1; see `docs/SYNC_0_5_1_LEDGER.md` |
+| two-node sync | 0.5.2; see `docs/SYNC_0_5_2_LEDGER.md` |
 | server request on the accept thread | the request executor, off the Tokio thread |
 
 Writes of the same id from two sessions both commit. Storage does not pick a

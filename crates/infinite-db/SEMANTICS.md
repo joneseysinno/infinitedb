@@ -165,11 +165,13 @@ core was transplanted. X5 removed that directory. Branch `0.4.x` at tag
 `infinite-db-vkey`: `no_std`-friendly core, `std` default. Readers are separate
 crates later. The vkey crate is versioned with the core and usable alone.
 
-### D-050-3 — Sync ships in 0.5.1
+### D-050-3 — Sync ships in 0.5.2
 
-0.5.0 is embedded plus server. Sync needs Merkle leaves keyed by id and a rewrite
-of delta, outbox, and replicate around claims. `merkle.rs` and the conflict queue
-transplant in that release. Callers who need 0.4.1 replication stay on `0.4.x`.
+0.5.0 is embedded plus server. 0.5.1 is F-1 through F-10: session-log
+retirement, atomic commit visibility, and the latest, live, tag, history,
+and as-of reads. Sync needs Merkle leaves keyed by id and a rewrite of
+delta, outbox, and replicate around claims. `merkle.rs` and the conflict
+queue transplant in 0.5.2. Callers who need 0.4.1 replication stay on `0.4.x`.
 
 ### D-050-4 — Residence engine
 
