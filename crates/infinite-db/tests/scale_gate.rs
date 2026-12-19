@@ -69,6 +69,45 @@ fn median_band(times: &[Duration], numer: usize, denom: usize) -> Duration {
     window[window.len() / 2]
 }
 
+fn commit_p50_at(ids: usize) -> Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    for id in 1..=ids as u128 {
+        db.assert_claim(&session, claim(id).with_payload(vec![0u8; 200]))
+            .unwrap();
+        db.commit(&session).unwrap();
+    }
+    let mut times = Vec::new();
+    for id in (ids as u128 + 1)..=(ids as u128 + 40) {
+        db.assert_claim(&session, claim(id).with_payload(vec![0u8; 200]))
+            .unwrap();
+        let started = Instant::now();
+        db.commit(&session).unwrap();
+        times.push(started.elapsed());
+    }
+    times.sort();
+    times[times.len() / 2]
+}
+
+/// S5: commit cost must stop growing with the ledger. Release-only; debug
+/// is too slow and too noisy for the 2× bound.
+#[test]
+#[ignore = "S5 bench, asserted in phase 5; run in release"]
+fn commit_p50_at_100k_ids_is_at_most_twice_1k() {
+    if cfg!(debug_assertions) {
+        eprintln!("skipping S5 scale gate in debug; run with --release");
+        return;
+    }
+    let p50_1k = commit_p50_at(1_000);
+    let p50_100k = commit_p50_at(100_000);
+    eprintln!("commit p50: 1k ids {p50_1k:?}, 100k ids {p50_100k:?}");
+    assert!(
+        p50_100k <= p50_1k.saturating_mul(2),
+        "commit p50 at 100k ids {p50_100k:?} exceeded 2× the p50 at 1k ids {p50_1k:?}"
+    );
+}
+
 #[test]
 fn commit_latency_at_ninety_percent_is_within_twice_ten_percent() {
     for sessions in [1usize, 2] {
