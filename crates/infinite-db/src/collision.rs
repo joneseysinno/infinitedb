@@ -17,6 +17,11 @@ pub struct CollisionEvaluation {
     pub revisions: Vec<RevisionId>,
 }
 
+/// Result of a successful intent commit.
+///
+/// `Ok` means the commit is durable and visible. `Err` means it is not
+/// visible now. The one exception is a poisoned session after a failed WAL
+/// rollback: reopen may still admit that last intent (D-050-23).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct IntentCommitOutcome {

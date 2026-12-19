@@ -8,6 +8,9 @@
 //! Embedded commits append without fsync; a checkpoint fsyncs the file, and
 //! recovery rebuilds a lagging log from session WALs (D-050-23).
 //!
+//! v2 records are `len: u32`, body, `blake3[..8]`. The reader still accepts
+//! v1 (`IDB_CMT2`) files and open converts them to v2.
+//!
 //! One I/O thread owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
@@ -22,7 +25,8 @@ use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::session::VersionVector;
 
-const MAGIC: &[u8; 8] = b"IDB_CMT2";
+const MAGIC_V1: &[u8; 8] = b"IDB_CMT2";
+const MAGIC_V2: &[u8; 8] = b"IDB_CMT3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRecord {
@@ -42,6 +46,7 @@ struct Stored {
 enum Cmd {
     Append(CommitRecord, bool, mpsc::Sender<io::Result<()>>),
     Sync(mpsc::Sender<io::Result<()>>),
+    Rewrite(Vec<CommitRecord>, mpsc::Sender<io::Result<()>>),
     Find(SessionId, RevisionId, mpsc::Sender<Option<CommitRecord>>),
     Records(mpsc::Sender<Vec<CommitRecord>>),
     Shutdown,
@@ -56,9 +61,10 @@ impl CommitLog {
     pub fn open(root: &Path) -> io::Result<Self> {
         let dir = root.join("meta");
         fs::create_dir_all(&dir)?;
+        discard_tmp(root);
         let path = dir.join("commits.bin");
         let records = if path.exists() {
-            read_records(&path)?
+            read_records(&path, None)?
         } else {
             Vec::new()
         };
@@ -87,6 +93,15 @@ impl CommitLog {
     pub fn sync(&self) -> io::Result<()> {
         let (done_tx, done_rx) = mpsc::channel();
         self.tx.send(Cmd::Sync(done_tx)).map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())?
+    }
+
+    /// Replace the on-disk log and the worker's in-memory records.
+    pub fn rewrite(&self, records: Vec<CommitRecord>) -> io::Result<()> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::Rewrite(records, done_tx))
+            .map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
     }
 
@@ -123,7 +138,7 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
             Cmd::Append(record, sync, done) => {
                 let delta = delta_from(&current, &record.vector);
                 let result = match file.as_mut() {
-                    Some(file) => append_record(file, &path, &record, &delta, sync),
+                    Some(file) => append_record(file, &record, &delta, sync),
                     None => Err(broken()),
                 };
                 if result.is_ok() {
@@ -144,22 +159,37 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
                 };
                 let _ = done.send(result);
             }
+            Cmd::Rewrite(next, done) => {
+                // Windows cannot rename over a file this process still holds.
+                file = None;
+                let result = (|| {
+                    let root = path
+                        .parent()
+                        .and_then(|meta| meta.parent())
+                        .unwrap_or_else(|| Path::new("."));
+                    rewrite(root, &next)?;
+                    let stored = stored_from_records(&next);
+                    file = Some(open_log(&path)?);
+                    Ok(stored)
+                })();
+                match result {
+                    Ok(stored) => {
+                        records = stored;
+                        current = replay(&records, records.len());
+                        let _ = done.send(Ok(()));
+                    }
+                    Err(err) => {
+                        file = open_log(&path).ok();
+                        let _ = done.send(Err(err));
+                    }
+                }
+            }
             Cmd::Find(session, revision, done) => {
                 let found = find_record(&records, session, revision);
                 let _ = done.send(found);
             }
             Cmd::Records(done) => {
-                let out = (0..records.len())
-                    .map(|index| {
-                        let stored = &records[index];
-                        CommitRecord {
-                            session: stored.session,
-                            first: stored.first,
-                            last: stored.last,
-                            vector: VersionVector(replay(&records, index + 1)),
-                        }
-                    })
-                    .collect();
+                let out = records_to_public(&records);
                 let _ = done.send(out);
             }
         }
@@ -173,47 +203,124 @@ fn open_log(path: &Path) -> io::Result<File> {
         .read(true)
         .open(path)?;
     if file.metadata()?.len() == 0 {
-        file.write_all(MAGIC)?;
+        file.write_all(MAGIC_V2)?;
         file.sync_all()?;
     }
     Ok(file)
 }
 
+fn tmp_path(root: &Path) -> PathBuf {
+    root.join("meta").join("commits.bin.tmp")
+}
+
+/// Drop an interrupted rewrite. The previous `commits.bin` is intact.
+pub fn discard_tmp(root: &Path) {
+    let tmp = tmp_path(root);
+    if tmp.exists() {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+fn fsync_meta_dir(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(root.join("meta"))?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
+    Ok(())
+}
+
 /// Replace `meta/commits.bin` with `records`. Recovery uses this after
-/// rebuilding a lagging log from session WALs.
+/// rebuilding a lagging log from session WALs. The rewrite is atomic:
+/// tmp, fsync, rename. The `CommitLog` worker is not open yet.
 pub fn rewrite(root: &Path, records: &[CommitRecord]) -> io::Result<()> {
     let dir = root.join("meta");
     fs::create_dir_all(&dir)?;
-    let path = dir.join("commits.bin");
-    let mut bytes = Vec::from(MAGIC.as_slice());
-    let mut current = BTreeMap::new();
-    for record in records {
-        let delta = delta_from(&current, &record.vector);
-        write_record(&mut bytes, record, &delta);
-        apply_delta(&mut current, &delta);
+    let tmp = tmp_path(root);
+    let bytes = encode_v2(records);
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
     }
-    fs::write(&path, bytes)?;
-    let file = OpenOptions::new().write(true).open(&path)?;
-    file.sync_all()
+    fs::rename(&tmp, dir.join("commits.bin"))?;
+    fsync_meta_dir(root)?;
+    Ok(())
 }
 
 pub fn load(root: &Path) -> io::Result<Vec<CommitRecord>> {
+    load_with_floor(root, None)
+}
+
+pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<CommitRecord>> {
     let path = root.join("meta").join("commits.bin");
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let stored = read_records(&path)?;
-    Ok((0..stored.len())
+    let stored = read_records(&path, synced_len)?;
+    Ok(records_to_public(&stored))
+}
+
+/// If `commits.bin` is a v1 file, rewrite it as v2. Returns true when a
+/// conversion ran, so the caller can ignore a stale checkpoint length.
+pub fn convert_v1_if_needed(root: &Path) -> io::Result<bool> {
+    let path = root.join("meta").join("commits.bin");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.len() >= MAGIC_V1.len() && &bytes[..MAGIC_V1.len()] == MAGIC_V1 {
+        let records = load(root)?;
+        rewrite(root, &records)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn records_to_public(records: &[Stored]) -> Vec<CommitRecord> {
+    (0..records.len())
         .map(|index| {
-            let record = &stored[index];
+            let record = &records[index];
             CommitRecord {
                 session: record.session,
                 first: record.first,
                 last: record.last,
-                vector: VersionVector(replay(&stored, index + 1)),
+                vector: VersionVector(replay(records, index + 1)),
             }
         })
-        .collect())
+        .collect()
+}
+
+fn stored_from_records(records: &[CommitRecord]) -> Vec<Stored> {
+    let mut current = BTreeMap::new();
+    let mut stored = Vec::with_capacity(records.len());
+    for record in records {
+        let delta = delta_from(&current, &record.vector);
+        apply_delta(&mut current, &delta);
+        stored.push(Stored {
+            session: record.session,
+            first: record.first,
+            last: record.last,
+            delta,
+        });
+    }
+    stored
+}
+
+fn encode_v2(records: &[CommitRecord]) -> Vec<u8> {
+    let mut bytes = Vec::from(MAGIC_V2.as_slice());
+    let stored = stored_from_records(records);
+    for record in &stored {
+        write_record_v2(&mut bytes, record);
+    }
+    bytes
 }
 
 fn find_record(
@@ -259,21 +366,27 @@ fn delta_from(
 
 fn append_record(
     file: &mut File,
-    path: &Path,
     record: &CommitRecord,
     delta: &[(SessionId, RevisionId)],
     sync: bool,
 ) -> io::Result<()> {
     let mut bytes = Vec::new();
     if file.metadata()?.len() == 0 {
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(MAGIC_V2);
     }
-    write_record(&mut bytes, record, delta);
+    write_record_v2(
+        &mut bytes,
+        &Stored {
+            session: record.session,
+            first: record.first,
+            last: record.last,
+            delta: delta.to_vec(),
+        },
+    );
     file.write_all(&bytes)?;
     if sync {
         file.sync_all()?;
     }
-    let _ = path;
     Ok(())
 }
 
@@ -281,21 +394,31 @@ fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "commit log thread stopped")
 }
 
-fn read_records(path: &Path) -> io::Result<Vec<Stored>> {
+fn read_records(path: &Path, synced_len: Option<u64>) -> io::Result<Vec<Stored>> {
     let bytes = fs::read(path)?;
-    if bytes.len() < MAGIC.len() {
+    if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if &bytes[..MAGIC.len()] != MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "commit log magic mismatch",
-        ));
+    if bytes.len() >= MAGIC_V2.len() && &bytes[..MAGIC_V2.len()] == MAGIC_V2 {
+        return read_records_v2(&bytes, synced_len);
     }
-    let mut pos = MAGIC.len();
+    if bytes.len() >= MAGIC_V1.len() && &bytes[..MAGIC_V1.len()] == MAGIC_V1 {
+        return read_records_v1(&bytes);
+    }
+    if bytes.len() < MAGIC_V1.len() {
+        return finish_commit_load(synced_len, Vec::new(), 0);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "commit log magic mismatch",
+    ))
+}
+
+fn read_records_v1(bytes: &[u8]) -> io::Result<Vec<Stored>> {
+    let mut pos = MAGIC_V1.len();
     let mut records = Vec::new();
     while pos < bytes.len() {
-        match read_record(&bytes, &mut pos) {
+        match read_record_body(bytes, &mut pos) {
             Ok(Some(record)) => records.push(record),
             Ok(None) => break,
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -305,18 +428,75 @@ fn read_records(path: &Path) -> io::Result<Vec<Stored>> {
     Ok(records)
 }
 
-fn write_record(out: &mut Vec<u8>, record: &CommitRecord, delta: &[(SessionId, RevisionId)]) {
+fn read_records_v2(bytes: &[u8], synced_len: Option<u64>) -> io::Result<Vec<Stored>> {
+    let mut pos = MAGIC_V2.len();
+    let mut records = Vec::new();
+    while pos < bytes.len() {
+        let record_start = pos;
+        if bytes.len() - pos < 4 {
+            return finish_commit_load(synced_len, records, record_start as u64);
+        }
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if len == 0 {
+            return finish_commit_load(synced_len, records, record_start as u64);
+        }
+        if bytes.len() - pos < len + 8 {
+            return finish_commit_load(synced_len, records, record_start as u64);
+        }
+        let body = &bytes[pos..pos + len];
+        let checksum = &bytes[pos + len..pos + len + 8];
+        if &blake3::hash(body).as_bytes()[..8] != checksum {
+            return finish_commit_load(synced_len, records, record_start as u64);
+        }
+        let mut body_pos = 0usize;
+        match read_record_body(body, &mut body_pos) {
+            Ok(Some(record)) if body_pos == body.len() => {
+                records.push(record);
+                pos += len + 8;
+            }
+            _ => return finish_commit_load(synced_len, records, record_start as u64),
+        }
+    }
+    finish_commit_load(synced_len, records, bytes.len() as u64)
+}
+
+fn finish_commit_load(
+    synced_len: Option<u64>,
+    records: Vec<Stored>,
+    stop: u64,
+) -> io::Result<Vec<Stored>> {
+    if let Some(floor) = synced_len {
+        if stop < floor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "commits.bin corrupt below its checkpointed length",
+            ));
+        }
+    }
+    Ok(records)
+}
+
+fn write_record_v2(out: &mut Vec<u8>, record: &Stored) {
+    let mut body = Vec::new();
+    write_record_body(&mut body, record);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&blake3::hash(&body).as_bytes()[..8]);
+}
+
+fn write_record_body(out: &mut Vec<u8>, record: &Stored) {
     out.extend_from_slice(&record.session.0.to_le_bytes());
     out.extend_from_slice(&record.first.stamp().pack().to_le_bytes());
     out.extend_from_slice(&record.last.stamp().pack().to_le_bytes());
-    out.extend_from_slice(&(delta.len() as u32).to_le_bytes());
-    for (session, revision) in delta {
+    out.extend_from_slice(&(record.delta.len() as u32).to_le_bytes());
+    for (session, revision) in &record.delta {
         out.extend_from_slice(&session.0.to_le_bytes());
         out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
     }
 }
 
-fn read_record(bytes: &[u8], pos: &mut usize) -> io::Result<Option<Stored>> {
+fn read_record_body(bytes: &[u8], pos: &mut usize) -> io::Result<Option<Stored>> {
     if *pos == bytes.len() {
         return Ok(None);
     }

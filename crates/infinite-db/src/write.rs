@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::lock_audit::{unwrap_read, unwrap_write};
+use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 
 use std::time::Duration;
 
@@ -56,6 +56,9 @@ pub struct Database {
     fail_sync: Arc<AtomicBool>,
     fail_shard_hold: Arc<AtomicBool>,
     fail_checkpoint: Arc<AtomicBool>,
+    fail_next_checkpoint: Arc<AtomicBool>,
+    last_checkpoint_error: Mutex<Option<String>>,
+    rewrite_commits: AtomicBool,
     next_hold: AtomicU64,
     commits: CommitLog,
     next_commit_seq: AtomicU64,
@@ -126,6 +129,9 @@ impl Database {
             fail_sync: Arc::new(AtomicBool::new(false)),
             fail_shard_hold: Arc::new(AtomicBool::new(false)),
             fail_checkpoint: Arc::new(AtomicBool::new(false)),
+            fail_next_checkpoint: Arc::new(AtomicBool::new(false)),
+            last_checkpoint_error: Mutex::new(None),
+            rewrite_commits: AtomicBool::new(false),
             next_hold: AtomicU64::new(1),
             commits,
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
@@ -158,6 +164,26 @@ impl Database {
     /// clearing this flag. Recovery then rebuilds from the session WAL.
     pub fn testing_skip_checkpoint(&self) {
         self.fail_checkpoint.store(true, Ordering::SeqCst);
+    }
+
+    /// Next `checkpoint` returns an I/O error. `commit` still returns `Ok`.
+    pub fn testing_fail_next_checkpoint(&self) {
+        self.fail_next_checkpoint.store(true, Ordering::SeqCst);
+    }
+
+    /// Last checkpoint or post-publish commit-log failure, if any.
+    pub fn checkpoint_health(&self) -> Option<String> {
+        unwrap_lock(&self.last_checkpoint_error).clone()
+    }
+
+    /// Test-only: whether `session` still holds the unpublished guard.
+    #[doc(hidden)]
+    pub fn testing_session_held(&self, session: SessionId) -> bool {
+        self.store.testing_is_held(session)
+    }
+
+    fn note_checkpoint_error(&self, err: impl ToString) {
+        *unwrap_lock(&self.last_checkpoint_error) = Some(err.to_string());
     }
 
     /// Run `hook` inside `commit` at each [`CommitStage`]. Test-only.
@@ -378,13 +404,19 @@ impl Database {
         }
         let (_checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
-        self.store.hold_unpublished(session.id());
-        let outcome = self.finish_commit(session, checkpoint, claims)?;
+        let hold = self.store.hold_unpublished(session.id());
+        let outcome = self.finish_commit(session, checkpoint, claims);
+        if outcome.is_err() {
+            // The WAL fsync already landed. Keep the log so reopen can
+            // finish the unpublished intent.
+            self.store.retain_wal(session.id());
+        }
+        drop(hold);
         drop(gate);
         if self.embedded() {
-            self.maybe_checkpoint()?;
+            self.maybe_checkpoint();
         }
-        Ok(outcome)
+        outcome
     }
 
     pub fn commit_session_intent(
@@ -411,13 +443,17 @@ impl Database {
             .take_durable_pending(durable)
             .map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
-        self.store.hold_unpublished(session.id());
-        let outcome = self.finish_commit(session, checkpoint, claims)?;
+        let hold = self.store.hold_unpublished(session.id());
+        let outcome = self.finish_commit(session, checkpoint, claims);
+        if outcome.is_err() {
+            self.store.retain_wal(session.id());
+        }
+        drop(hold);
         drop(gate);
         if self.embedded() {
-            self.maybe_checkpoint()?;
+            self.maybe_checkpoint();
         }
-        Ok(outcome)
+        outcome
     }
 
     fn finish_commit(
@@ -453,13 +489,22 @@ impl Database {
                 self.store.mark_replication(session.id(), through)?;
             }
             let first = claims.first().map(Claim::revision).unwrap_or(through);
-            self.record_commit(session.id(), first, through)?;
+            if let Err(err) = self.record_commit(session.id(), first, through) {
+                if self.embedded() {
+                    // Durable through the WAL; recovery rebuilds commits.bin.
+                    // Until the next checkpoint rewrite, cut_for_revision for
+                    // this commit returns an error.
+                    self.note_checkpoint_error(&err);
+                    self.rewrite_commits.store(true, Ordering::SeqCst);
+                } else {
+                    return Err(err);
+                }
+            }
             self.note_commit_stage(CommitStage::AfterRecordCommit);
             if !self.embedded() {
                 session.truncate_committed_wal()?;
             }
         }
-        self.store.release_unpublished(session.id());
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
@@ -467,12 +512,13 @@ impl Database {
         })
     }
 
-    fn maybe_checkpoint(&self) -> Result<(), EngineError> {
+    fn maybe_checkpoint(&self) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
         if self.checkpoint_commits > 0 && n >= self.checkpoint_commits {
-            self.checkpoint()?;
+            if let Err(err) = self.checkpoint() {
+                self.note_checkpoint_error(err);
+            }
         }
-        Ok(())
     }
 
     /// Fsync shards and `commits.bin`, persist retirement markers, then
@@ -485,10 +531,19 @@ impl Database {
         if self.fail_checkpoint.load(Ordering::SeqCst) {
             return Ok(());
         }
+        if self.fail_next_checkpoint.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Io(std::io::Error::other(
+                "injected checkpoint failure",
+            )));
+        }
         let mut shards = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
             let len = shard.sync()?;
             shards.push((index as u16, len));
+        }
+        if self.rewrite_commits.load(Ordering::SeqCst) {
+            self.rebuild_commits_from_wals()?;
+            self.rewrite_commits.store(false, Ordering::SeqCst);
         }
         self.commits.sync()?;
         crate::checkpoint::write(
@@ -500,8 +555,52 @@ impl Database {
         )?;
         self.store.persist_markers()?;
         self.store.truncate_live_wals()?;
-        self.store.gc_checkpointed_logs()?;
+        if let Err(err) = self.store.gc_checkpointed_logs() {
+            self.note_checkpoint_error(&err);
+            return Err(err.into());
+        }
         self.since_checkpoint.store(0, Ordering::SeqCst);
+        *unwrap_lock(&self.last_checkpoint_error) = None;
+        Ok(())
+    }
+
+    fn rebuild_commits_from_wals(&self) -> Result<(), EngineError> {
+        let mut records = self.commits.records();
+        let mut seen: BTreeSet<(u32, RevisionId, RevisionId)> = records
+            .iter()
+            .map(|record| (record.session.0, record.first, record.last))
+            .collect();
+        let mut missing = Vec::new();
+        for session in crate::session_wal::list_session_wal_ids(&self.root)? {
+            let frames = crate::session_wal::SessionWalReader::open(&self.root, session)
+                .and_then(|reader| reader.read_committed_frames())?;
+            for frame in frames {
+                if let crate::session_wal::SessionWalFrame::Intent(checkpoint) = frame {
+                    if seen.insert((
+                        session.0,
+                        checkpoint.first_revision,
+                        checkpoint.last_revision,
+                    )) {
+                        missing.push((session, checkpoint));
+                    }
+                }
+            }
+        }
+        missing.sort_by_key(|(_, checkpoint)| (checkpoint.commit_seq, checkpoint.last_revision));
+        let mut vector = records
+            .last()
+            .map(|record| record.vector.clone())
+            .unwrap_or_else(|| crate::session::VersionVector(BTreeMap::new()));
+        for (session, checkpoint) in missing {
+            vector.0.insert(session, checkpoint.last_revision);
+            records.push(CommitRecord {
+                session,
+                first: checkpoint.first_revision,
+                last: checkpoint.last_revision,
+                vector: vector.clone(),
+            });
+        }
+        self.commits.rewrite(records)?;
         Ok(())
     }
 

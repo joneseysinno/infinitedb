@@ -113,8 +113,24 @@ pub struct SessionWalStore {
     live: Mutex<BTreeSet<u32>>,
     writers: Mutex<BTreeMap<u32, std::sync::Weak<Mutex<Option<SessionWalWriter>>>>>,
     held: Mutex<BTreeSet<u32>>,
+    /// Sessions whose WAL holds a durable intent that is not yet on the shards.
+    /// Checkpoint must not truncate or gc these logs.
+    retain_wal: Mutex<BTreeSet<u32>>,
     policy: ReplicationGatePolicy,
     defer_persist: bool,
+}
+
+/// Releases the unpublished hold when the commit path returns, including `?`.
+#[must_use]
+pub struct UnpublishedHold<'a> {
+    store: &'a SessionWalStore,
+    session: SessionId,
+}
+
+impl Drop for UnpublishedHold<'_> {
+    fn drop(&mut self) {
+        self.store.release_unpublished(self.session);
+    }
 }
 
 impl SessionWalStore {
@@ -127,6 +143,7 @@ impl SessionWalStore {
             live: Mutex::new(BTreeSet::new()),
             writers: Mutex::new(BTreeMap::new()),
             held: Mutex::new(BTreeSet::new()),
+            retain_wal: Mutex::new(BTreeSet::new()),
             policy,
             defer_persist: policy == ReplicationGatePolicy::NotApplicable,
         });
@@ -222,16 +239,35 @@ impl SessionWalStore {
         unwrap_lock(&self.writers).insert(session.0, writer);
     }
 
-    pub fn hold_unpublished(&self, session: SessionId) {
+    pub fn hold_unpublished(&self, session: SessionId) -> UnpublishedHold<'_> {
         unwrap_lock(&self.held).insert(session.0);
+        UnpublishedHold {
+            store: self,
+            session,
+        }
     }
 
-    pub fn release_unpublished(&self, session: SessionId) {
+    fn release_unpublished(&self, session: SessionId) {
         unwrap_lock(&self.held).remove(&session.0);
     }
 
     fn is_held(&self, session: SessionId) -> bool {
         unwrap_lock(&self.held).contains(&session.0)
+    }
+
+    /// Keep this session's WAL across checkpoint until reopen recovers it.
+    pub fn retain_wal(&self, session: SessionId) {
+        unwrap_lock(&self.retain_wal).insert(session.0);
+    }
+
+    fn is_retained(&self, session: SessionId) -> bool {
+        unwrap_lock(&self.retain_wal).contains(&session.0)
+    }
+
+    /// Test-only: whether `session` still holds the unpublished guard.
+    #[doc(hidden)]
+    pub fn testing_is_held(&self, session: SessionId) -> bool {
+        self.is_held(session)
     }
 
     pub fn truncate_live_wals(&self) -> io::Result<()> {
@@ -240,7 +276,7 @@ impl SessionWalStore {
             .filter_map(|(id, writer)| writer.upgrade().map(|writer| (*id, writer)))
             .collect();
         for (id, writer) in writers {
-            if self.is_held(SessionId(id)) {
+            if self.is_held(SessionId(id)) || self.is_retained(SessionId(id)) {
                 continue;
             }
             let mut slot = unwrap_lock(&writer);
@@ -347,12 +383,21 @@ impl SessionWalStore {
                 continue;
             }
             let session = SessionId(id);
-            if self.is_live(session) || self.is_held(session) {
+            if self.is_live(session) || self.is_held(session) || self.is_retained(session) {
                 continue;
             }
-            let frames = crate::session_wal::SessionWalReader::open(&self.root, session)
+            let frames = match crate::session_wal::SessionWalReader::open(&self.root, session)
                 .and_then(|reader| reader.read_committed_frames())
-                .unwrap_or_default();
+            {
+                Ok(frames) => frames,
+                Err(err) => {
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("session {id} wal unreadable during gc: {err}"),
+                    ));
+                }
+            };
+            // Header-only logs are finished. An unreadable log is not empty.
             let finished = frames.is_empty()
                 || matches!(
                     frames.last(),
@@ -397,7 +442,7 @@ impl SessionWalStore {
                 continue;
             }
             let session = SessionId(id);
-            if self.is_live(session) || self.is_held(session) {
+            if self.is_live(session) || self.is_held(session) || self.is_retained(session) {
                 continue;
             }
             let keep = match self.policy {

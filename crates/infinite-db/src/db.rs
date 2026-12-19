@@ -92,6 +92,11 @@ impl InfiniteDb {
         self.inner.commit(session)
     }
 
+    /// Last checkpoint or post-publish commit-log failure, if any.
+    pub fn checkpoint_health(&self) -> Option<String> {
+        self.inner.checkpoint_health()
+    }
+
     /// Every stored revision of `id` visible in `view`, revision order.
     /// [`Self::history`] is the revisions since the last tombstone.
     pub fn fetch(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {

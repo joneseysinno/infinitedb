@@ -87,6 +87,8 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     fs::create_dir_all(root)?;
     format::ensure_v6(root)?;
     crate::checkpoint::discard_tmp(root);
+    crate::commit_log::discard_tmp(root);
+    let converted_v1 = crate::commit_log::convert_v1_if_needed(root)?;
     let checkpoint = crate::checkpoint::load(root)?;
     let shard_count = options.shard_count.max(1);
     let mut options = options;
@@ -152,7 +154,12 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     for (index, claims) in fresh.iter().enumerate() {
         append_claims(&shard_path(root, index), claims)?;
     }
-    let next_commit_seq = rebuild_commit_log(root, &wal_commits)?;
+    let commits_floor = if converted_v1 {
+        None
+    } else {
+        checkpoint.as_ref().map(|record| record.commits_len)
+    };
+    let next_commit_seq = rebuild_commit_log(root, &wal_commits, commits_floor)?;
     for session in recovered_sessions {
         let mut writer = SessionWalWriter::open(root, session)?;
         // Recovery has no live pending batch; clearing it is correct.
@@ -209,8 +216,12 @@ struct WalCommit {
     checkpoint: IntentCheckpoint,
 }
 
-fn rebuild_commit_log(root: &Path, wal_commits: &[WalCommit]) -> Result<u64, EngineError> {
-    let mut records = commit_log::load(root)?;
+fn rebuild_commit_log(
+    root: &Path,
+    wal_commits: &[WalCommit],
+    commits_floor: Option<u64>,
+) -> Result<u64, EngineError> {
+    let mut records = commit_log::load_with_floor(root, commits_floor)?;
     let mut seen: HashSet<(u32, RevisionId, RevisionId)> = records
         .iter()
         .map(|record| (record.session.0, record.first, record.last))
@@ -248,9 +259,10 @@ fn rebuild_commit_log(root: &Path, wal_commits: &[WalCommit]) -> Result<u64, Eng
         });
         next_seq = next_seq.max(commit.checkpoint.commit_seq.saturating_add(1));
     }
-    if !wal_commits.is_empty() {
-        commit_log::rewrite(root, &records)?;
-    }
+    // Recovery rewrites `commits.bin` as v2 so a torn or zero-filled tail
+    // and a leftover v1 file cannot survive open. The CommitLog worker
+    // opens its handle after this rename.
+    commit_log::rewrite(root, &records)?;
     for commit in wal_commits {
         next_seq = next_seq.max(commit.checkpoint.commit_seq.saturating_add(1));
     }

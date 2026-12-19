@@ -369,8 +369,11 @@ between that WAL fsync and the shard write.
 
 `WriteSession::close` and the last drop of a session leave a finished WAL
 until the next checkpoint, unless the log is already truncated to its
-header. A pending intent is left on disk so reopen can record
-`InterruptedSessionIntent`. A live writer blocks `retire_session_wal`. Open
+header. Since 0.5.2 a dropped session's uncommitted claims live only in
+memory, so reopen no longer records `InterruptedSessionIntent` for them.
+`InterruptedSessionIntent` now means claim frames reached a synced WAL
+without their intent, which only `Required` and the two-step
+`sync_session_wal` path can produce. A live writer blocks `retire_session_wal`. Open
 replays leftover logs, then deletes finished `.wal` and orphan `.retire`
 files. Quarantined corrupt logs stay. `Required` replication still
 truncates the WAL on commit and waits for an explicit replication mark
@@ -423,6 +426,27 @@ once. That fsync is the durability boundary. Shard tails, `commits.bin`,
 and `.retire` markers are written without fsync and become durable at a
 checkpoint. Each intent frame carries a monotonic commit sequence so
 recovery can rebuild `commits.bin` in commit order across sessions.
+
+A failed WAL sync rolls the intent frame back and keeps the session's
+pending claims, so the same `commit` can be retried. If that rollback
+itself fails, the writer is poisoned: later appends fail, and `discard`
+still drops pending. The last intent of a poisoned session may or may not
+be admitted on reopen.
+
+On the embedded profile, `commit` never returns `Err` after publish.
+A checkpoint failure is stored in `checkpoint_health` and retried on the
+next commit. A `commits.bin` append failure after publish is treated the
+same way; until the next checkpoint rewrites the log from the WALs,
+`cut_for_revision` for that commit returns an error. Explicit
+`checkpoint`, `seal`, `compact`, and close still return the error.
+`Required` still propagates both failures.
+
+`commit_seq` is taken before the WAL sync; `commits.bin` is appended in
+publish order. Under concurrent commits a rebuilt `commits.bin` can order
+two overlapping commits differently than the live file did. As-of order
+between commits that overlapped in time is the `commit_seq` order after a
+crash and the publish order before it; both are valid serializations.
+Gaps in `commit_seq` are allowed.
 
 A checkpoint fsyncs every dirty shard tail, fsyncs `commits.bin`, persists
 retirement markers, truncates live WALs, and deletes idle logs whose last
