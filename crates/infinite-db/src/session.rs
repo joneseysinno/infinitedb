@@ -408,6 +408,7 @@ impl WriteSession {
     ///
     /// Those revisions are marked failed, so seal watermarks do not stall.
     /// The WAL is truncated to its header. Nothing is published.
+    /// Works on a poisoned writer and drops pending.
     pub fn discard(&self) -> Result<(), EngineError> {
         if self.inner.handles.load(Ordering::SeqCst) != 1 {
             return Err(EngineError::Intent(
@@ -489,6 +490,28 @@ impl WriteSession {
             return Ok(());
         };
         writer.sync_group()
+    }
+
+    pub(crate) fn wal_mark(&self) -> crate::session_wal::PendingMark {
+        let writer = unwrap_lock(self.inner.writer.as_ref());
+        writer
+            .as_ref()
+            .map(crate::session_wal::SessionWalWriter::mark)
+            .unwrap_or(crate::session_wal::PendingMark {
+                pending_len: 0,
+                pending_bytes: 0,
+            })
+    }
+
+    pub(crate) fn wal_rollback_to(&self, mark: crate::session_wal::PendingMark) {
+        let mut writer = unwrap_lock(self.inner.writer.as_ref());
+        if let Some(writer) = writer.as_mut() {
+            writer.rollback_to(mark);
+        }
+    }
+
+    pub(crate) fn peek_checkpoint(&self) -> Result<IntentCheckpoint, String> {
+        unwrap_lock(&self.inner.pending).build_checkpoint()
     }
 
     pub(crate) fn truncate_committed_wal(&self) -> std::io::Result<()> {

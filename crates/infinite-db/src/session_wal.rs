@@ -37,6 +37,24 @@ const TAG_INTENT: u8 = 2;
 pub static TEST_FAIL_SESSION_WAL_SYNC: AtomicBool = AtomicBool::new(false);
 #[doc(hidden)]
 pub static TEST_FAIL_SESSION_WAL_SYNC_ARMED: AtomicBool = AtomicBool::new(false);
+/// Fail after the pending bytes and header are written, just before `sync_all`.
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE: AtomicBool = AtomicBool::new(false);
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE_ARMED: AtomicBool = AtomicBool::new(false);
+/// Fail the rollback that follows a failed sync, poisoning the writer.
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_ROLLBACK: AtomicBool = AtomicBool::new(false);
+#[doc(hidden)]
+pub static TEST_FAIL_SESSION_WAL_ROLLBACK_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// In-memory pending batch position. [`SessionWalWriter::rollback_to`] drops
+/// frames appended after the mark, typically just the intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMark {
+    pub(crate) pending_len: usize,
+    pub(crate) pending_bytes: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionWalFrame {
@@ -51,6 +69,7 @@ pub struct SessionWalWriter {
     committed_len: u64,
     pending_bytes: u64,
     pending: Vec<u8>,
+    poisoned: bool,
 }
 
 impl SessionWalWriter {
@@ -80,7 +99,30 @@ impl SessionWalWriter {
             committed_len,
             pending_bytes: 0,
             pending: Vec::new(),
+            poisoned: false,
         })
+    }
+
+    fn check_poison(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(io::Error::other(
+                "session WAL poisoned after failed sync; open a new session",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn mark(&self) -> PendingMark {
+        PendingMark {
+            pending_len: self.pending.len(),
+            pending_bytes: self.pending_bytes,
+        }
+    }
+
+    pub fn rollback_to(&mut self, mark: PendingMark) {
+        self.pending.truncate(mark.pending_len);
+        self.pending_bytes = mark.pending_bytes;
     }
 
     pub fn session(&self) -> SessionId {
@@ -109,6 +151,7 @@ impl SessionWalWriter {
     }
 
     fn append_payload(&mut self, payload: &[u8]) -> io::Result<usize> {
+        self.check_poison()?;
         let len = payload.len() as u64;
         let checksum = blake3::hash(payload);
         self.pending.extend_from_slice(&len.to_le_bytes());
@@ -120,21 +163,63 @@ impl SessionWalWriter {
     }
 
     /// Write the pending batch, publish the durable length, and fsync once.
-    /// Injected failures leave the header where the caller last observed it.
+    /// On failure the file, header, `pending`, and `committed_len` stay as
+    /// they were before the call, unless rollback itself fails and poisons
+    /// the writer.
     pub fn sync_group(&mut self) -> io::Result<()> {
+        self.check_poison()?;
         if TEST_FAIL_SESSION_WAL_SYNC_ARMED.load(Ordering::SeqCst)
             && TEST_FAIL_SESSION_WAL_SYNC.swap(false, Ordering::SeqCst)
         {
             return Err(io::Error::other("injected session wal fsync failure"));
         }
+        let start_len = self.committed_len;
+        let write_result = self.write_pending_and_header(start_len);
+        match write_result {
+            Ok(()) => {
+                self.committed_len = start_len.saturating_add(self.pending_bytes);
+                self.pending.clear();
+                self.pending_bytes = 0;
+                self.file.seek(SeekFrom::End(0))?;
+                Ok(())
+            }
+            Err(err) => {
+                if let Err(_rollback) = self.rollback_failed_sync(start_len) {
+                    self.poisoned = true;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn write_pending_and_header(&mut self, start_len: u64) -> io::Result<()> {
+        self.file.seek(SeekFrom::End(0))?;
         if !self.pending.is_empty() {
             self.file.write_all(&self.pending)?;
-            self.pending.clear();
         }
-        self.committed_len = self.committed_len.saturating_add(self.pending_bytes);
-        self.pending_bytes = 0;
+        let new_len = start_len.saturating_add(self.pending_bytes);
         self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        self.file.write_all(&self.committed_len.to_le_bytes())?;
+        self.file.write_all(&new_len.to_le_bytes())?;
+        if TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE_ARMED.load(Ordering::SeqCst)
+            && TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE.swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other(
+                "injected session wal fsync failure after write",
+            ));
+        }
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn rollback_failed_sync(&mut self, start_len: u64) -> io::Result<()> {
+        if TEST_FAIL_SESSION_WAL_ROLLBACK_ARMED.load(Ordering::SeqCst)
+            && TEST_FAIL_SESSION_WAL_ROLLBACK.swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected session wal rollback failure"));
+        }
+        self.file.set_len(start_len)?;
+        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        self.file.write_all(&start_len.to_le_bytes())?;
         self.file.sync_all()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())

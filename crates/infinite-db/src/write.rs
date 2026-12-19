@@ -366,11 +366,17 @@ impl Database {
             )));
         }
         let gate = self.embedded_commit_gate();
-        let (checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
+        let checkpoint = session.peek_checkpoint().map_err(EngineError::Intent)?;
+        // A consumed commit_seq after a failed sync is fine; gaps are allowed (S7).
         let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
         let checkpoint = checkpoint.with_commit_seq(seq);
+        let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
-        session.sync_wal()?;
+        if let Err(err) = session.sync_wal() {
+            session.wal_rollback_to(mark);
+            return Err(err.into());
+        }
+        let (_checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
         self.store.hold_unpublished(session.id());
         let outcome = self.finish_commit(session, checkpoint, claims)?;
@@ -387,13 +393,23 @@ impl Database {
         durable: &DurableIntent,
     ) -> Result<IntentCommitOutcome, EngineError> {
         let gate = self.embedded_commit_gate();
-        let (checkpoint, claims, _medium) = session
-            .take_durable_pending(durable)
-            .map_err(EngineError::Intent)?;
+        if durable.session != session.id() {
+            return Err(EngineError::Intent(
+                "durable intent token session mismatch".into(),
+            ));
+        }
+        let checkpoint = session.peek_checkpoint().map_err(EngineError::Intent)?;
         let seq = self.next_commit_seq.fetch_add(1, Ordering::SeqCst);
         let checkpoint = checkpoint.with_commit_seq(seq);
+        let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
-        session.sync_wal()?;
+        if let Err(err) = session.sync_wal() {
+            session.wal_rollback_to(mark);
+            return Err(err.into());
+        }
+        let (_checkpoint, claims, _medium) = session
+            .take_durable_pending(durable)
+            .map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
         self.store.hold_unpublished(session.id());
         let outcome = self.finish_commit(session, checkpoint, claims)?;
