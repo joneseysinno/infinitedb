@@ -4,7 +4,7 @@
 //! sharing the previous block list and the sealed id index. The id index is
 //! rebuilt only when blocks change (open, seal, compact).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -12,7 +12,18 @@ use arc_swap::ArcSwap;
 use crate::block::SealedBlock;
 use crate::claim::Claim;
 use crate::id_index::IdIndex;
-use crate::ids::NodeId;
+use crate::ids::{NodeId, SpaceId};
+use crate::kind::Kind;
+use crate::tags::TagId;
+
+/// Latest-live tag key. Kind is stored so a scoped lookup can filter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TagIndexKey {
+    pub scope: SpaceId,
+    pub kind: Kind,
+    pub tag: TagId,
+    pub value: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct ShardView {
@@ -22,6 +33,14 @@ pub struct ShardView {
     pub segments: Arc<[Arc<[Claim]>]>,
     /// Per-segment `NodeId → offsets`. Point fetch does not scan the tail.
     tail_ids: Arc<[HashMap<NodeId, Vec<u32>>]>,
+    /// Highest revision of each id. Rebuilt on open, seal, and compact.
+    pub latest: Arc<HashMap<NodeId, Claim>>,
+    /// Non-tombstone revisions after the last tombstone.
+    pub since_tombstone: Arc<HashMap<NodeId, u64>>,
+    /// Every stored revision of each id, including tombstones.
+    pub revision_total: Arc<HashMap<NodeId, u64>>,
+    /// Latest-live `(scope, kind, TagId, value) → ids`.
+    pub tags: Arc<HashMap<TagIndexKey, HashSet<NodeId>>>,
 }
 
 impl ShardView {
@@ -31,6 +50,10 @@ impl ShardView {
             index: Arc::new(IdIndex::default()),
             segments: Arc::from([]),
             tail_ids: Arc::from([]),
+            latest: Arc::new(HashMap::new()),
+            since_tombstone: Arc::new(HashMap::new()),
+            revision_total: Arc::new(HashMap::new()),
+            tags: Arc::new(HashMap::new()),
         }
     }
 
@@ -84,24 +107,30 @@ impl ShardViewHandle {
     /// Replace blocks and the sealed id index. The tail becomes one segment.
     pub fn publish_full(&self, blocks: &[SealedBlock], tail: &[Claim]) {
         let segment: Arc<[Claim]> = Arc::from(tail.to_vec());
+        let mut all = Vec::new();
+        for block in blocks {
+            all.extend(block.claims.iter().cloned());
+        }
+        all.extend(tail.iter().cloned());
+        let derived = derive_maps(&all);
         let view = ShardView {
             index: Arc::new(IdIndex::from_blocks(blocks)),
             blocks: Arc::from(blocks.to_vec()),
-            tail_ids: Arc::from([index_segment(&segment)]),
+            tail_ids: if segment.is_empty() {
+                Arc::from([])
+            } else {
+                Arc::from([index_segment(&segment)])
+            },
             segments: if segment.is_empty() {
                 Arc::from([])
             } else {
                 Arc::from([segment])
             },
+            latest: Arc::new(derived.latest),
+            since_tombstone: Arc::new(derived.since_tombstone),
+            revision_total: Arc::new(derived.revision_total),
+            tags: Arc::new(derived.tags),
         };
-        if view.segments.is_empty() {
-            let view = ShardView {
-                tail_ids: Arc::from([]),
-                ..view
-            };
-            self.view.store(Arc::new(view));
-            return;
-        }
         self.view.store(Arc::new(view));
     }
 
@@ -137,13 +166,18 @@ impl ShardViewHandle {
             tail_ids.push(index_segment(&merged));
             segments.push(merged);
         }
-        let view = ShardView {
+        let mut next = ShardView {
             blocks: Arc::clone(&prev.blocks),
             index: Arc::clone(&prev.index),
             segments: Arc::from(segments),
             tail_ids: Arc::from(tail_ids),
+            latest: Arc::clone(&prev.latest),
+            since_tombstone: Arc::clone(&prev.since_tombstone),
+            revision_total: Arc::clone(&prev.revision_total),
+            tags: Arc::clone(&prev.tags),
         };
-        self.view.store(Arc::new(view));
+        refresh_ids(&mut next, &prev, segment.as_ref());
+        self.view.store(Arc::new(next));
     }
 }
 
@@ -187,6 +221,132 @@ pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
         }
     }
     out
+}
+
+struct DerivedMaps {
+    latest: HashMap<NodeId, Claim>,
+    since_tombstone: HashMap<NodeId, u64>,
+    revision_total: HashMap<NodeId, u64>,
+    tags: HashMap<TagIndexKey, HashSet<NodeId>>,
+}
+
+fn derive_maps(claims: &[Claim]) -> DerivedMaps {
+    let mut by_id: HashMap<NodeId, Vec<Claim>> = HashMap::new();
+    for claim in claims {
+        by_id.entry(claim.id()).or_default().push(claim.clone());
+    }
+    let mut latest = HashMap::new();
+    let mut since_tombstone = HashMap::new();
+    let mut revision_total = HashMap::new();
+    let mut tags = HashMap::new();
+    for (id, mut history) in by_id {
+        history.sort_by_key(Claim::revision);
+        apply_history(
+            id,
+            &history,
+            &mut latest,
+            &mut since_tombstone,
+            &mut revision_total,
+            &mut tags,
+        );
+    }
+    DerivedMaps {
+        latest,
+        since_tombstone,
+        revision_total,
+        tags,
+    }
+}
+
+fn refresh_ids(next: &mut ShardView, prev: &ShardView, added: &[Claim]) {
+    let mut ids: HashSet<NodeId> = HashSet::new();
+    for claim in added {
+        ids.insert(claim.id());
+    }
+    let mut latest = (*next.latest).clone();
+    let mut since_tombstone = (*next.since_tombstone).clone();
+    let mut revision_total = (*next.revision_total).clone();
+    let mut tags = (*next.tags).clone();
+    for id in ids {
+        if let Some(old) = latest.get(&id) {
+            unindex_tags(&mut tags, old);
+        }
+        let mut history = claims_for(prev, id);
+        history.extend(added.iter().filter(|claim| claim.id() == id).cloned());
+        history.sort_by_key(Claim::revision);
+        apply_history(
+            id,
+            &history,
+            &mut latest,
+            &mut since_tombstone,
+            &mut revision_total,
+            &mut tags,
+        );
+    }
+    next.latest = Arc::new(latest);
+    next.since_tombstone = Arc::new(since_tombstone);
+    next.revision_total = Arc::new(revision_total);
+    next.tags = Arc::new(tags);
+}
+
+fn apply_history(
+    id: NodeId,
+    history: &[Claim],
+    latest: &mut HashMap<NodeId, Claim>,
+    since_tombstone: &mut HashMap<NodeId, u64>,
+    revision_total: &mut HashMap<NodeId, u64>,
+    tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>,
+) {
+    revision_total.insert(id, history.len() as u64);
+    let mut count = 0u64;
+    for claim in history {
+        if claim.tombstone() {
+            count = 0;
+        } else {
+            count = count.saturating_add(1);
+        }
+    }
+    since_tombstone.insert(id, count);
+    if let Some(claim) = history.last() {
+        latest.insert(id, claim.clone());
+        index_tags(tags, claim);
+    }
+}
+
+fn index_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
+    if claim.tombstone() {
+        return;
+    }
+    for (tag, value) in claim.tags().iter() {
+        tags.entry(TagIndexKey {
+            scope: claim.scope(),
+            kind: claim.kind().clone(),
+            tag,
+            value,
+        })
+        .or_default()
+        .insert(claim.id());
+    }
+}
+
+fn unindex_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
+    if claim.tombstone() {
+        return;
+    }
+    for (tag, value) in claim.tags().iter() {
+        let key = TagIndexKey {
+            scope: claim.scope(),
+            kind: claim.kind().clone(),
+            tag,
+            value,
+        };
+        if let Some(ids) = tags.get_mut(&key) {
+            ids.remove(&claim.id());
+            if ids.is_empty() {
+                tags.remove(&key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

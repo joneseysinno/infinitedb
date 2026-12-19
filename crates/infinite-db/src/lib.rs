@@ -11,7 +11,7 @@
 //!
 //! Decisions: `SEMANTICS.md`. The storage shape is `STORAGE_CONTRACT.md`.
 
-/// Crate version. 0.5.0 is the storage-contract core.
+/// Crate version. 0.5.1 is the storage-contract core plus F-1 through F-10.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod claim;
 pub mod claim_codec;
 pub mod collision;
+pub mod commit_log;
 pub mod compaction;
 pub mod computation;
 pub mod db;
@@ -111,6 +112,7 @@ pub use session::{DurableIntent, VersionVector, WriteSession};
 pub use session_wal::{SessionWalFrame, SessionWalReader};
 pub use snapshot::Snapshot;
 pub use storage_error::StorageError;
+pub use tags::{TagId, TagSet};
 pub use traversal::{TraversalArrival, TraversalDirection, TraversalMode, TraversalSpec};
 pub use validate::encode_place_lanes;
 pub use void::{Presence, VoidOr, VoidState};
@@ -125,7 +127,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_5_0() {
-        assert_eq!(crate::VERSION, "0.5.0");
+    fn crate_version_is_0_5_1() {
+        assert_eq!(crate::VERSION, "0.5.1");
     }
 }

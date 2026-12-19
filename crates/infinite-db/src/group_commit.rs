@@ -16,6 +16,27 @@ pub const MAX_GROUP_BYTES: usize = 4 * 1024 * 1024;
 pub enum IoCommand {
     Write(Box<Claim>),
     WriteBatch(Vec<Claim>),
+    /// Keep a batch unpublished. The tail file is not written yet.
+    WriteHold {
+        token: u64,
+        claims: Vec<Claim>,
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
+    /// Write a held batch to the tail without publishing the view.
+    FlushHold {
+        token: u64,
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
+    /// Publish a previously held batch to readers.
+    PublishHold {
+        token: u64,
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
+    /// Drop a held batch that has not been written to the tail.
+    AbortHold {
+        token: u64,
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
     Sync {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },

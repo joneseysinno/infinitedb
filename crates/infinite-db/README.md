@@ -57,9 +57,10 @@ db.commit(&session)?;
 ```
 
 `presence` and iteration by kind take a sealed cut. A live fetch does not.
-Live index reads (`incident`, chart, judgments, subscribe) are eventually
-consistent: they can miss a write whose `commit` has already returned. Seal
-for read-your-writes.
+When `commit` returns, `fetch`, `incident`, chart, judgments, and
+`subscribe` all see that intent. Seal is the repeatable-cut and as-of tool.
+`fetch_latest`, `live_ids`, `find_by_tag`, and `history` are the latest-live
+reads. `cut_for_revision` pins those reads to one commit.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

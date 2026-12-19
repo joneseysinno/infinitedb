@@ -76,8 +76,8 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | hardening_legacy_embed | legacy_roundtrip_above_u32 | core | C1 | legacy revision embedding |
 | hardening_legacy_embed | legacy_order_preserved_across_u32_boundary | core | C1 | legacy revision embedding |
 | hardening_legacy_embed | legacy_ceiling_below_real_hlc_era | core | C1 | legacy revision embedding |
-| hardening_retirement | retirement_requires_gates_through_highest_revision | core | W2 | WAL retirement gates |
-| hardening_retirement | append_after_gates_blocks_retirement | core | W2 | WAL retirement gates |
+| hardening_retirement | retirement_requires_gates_through_highest_revision | core | W2 | embedded commit certifies the gates; a live writer still blocks unlink |
+| hardening_retirement | append_after_gates_blocks_retirement | core | W2 | close refuses a pending intent |
 | hardening_wave_e | reserved_arbiter_id_rejected | core | T2 | reserved arbiter threshold |
 | hardening_wave_e | try_insert_hyperedge_surfaces_derivation_backpressure | core | F1 | derivation backpressure |
 | hardening_wave_e | purge_resolved_errors_respects_retention_policy | core | W6 | error retention |
@@ -144,7 +144,7 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | intent_checkpoint | commit_session_wal_and_intent_persists_on_reopen | core | W2 | durable intents |
 | intent_checkpoint | durable_without_checkpoint_surfaces_error_on_reopen | core | W2 | durable intents |
 | intent_checkpoint | commit_requires_durable_wal_sync | core | W2 | durable intents |
-| intent_checkpoint | session_wal_retains_intent_checkpoint_frame | core | W2 | durable intents |
+| intent_checkpoint | session_wal_retains_intent_checkpoint_frame | core | W2 | checkpoint durable through shard publish, then the live WAL is truncated |
 | server_executor | server_config_defaults | core | S2 | request executor |
 | server_executor | submit_returns_handler_response | core | S2 | request executor |
 | server_executor | submit_runs_concurrently_not_serial_on_blocked_job | core | S2 | request executor |
@@ -164,7 +164,7 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | session_stamping | per_session_watermarks_are_independent | core | W1 | HLC sessions |
 | session_wal | insert_with_session_survives_reopen | core | W4 | session WAL recovery |
 | session_wal | quarantine_corrupt_session_wal_does_not_block_open | core | W4 | session WAL recovery |
-| session_wal | retirement_requires_all_three_gates | core | W4 | session WAL recovery |
+| session_wal | retirement_requires_all_three_gates | core | W4 | embedded drop retires; Required still needs the replication mark |
 | space_tower | wave1_registry_tree_and_catalog | reader | READERS | placement, density, mirror, flow (D-050-7) |
 | space_tower | wave2_precision_ceiling_rejects_33_bits | retired | V5 | D-SC3: curve-address precision ceiling |
 | space_tower | wave2_coordinate_overflow_rejected_before_write | retired | V3 | D-SC3: coordinate overflow on curve keys |

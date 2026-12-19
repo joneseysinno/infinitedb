@@ -104,5 +104,6 @@ fn re_place_subtree_while_readers_run() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     reader.join().unwrap();
     assert_eq!(db.claims_for(NodeId::from_raw(1)).len(), 2);
-    assert_eq!(db.query(SpaceId(1)).len(), count as usize * 2);
+    assert_eq!(db.query(SpaceId(1)).len(), count as usize);
+    assert_eq!(db.query_revisions(SpaceId(1)).len(), count as usize * 2);
 }

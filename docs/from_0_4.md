@@ -12,6 +12,12 @@ Open a directory with `InfiniteDb::open`. Assert claims on a `WriteSession`,
 then `commit`. A claim is invisible until that commit. Reopen reads it back
 from the shard tail or from sealed blocks.
 
+On the embedded profile, `commit` also certifies the session-log gates and
+truncates that session's WAL to its header. Drop the session, or call
+`WriteSession::close`, to delete the finished log. One session per command
+does not leave files behind. A pending intent stays on disk until reopen
+records it as interrupted.
+
 A 0.4 data directory is not opened. Format V4 and V5 are rejected before any
 new files are created. No persisted 0.4 database was found in this tree, so
 this release does not ship a migrator. The 0.4.1 source stays on branch

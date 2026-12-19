@@ -36,6 +36,14 @@ impl SealedCut {
         }
     }
 
+    /// A cut pinned to one commit's version vector.
+    pub fn from_vector(vector: VersionVector) -> Self {
+        Self {
+            vector,
+            ceiling: None,
+        }
+    }
+
     pub fn vector(&self) -> &VersionVector {
         &self.vector
     }
@@ -100,8 +108,26 @@ fn lagging_sessions(db: &Database, wanted: &VersionVector) -> Vec<SessionId> {
 }
 
 impl Database {
-    /// Claims visible at `cut`, across every scope. Tombstones stay hidden.
+    /// Latest live revision of each id admitted by `cut`. Tombstones stay hidden.
     pub fn query_cut(&self, cut: &SealedCut) -> Vec<Claim> {
+        let mut claims = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for claim in self.export_claims() {
+            seen.insert((claim.scope(), claim.id()));
+        }
+        for (scope, id) in seen {
+            if let Some(latest) = self.fetch_latest(id, crate::sealed_cut::ReadView::Sealed(cut)) {
+                if latest.scope() == scope {
+                    claims.push(latest);
+                }
+            }
+        }
+        claims.sort_by_key(|claim| (claim.scope().0, claim.id(), claim.revision()));
+        claims
+    }
+
+    /// Every non-tombstone revision admitted by `cut`.
+    pub fn query_cut_revisions(&self, cut: &SealedCut) -> Vec<Claim> {
         let mut claims = self.export_claims();
         claims.retain(|claim| !claim.tombstone() && cut.admits(claim));
         claims.sort_by_key(|claim| (claim.scope().0, claim.id(), claim.revision()));

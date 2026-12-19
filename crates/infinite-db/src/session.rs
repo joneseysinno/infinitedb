@@ -7,16 +7,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::claim::Claim;
+use crate::engine_error::EngineError;
 use crate::hlc::{GLOBAL_SESSION, SessionId};
 use crate::hlc_clock::{ClockSkewError, HlcClock};
 use crate::ids::RevisionId;
 use crate::intent::{IntentCheckpoint, IntentOperationKind};
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 use crate::persisted_counters::{self, PersistedCounters};
-use crate::session_wal::SessionWalWriter;
+use crate::session_wal::{HEADER_LEN, SessionWalWriter};
 use crate::session_wal_store::{SessionWalRetirement, SessionWalStore};
 use crate::timed_fast_path::DurabilityMedium;
 use crate::watermark::{FailedRevision, RevisionRange, RevisionWatermark};
@@ -252,16 +254,83 @@ impl SessionWatermarks {
     }
 }
 
-/// Contention-free write handle for one asserting stream.
-#[derive(Clone)]
-pub struct WriteSession {
+/// Live state shared by clones of one [`WriteSession`].
+struct SessionInner {
     id: SessionId,
     watermark: Arc<RevisionWatermark>,
-    clock: Option<Arc<Mutex<HlcClock>>>,
-    writer: Option<Arc<Mutex<SessionWalWriter>>>,
+    clock: Option<Mutex<HlcClock>>,
+    writer: Mutex<Option<SessionWalWriter>>,
     retirement: Arc<Mutex<SessionWalRetirement>>,
-    pending: Arc<Mutex<PendingIntentState>>,
+    pending: Mutex<PendingIntentState>,
     store: Arc<SessionWalStore>,
+    handles: AtomicUsize,
+    finished: AtomicBool,
+}
+
+impl SessionInner {
+    fn has_pending(&self) -> bool {
+        unwrap_lock(&self.pending).has_pending()
+    }
+
+    fn truncate_committed_wal(&self) -> std::io::Result<()> {
+        let mut writer = unwrap_lock(&self.writer);
+        let Some(writer) = writer.as_mut() else {
+            return Ok(());
+        };
+        writer.truncate_to(HEADER_LEN)
+    }
+
+    fn drop_writer(&self) {
+        unwrap_lock(&self.writer).take();
+    }
+
+    /// Close the WAL handle and delete finished log files.
+    ///
+    /// Pending claims stay on disk so recovery can record
+    /// `InterruptedSessionIntent`. A replication-required log stays until
+    /// that gate is marked.
+    fn finish_idle(&self) -> std::io::Result<()> {
+        if self.finished.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.has_pending() {
+            self.drop_writer();
+            self.store.mark_idle(self.id);
+            return Ok(());
+        }
+        let wal = self
+            .store
+            .root()
+            .join("sessions")
+            .join(format!("{}.wal", self.id.0));
+        if wal.exists() && wal.metadata().map(|meta| meta.len()).unwrap_or(0) > HEADER_LEN {
+            // A checkpointed intent that did not finish publishing stays for recovery.
+            self.drop_writer();
+            self.store.mark_idle(self.id);
+            return Ok(());
+        }
+        self.drop_writer();
+        self.store.mark_idle(self.id);
+        let highest = unwrap_lock(&self.retirement).highest;
+        if highest == RevisionId::ZERO {
+            self.store.remove_log_files(self.id)?;
+        } else {
+            let _ = self.store.try_retire(self.id)?;
+            if !self.store.wal_exists(self.id) {
+                self.store.remove_retire_marker(self.id)?;
+            }
+        }
+        self.finished.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Contention-free write handle for one asserting stream.
+///
+/// Clones share one log. The last handle to drop retires a finished log.
+/// [`WriteSession::close`] does the same and reports a pending intent.
+pub struct WriteSession {
+    inner: Arc<SessionInner>,
 }
 
 impl WriteSession {
@@ -271,98 +340,159 @@ impl WriteSession {
     ) -> std::io::Result<Self> {
         let id = watermarks.mint_session_id()?;
         let writer = SessionWalWriter::open(store.root(), id)?;
+        store.mark_live(id);
         Ok(Self {
-            id,
-            watermark: watermarks.watermark_for(id),
-            clock: Some(Arc::new(Mutex::new(HlcClock::new(id)))),
-            writer: Some(Arc::new(Mutex::new(writer))),
-            retirement: store.retirement_handle(id),
-            pending: Arc::new(Mutex::new(PendingIntentState::default())),
-            store,
+            inner: Arc::new(SessionInner {
+                id,
+                watermark: watermarks.watermark_for(id),
+                clock: Some(Mutex::new(HlcClock::new(id))),
+                writer: Mutex::new(Some(writer)),
+                retirement: store.retirement_handle(id),
+                pending: Mutex::new(PendingIntentState::default()),
+                store,
+                handles: AtomicUsize::new(1),
+                finished: AtomicBool::new(false),
+            }),
         })
     }
 
     /// Hydrate the clock so the next stamp is past `observed`.
     pub fn receive(&self, observed: crate::hlc::HlcStamp) {
-        if let Some(clock) = &self.clock {
+        if let Some(clock) = &self.inner.clock {
             unwrap_lock(clock).receive(observed);
         }
     }
 
     pub fn id(&self) -> SessionId {
-        self.id
+        self.inner.id
     }
 
     pub fn uses_session_wal(&self) -> bool {
-        self.writer.is_some() && self.id.0 != GLOBAL_SESSION
+        unwrap_lock(&self.inner.writer).is_some() && self.inner.id.0 != GLOBAL_SESSION
     }
 
     pub fn has_pending_intent(&self) -> bool {
-        unwrap_lock(&self.pending).has_pending()
+        self.inner.has_pending()
+    }
+
+    /// Retire this session's log when nothing is pending.
+    ///
+    /// Fails if another clone is still alive, or if claims were asserted and
+    /// not committed. A failed close leaves the log for recovery.
+    pub fn close(self) -> Result<(), EngineError> {
+        if self.inner.handles.load(Ordering::SeqCst) != 1 {
+            return Err(EngineError::Intent(
+                "cannot close a write session while a clone is still alive".into(),
+            ));
+        }
+        if self.inner.has_pending() {
+            return Err(EngineError::Intent(
+                "cannot close a write session with a pending intent".into(),
+            ));
+        }
+        self.inner.finish_idle()?;
+        Ok(())
+    }
+
+    /// Drop pending claims and keep this session open.
+    ///
+    /// Those revisions are marked failed, so seal watermarks do not stall.
+    /// The WAL is truncated to its header. Nothing is published.
+    pub fn discard(&self) -> Result<(), EngineError> {
+        if self.inner.handles.load(Ordering::SeqCst) != 1 {
+            return Err(EngineError::Intent(
+                "cannot discard a write session while a clone is still alive".into(),
+            ));
+        }
+        let pending = {
+            let mut state = unwrap_lock(&self.inner.pending);
+            let claims = std::mem::take(&mut state.buffered);
+            state.first = None;
+            state.last = None;
+            state.kind = None;
+            state.wal_synced = false;
+            state.durability_medium = None;
+            claims
+        };
+        for claim in &pending {
+            self.retire_failed(claim.revision(), "discarded");
+        }
+        self.truncate_committed_wal()?;
+        Ok(())
     }
 
     pub fn stamp(&self) -> Result<RevisionId, ClockSkewError> {
-        if self.id.0 == GLOBAL_SESSION {
-            return Ok(self.watermark.allocate());
+        if self.inner.id.0 == GLOBAL_SESSION {
+            return Ok(self.inner.watermark.allocate());
         }
         let stamp = {
-            let mut clock = unwrap_lock(self.clock.as_ref().expect("hlc session has a clock"));
+            let mut clock =
+                unwrap_lock(self.inner.clock.as_ref().expect("hlc session has a clock"));
             clock.stamp()?
         };
         let rev = RevisionId::from_stamp(stamp);
-        self.watermark.register_outstanding(rev);
+        self.inner.watermark.register_outstanding(rev);
         Ok(rev)
     }
 
     pub fn stamp_n(&self, count: u64) -> Result<RevisionRange, ClockSkewError> {
         debug_assert!(count > 0, "stamp_n requires count > 0");
-        if self.id.0 == GLOBAL_SESSION {
-            return Ok(self.watermark.allocate_n(count));
+        if self.inner.id.0 == GLOBAL_SESSION {
+            return Ok(self.inner.watermark.allocate_n(count));
         }
         let stamps = {
-            let mut clock = unwrap_lock(self.clock.as_ref().expect("hlc session has a clock"));
+            let mut clock =
+                unwrap_lock(self.inner.clock.as_ref().expect("hlc session has a clock"));
             clock.stamp_n(count)?
         };
         let first = RevisionId::from_stamp(stamps[0]);
         let last = RevisionId::from_stamp(*stamps.last().unwrap());
         for stamp in stamps {
-            self.watermark
+            self.inner
+                .watermark
                 .register_outstanding(RevisionId::from_stamp(stamp));
         }
         Ok(RevisionRange::new(first, last))
     }
 
     pub(crate) fn append_wal(&self, claim: &Claim) -> std::io::Result<()> {
-        let Some(writer) = &self.writer else {
+        let mut writer = unwrap_lock(&self.inner.writer);
+        let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
-        unwrap_lock(writer).append_claim(claim)?;
+        writer.append_claim(claim)?;
         Ok(())
     }
 
     pub(crate) fn append_intent(&self, checkpoint: &IntentCheckpoint) -> std::io::Result<()> {
-        let Some(writer) = &self.writer else {
+        let mut writer = unwrap_lock(&self.inner.writer);
+        let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
-        unwrap_lock(writer).append_intent(checkpoint)?;
+        writer.append_intent(checkpoint)?;
         Ok(())
     }
 
     pub(crate) fn sync_wal(&self) -> std::io::Result<()> {
-        let Some(writer) = &self.writer else {
+        let mut writer = unwrap_lock(&self.inner.writer);
+        let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
-        unwrap_lock(writer).sync_group()
+        writer.sync_group()
+    }
+
+    pub(crate) fn truncate_committed_wal(&self) -> std::io::Result<()> {
+        self.inner.truncate_committed_wal()
     }
 
     pub(crate) fn note(&self, claim: Claim, kind: IntentOperationKind) {
-        unwrap_lock(&self.pending).note(claim, kind);
+        unwrap_lock(&self.inner.pending).note(claim, kind);
     }
 
     pub(crate) fn mark_durable(&self, medium: DurabilityMedium) -> DurableIntent {
-        unwrap_lock(&self.pending).mark_durable(medium);
+        unwrap_lock(&self.inner.pending).mark_durable(medium);
         DurableIntent {
-            session: self.id,
+            session: self.inner.id,
             medium,
         }
     }
@@ -371,10 +501,10 @@ impl WriteSession {
         &self,
         durable: &DurableIntent,
     ) -> Result<(IntentCheckpoint, Vec<Claim>, DurabilityMedium), String> {
-        if durable.session != self.id {
+        if durable.session != self.inner.id {
             return Err("durable intent token session mismatch".into());
         }
-        let mut pending = unwrap_lock(&self.pending);
+        let mut pending = unwrap_lock(&self.inner.pending);
         let checkpoint = pending.build_checkpoint()?;
         let (buffered, medium) = pending.take_if_durable()?;
         if durable.medium != medium {
@@ -384,18 +514,35 @@ impl WriteSession {
     }
 
     pub(crate) fn retire(&self, rev: RevisionId) {
-        self.watermark.retire(rev);
+        self.inner.watermark.retire(rev);
     }
 
     pub(crate) fn retire_failed(&self, rev: RevisionId, error: impl Into<String>) {
-        self.watermark.retire_failed(rev, error);
+        self.inner.watermark.retire_failed(rev, error);
     }
 
     pub(crate) fn note_committed(&self, rev: RevisionId) -> std::io::Result<()> {
-        let mut record = unwrap_lock(&self.retirement);
+        let mut record = unwrap_lock(&self.inner.retirement);
         if rev > record.highest {
             record.highest = rev;
         }
-        self.store.persist(self.id, &record)
+        self.inner.store.persist(self.inner.id, &record)
+    }
+}
+
+impl Clone for WriteSession {
+    fn clone(&self) -> Self {
+        self.inner.handles.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for WriteSession {
+    fn drop(&mut self) {
+        if self.inner.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = self.inner.finish_idle();
+        }
     }
 }

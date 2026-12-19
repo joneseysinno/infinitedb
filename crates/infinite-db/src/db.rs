@@ -84,18 +84,71 @@ impl InfiniteDb {
     }
 
     /// Sync the session WAL and publish the pending group.
+    ///
+    /// On the embedded profile this also certifies the session-log gates and
+    /// truncates the log to its header. Drop or [`WriteSession::close`] then
+    /// deletes the finished files.
     pub fn commit(&self, session: &WriteSession) -> Result<IntentCommitOutcome, EngineError> {
         let durable = self.inner.sync_session_wal(session)?;
         self.inner.commit_session_intent(session, &durable)
     }
 
     /// Every stored revision of `id` visible in `view`, revision order.
+    /// [`Self::history`] is the revisions since the last tombstone.
     pub fn fetch(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
         self.inner
             .claims_for(id)
             .into_iter()
             .filter(|claim| view.admits(claim, |_| true))
             .collect()
+    }
+
+    /// Latest revision of `id` admitted by `view`. A tombstone is absent.
+    pub fn fetch_latest(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        self.inner.fetch_latest(id, view)
+    }
+
+    /// How many revisions of `id` `view` admits.
+    ///
+    /// `since_tombstone` counts only the revisions after the last delete.
+    pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
+        self.inner.revision_count(id, view, since_tombstone)
+    }
+
+    /// Revisions of `id` since the last tombstone, oldest first.
+    pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
+        self.inner.history(id, view)
+    }
+
+    /// Live ids in `scope`. Latest revision wins; a tombstone means absent.
+    pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>, view: ReadView<'_>) -> Vec<NodeId> {
+        self.inner.live_ids(scope, kind, view)
+    }
+
+    /// Live ids whose latest revision carries `(tag, value)`.
+    pub fn find_by_tag(
+        &self,
+        scope: SpaceId,
+        kind: Option<&Kind>,
+        tag: crate::tags::TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Vec<NodeId> {
+        self.inner.find_by_tag(scope, kind, tag, value, view)
+    }
+
+    /// The version-vector cut of the commit that published `revision`.
+    pub fn cut_for_revision(
+        &self,
+        session: crate::hlc::SessionId,
+        revision: RevisionId,
+    ) -> Result<SealedCut, EngineError> {
+        self.inner.cut_for_revision(session, revision)
+    }
+
+    /// Wait until derivation has applied every published batch.
+    pub fn wait_indexes(&self) -> Result<(), EngineError> {
+        self.inner.wait_indexes()
     }
 
     /// Claims of `kind` admitted by `frame` at `cut`. Id order.
@@ -117,10 +170,10 @@ impl InfiniteDb {
         Ok(claims)
     }
 
-    /// Claims that name `node`, id-sorted. A live view reads the index
-    /// snapshot and can lag a commit that has already returned. A sealed
-    /// view waits until derivation has applied that cut, then reads the
-    /// same index. It is not rebuilt by scanning the admitted claims.
+    /// Claims that name `node`, id-sorted. A live view waits until indexes
+    /// have applied every batch already published to shards. A sealed view
+    /// waits until derivation has applied that cut, then reads the same
+    /// index. It is not rebuilt by scanning the admitted claims.
     pub fn incident(
         &self,
         node: NodeId,

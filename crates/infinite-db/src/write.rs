@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::catalog::{CompactionPolicy, ScopeCatalog};
 use crate::claim::Claim;
 use crate::collision::{self, IntentCommitOutcome};
+use crate::commit_log::{CommitLog, CommitRecord};
 use crate::engine_error::EngineError;
 use crate::error_record::{ERROR_SCOPE, OperationErrorRecord};
 use crate::error_record_codec::{decode_error_record, encode_error_record};
@@ -25,10 +26,13 @@ use crate::intent::IntentOperationKind;
 use crate::io_thread::{IoStats, IoThreadConfig};
 use crate::kind::{KIND_ERROR, Kind};
 use crate::open::{self, OpenOptions};
+use crate::replication_gate::ReplicationGatePolicy;
+use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
 use crate::snapshot::Snapshot;
 use crate::snapshot_store;
+use crate::tags::TagId;
 use crate::timed_fast_path::{SessionWriteStats, TimedFastPathPolicy, select_medium};
 use crate::validate::validate_claim;
 use crate::watermark::RevisionRange;
@@ -47,6 +51,9 @@ pub struct Database {
     stats: SessionWriteStats,
     next_snapshot: AtomicU64,
     fail_sync: Arc<AtomicBool>,
+    fail_shard_hold: Arc<AtomicBool>,
+    next_hold: AtomicU64,
+    commits: CommitLog,
 }
 
 pub struct ReadTxn<'a> {
@@ -74,6 +81,7 @@ impl Database {
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
+        let commits = CommitLog::open(&recovered.root)?;
         let floor = crate::index::read_floor(&recovered.root);
         let db = Self {
             root: recovered.root,
@@ -88,6 +96,9 @@ impl Database {
             stats: SessionWriteStats::default(),
             next_snapshot: AtomicU64::new(recovered.next_snapshot),
             fail_sync: Arc::new(AtomicBool::new(false)),
+            fail_shard_hold: Arc::new(AtomicBool::new(false)),
+            next_hold: AtomicU64::new(1),
+            commits,
         };
         db.rebuild_indexes()?;
         if !floor.0.is_empty() {
@@ -100,6 +111,12 @@ impl Database {
     /// rows use this; a caller that does not set it sees the real sync.
     pub fn testing_fail_next_sync(&self) {
         self.fail_sync.store(true, Ordering::SeqCst);
+    }
+
+    /// Next two-phase shard hold fails after the first shard is written.
+    /// Readers still see none of the intent. Reopen replays the checkpoint.
+    pub fn testing_fail_next_shard_hold(&self) {
+        self.fail_shard_hold.store(true, Ordering::SeqCst);
     }
 
     pub fn occupancy(&self) -> Vec<usize> {
@@ -123,27 +140,26 @@ impl Database {
     /// Admit claims that already carry revisions, as a branch merge does.
     /// They are not stamped again.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
-        let admitted = claims.clone();
-        let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
-        for claim in claims {
-            by_shard
-                .entry(shard_index(claim.id(), self.shards.len()))
-                .or_default()
-                .push(claim);
-        }
-        for (index, batch) in by_shard {
-            self.shards[index].enqueue_batch(batch)?;
-            self.shards[index].sync()?;
-        }
-        self.note_indexed(&admitted)?;
+        let admitted = claims;
+        self.publish_intent(&admitted)?;
+        let session = admitted.first().map(Claim::session).unwrap_or(SessionId(0));
+        let first = admitted
+            .iter()
+            .map(Claim::revision)
+            .min()
+            .unwrap_or(RevisionId::ZERO);
+        let last = admitted
+            .iter()
+            .map(Claim::revision)
+            .max()
+            .unwrap_or(RevisionId::ZERO);
+        self.record_commit(session, first, last)?;
         Ok(())
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {
-        let mut out = Vec::new();
-        for shard in &self.shards {
-            out.extend(shard.claims_for(id));
-        }
+        let index = shard_index(id, self.shards.len());
+        let mut out = self.shards[index].claims_for(id);
         out.sort_by_key(|claim| claim.revision());
         out
     }
@@ -167,15 +183,12 @@ impl Database {
         if !snapshot.admits(scope) {
             return Vec::new();
         }
-        self.query(scope)
-            .into_iter()
-            .filter(|claim| {
-                snapshot
-                    .vector
-                    .get(claim.session())
-                    .is_some_and(|ceiling| claim.revision() <= ceiling)
-            })
-            .collect()
+        self.latest_in_scope(scope, |claim| {
+            snapshot
+                .vector
+                .get(claim.session())
+                .is_some_and(|ceiling| claim.revision() <= ceiling)
+        })
     }
 
     pub fn export_claims(&self) -> Vec<Claim> {
@@ -279,27 +292,26 @@ impl Database {
                 .map(|claim| (claim.session(), claim.revision()))
                 .collect()
         });
-        let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
-        for claim in &claims {
-            by_shard
-                .entry(shard_index(claim.id(), self.shards.len()))
-                .or_default()
-                .push(claim.clone());
-        }
-        for (index, batch) in by_shard {
-            self.shards[index].enqueue_batch(batch)?;
-            self.shards[index].sync()?;
-        }
-        self.note_indexed(&claims)?;
+        self.publish_intent(&claims)?;
         for claim in &claims {
             session.retire(claim.revision());
         }
         if let Some(last) = claims.last() {
-            session.note_committed(last.revision())?;
+            let through = last.revision();
+            session.note_committed(through)?;
+            self.store.mark_sealed(session.id(), through)?;
+            self.store.mark_collision(session.id(), through)?;
+            if self.store.policy() == ReplicationGatePolicy::NotApplicable {
+                self.store.mark_replication(session.id(), through)?;
+            }
+            let first = claims.first().map(Claim::revision).unwrap_or(through);
+            self.record_commit(session.id(), first, through)?;
+            session.truncate_committed_wal()?;
         }
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
+            vector: self.watermarks.capture_version_vector(),
         })
     }
 
@@ -318,23 +330,99 @@ impl Database {
             return Err(err.into());
         }
         let indexed = claim.clone();
-        let index = shard_index(claim.id(), self.shards.len());
-        let applied = self.shards[index]
-            .enqueue_batch(vec![claim])
-            .and_then(|_| self.shards[index].sync());
-        if let Err(err) = applied {
+        if let Err(err) = self.publish_intent(std::slice::from_ref(&indexed)) {
             self.watermarks.retire_failed(revision, err.to_string());
-            return Err(err.into());
+            return Err(err);
         }
-        self.note_indexed(&[indexed])?;
         self.watermarks.retire(revision);
         self.watermarks.note_legacy_revision(revision)?;
+        self.record_commit(SessionId(0), revision, revision)?;
         Ok(revision)
     }
 
     fn note_indexed(&self, claims: &[Claim]) -> Result<(), EngineError> {
         self.indexes.admit(claims);
+        self.indexes.wait_caught_up()?;
         Ok(())
+    }
+
+    /// Write every shard unpublished, then publish every view together.
+    fn publish_intent(&self, claims: &[Claim]) -> Result<(), EngineError> {
+        if claims.is_empty() {
+            return Ok(());
+        }
+        let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
+        for claim in claims {
+            by_shard
+                .entry(shard_index(claim.id(), self.shards.len()))
+                .or_default()
+                .push(claim.clone());
+        }
+        let indexes: Vec<usize> = by_shard.keys().copied().collect();
+        let token = self.next_hold.fetch_add(1, Ordering::Relaxed);
+        let mut held = Vec::new();
+        for (step, index) in indexes.iter().copied().enumerate() {
+            let batch = by_shard.remove(&index).unwrap_or_default();
+            if let Err(err) = self.shards[index].hold_batch(token, batch) {
+                self.abort_held(token, &held);
+                return Err(err.into());
+            }
+            held.push(index);
+            if step == 0 && self.fail_shard_hold.swap(false, Ordering::SeqCst) {
+                self.abort_held(token, &held);
+                return Err(EngineError::Io(std::io::Error::other(
+                    "injected shard hold failure",
+                )));
+            }
+        }
+        for index in &held {
+            if let Err(err) = self.shards[*index].flush_held(token) {
+                return Err(err.into());
+            }
+        }
+        for index in &held {
+            if let Err(err) = self.shards[*index].publish_held(token) {
+                return Err(err.into());
+            }
+        }
+        self.note_indexed(claims)?;
+        Ok(())
+    }
+
+    fn abort_held(&self, token: u64, held: &[usize]) {
+        for index in held {
+            let _ = self.shards[*index].abort_held(token);
+        }
+    }
+
+    fn record_commit(
+        &self,
+        session: SessionId,
+        first: RevisionId,
+        last: RevisionId,
+    ) -> Result<(), EngineError> {
+        let vector = self.watermarks.capture_version_vector();
+        self.commits.append(CommitRecord {
+            session,
+            first,
+            last,
+            vector,
+        })?;
+        Ok(())
+    }
+
+    pub fn cut_for_revision(
+        &self,
+        session: SessionId,
+        revision: RevisionId,
+    ) -> Result<SealedCut, EngineError> {
+        let record = self.commits.find(session, revision).ok_or_else(|| {
+            EngineError::Intent(format!(
+                "no commit published session {} revision {revision}",
+                session.0
+            ))
+        })?;
+        Ok(SealedCut::from_vector(record.vector))
     }
 
     pub fn record_error(
@@ -359,7 +447,13 @@ impl Database {
         self.append_claim(session, claim, IntentOperationKind::General)
     }
 
+    /// Latest live revision of each id in `scope`. A tombstone hides the id.
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
+        self.latest_in_scope(scope, |_| true)
+    }
+
+    /// Every non-tombstone revision in `scope`, including superseded ones.
+    pub fn query_revisions(&self, scope: SpaceId) -> Vec<Claim> {
         let mut out = Vec::new();
         for shard in &self.shards {
             for claim in shard.snapshot() {
@@ -370,6 +464,185 @@ impl Database {
         }
         out.sort_by_key(|claim| (claim.id(), claim.revision()));
         out
+    }
+
+    pub fn fetch_latest(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        let claim = self.latest_admitted(id, view)?;
+        if claim.tombstone() { None } else { Some(claim) }
+    }
+
+    pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
+        match view {
+            ReadView::Live => {
+                let index = shard_index(id, self.shards.len());
+                let shard = self.shards[index].view();
+                if since_tombstone {
+                    shard.since_tombstone.get(&id).copied().unwrap_or(0)
+                } else {
+                    shard.revision_total.get(&id).copied().unwrap_or(0)
+                }
+            }
+            ReadView::Sealed(cut) => {
+                let history: Vec<_> = self
+                    .claims_for(id)
+                    .into_iter()
+                    .filter(|claim| cut.admits(claim))
+                    .collect();
+                if since_tombstone {
+                    history
+                        .iter()
+                        .rev()
+                        .take_while(|claim| !claim.tombstone())
+                        .count() as u64
+                } else {
+                    history.len() as u64
+                }
+            }
+        }
+    }
+
+    pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>, view: ReadView<'_>) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self
+            .latest_visible(view)
+            .into_iter()
+            .filter(|claim| {
+                claim.scope() == scope
+                    && !claim.tombstone()
+                    && kind.is_none_or(|wanted| claim.kind() == wanted)
+            })
+            .map(|claim| claim.id())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub fn find_by_tag(
+        &self,
+        scope: SpaceId,
+        kind: Option<&Kind>,
+        tag: TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Vec<NodeId> {
+        match view {
+            ReadView::Live => {
+                let mut ids = Vec::new();
+                for shard in &self.shards {
+                    let loaded = shard.view();
+                    for (key, set) in loaded.tags.iter() {
+                        if key.scope == scope
+                            && key.tag == tag
+                            && key.value == value
+                            && kind.is_none_or(|wanted| &key.kind == wanted)
+                        {
+                            ids.extend(set.iter().copied());
+                        }
+                    }
+                }
+                ids.sort();
+                ids.dedup();
+                ids
+            }
+            ReadView::Sealed(_) => self
+                .latest_visible(view)
+                .into_iter()
+                .filter(|claim| {
+                    claim.scope() == scope
+                        && !claim.tombstone()
+                        && kind.is_none_or(|wanted| claim.kind() == wanted)
+                        && claim.tags().get(tag) == Some(value)
+                })
+                .map(|claim| claim.id())
+                .collect(),
+        }
+    }
+
+    /// Revisions of `id` since the last tombstone, oldest first.
+    pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
+        let mut claims: Vec<Claim> = self
+            .claims_for(id)
+            .into_iter()
+            .filter(|claim| view.admits(claim, |_| true))
+            .collect();
+        claims.sort_by_key(Claim::revision);
+        if let Some(at) = claims.iter().rposition(Claim::tombstone) {
+            claims.split_off(at + 1)
+        } else {
+            claims
+        }
+    }
+
+    fn latest_in_scope(&self, scope: SpaceId, admit: impl Fn(&Claim) -> bool) -> Vec<Claim> {
+        let mut out: Vec<Claim> = self
+            .latest_visible_with(&admit)
+            .into_iter()
+            .filter(|claim| claim.scope() == scope && !claim.tombstone())
+            .collect();
+        out.sort_by_key(|claim| (claim.id(), claim.revision()));
+        out
+    }
+
+    fn latest_visible(&self, view: ReadView<'_>) -> Vec<Claim> {
+        match view {
+            ReadView::Live => self.latest_visible_with(&|_| true),
+            ReadView::Sealed(cut) => self.latest_visible_with(&|claim| cut.admits(claim)),
+        }
+    }
+
+    fn latest_visible_with(&self, admit: &dyn Fn(&Claim) -> bool) -> Vec<Claim> {
+        let live_only = true;
+        let mut out = Vec::new();
+        if live_only {
+            // Fast path when every claim is admitted: use the latest map.
+            let mut all_live = true;
+            let mut probe = Vec::new();
+            for shard in &self.shards {
+                let view = shard.view();
+                for claim in view.latest.values() {
+                    if !admit(claim) {
+                        all_live = false;
+                        break;
+                    }
+                    probe.push(claim.clone());
+                }
+                if !all_live {
+                    break;
+                }
+            }
+            if all_live {
+                return probe;
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for shard in &self.shards {
+            for claim in shard.snapshot() {
+                ids.insert(claim.id());
+            }
+        }
+        for id in ids {
+            if let Some(claim) = self.latest_admitted_with(id, admit) {
+                out.push(claim);
+            }
+        }
+        out
+    }
+
+    fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        match view {
+            ReadView::Live => {
+                let index = shard_index(id, self.shards.len());
+                self.shards[index].view().latest.get(&id).cloned()
+            }
+            ReadView::Sealed(cut) => self.latest_admitted_with(id, &|claim| cut.admits(claim)),
+        }
+    }
+
+    fn latest_admitted_with(&self, id: NodeId, admit: &dyn Fn(&Claim) -> bool) -> Option<Claim> {
+        self.claims_for(id)
+            .into_iter()
+            .filter(|claim| admit(claim))
+            .max_by_key(Claim::revision)
     }
 
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
@@ -451,7 +724,9 @@ impl Database {
     }
 
     /// `Ok(false)` until sealed, replication, and collision all cover the
-    /// session high-water. Embedded replication is certified by policy.
+    /// session high-water, or while that session's writer is still open.
+    /// Embedded replication is certified by policy. Embedded `commit` records
+    /// the sealed and collision marks itself.
     pub fn retire_session_wal(&self, session: SessionId) -> Result<bool, EngineError> {
         Ok(self.store.try_retire(session)?)
     }
@@ -478,11 +753,7 @@ impl ReadTxn<'_> {
     }
 
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
-        self.db
-            .query(scope)
-            .into_iter()
-            .filter(|claim| self.visible(claim))
-            .collect()
+        self.db.latest_in_scope(scope, |claim| self.visible(claim))
     }
 
     pub fn seal(&self, deadline: Duration) -> Result<crate::sealed_cut::SealedCut, EngineError> {

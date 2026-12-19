@@ -54,7 +54,8 @@ class is removed, not fixed.
 ### D-SC6 — Storage-internal index list is closed
 
 The list is id, incidence, chart, judgment, and feed (§9 of the contract, feed
-included by D-SC7). Adding an index needs a decision record. No registration API
+included by D-SC7). D-050-22 adds the latest-claim, live-id, and tag maps on
+each shard view. Adding an index needs a decision record. No registration API
 for subscribers is exported.
 
 ### D-SC7 — Claim feed
@@ -313,19 +314,18 @@ single element and fails that gate.
 ### D-050-18 — Live index reads lag commits
 
 Derivation of incidence, chart, judgment, and the feed runs on one thread.
-`commit` returns when the session WAL and the shard publish are durable. It
-does not wait for that thread.
+Amended in 0.5.1: `commit` returns only after that thread has applied the
+intent. Lag is allowed only for a commit that has not returned.
 
 - `fetch` reads the shards. It does not lag.
 - `incident`, `chart_cell`, `chart_box`, judgment lookup, and `subscribe` on
-  a live view may miss a write whose `commit` has already returned. The same
-  calls on a sealed cut wait until derivation has applied every batch the cut
-  admits. That wait is read-your-writes. The wait returns an error at its
-  deadline instead of an empty answer.
-- Wire `Commit` is the same boundary. A following `Incident` or chart read on
-  that connection can miss the batch. Seal, then pass the cut token. This
-  repository does not contain Bion. A caller that treated 0.4 read-after-Commit
-  as an index guarantee has to seal.
+  a live view wait until indexes have applied every batch already published
+  to shards. A returned `commit` is visible to those reads. The same calls
+  on a sealed cut wait until derivation has applied every batch the cut
+  admits. `seal` stays the repeatable-cut and as-of tool.
+- Wire `Commit` is the same boundary. A following `Incident` or chart read
+  on that connection sees the batch. Seal is still required for a
+  repeatable cut.
 
 **INV-WRITE-LOCAL, amended.** No write path takes a lock shared with writers
 of unrelated ids. A single bounded `sync_channel` into the one derivation
@@ -340,3 +340,58 @@ exception, not a second allow-list.
 X2, the INV-PARALLEL-SCALING ratio, stays waived by D-050-17. X3 (full-dataset
 rebuild, physical independence, and order-cost) has fixture-sized coverage
 only. Both stay open in 0.5.0. The release does not claim either one passed.
+
+### D-050-20 — Embedded session logs retire themselves
+
+Session WAL retirement still uses the three gates from 0.4.1: sealed through
+the highest revision, collision evaluation through it, and replication
+confirmed through it. Embedded `commit` now records those facts itself.
+
+- Shard publish is the sealed gate. `commit` itself waits for indexes, so a
+  returned commit is visible to live index reads (D-050-18, amended).
+- Collision evaluation already runs inside `commit_session_intent`.
+- [`ReplicationGatePolicy::NotApplicable`](src/replication_gate.rs) certifies
+  replication. `Required` waits for an explicit replication mark.
+
+After those marks, `commit` truncates the live session WAL to its header, so
+a long-lived session does not keep a second copy of every claim. The intent
+checkpoint stays on the log until shard publish succeeds. Recovery still
+needs it if the process dies between that fsync and the shard write.
+
+`WriteSession::close` and the last drop of a session delete a finished
+`.wal` and its `.retire` marker. A pending intent is left on disk so reopen
+can record `InterruptedSessionIntent`. A live writer blocks
+`retire_session_wal`. Open replays leftover logs, then deletes finished
+`.wal` and orphan `.retire` files. Quarantined corrupt logs stay.
+
+Embedded callers rely on `commit` to mark the gates. The public mark and
+retire methods remain for a replication target.
+
+### D-050-21 — An intent is visible entirely or not at all
+
+`commit` holds every shard of the intent unpublished, writes and fsyncs
+every shard tail, then publishes every shard view together. A concurrent
+reader sees none of the intent or all of it. If a shard fails before
+publish, none of the views change. The intent checkpoint stays on the
+session log until publish succeeds. Recovery finishes the intent from that
+checkpoint, or records `InterruptedSessionIntent` when the checkpoint never
+landed. A reopen therefore sees all of a checkpointed intent or none of an
+uncheckpointed one.
+
+### D-050-22 — Latest-live tag index
+
+Each shard view keeps the latest claim of every id, the revision count
+since the last tombstone, and a latest-live tag index
+`(scope, kind, TagId, value) → NodeId set`. Those maps update when a
+segment is published, sealed, or compacted, and they rebuild from claims
+on open. They have the same visibility as `fetch`, not the derivation
+thread. Tags stay opaque: the index keys the `(TagId, value)` pairs the
+claim already stores. `find_by_tag`, `live_ids`, `fetch_latest`, and
+`revision_count` read these maps. A sealed read uses the latest revision
+admitted by the cut.
+
+As-of of one commit is the version vector recorded in `meta/commits.bin`
+when that commit published. The file stores the sessions whose ceiling
+moved, and `cut_for_revision` replays those deltas to recover the vector.
+`SealedCut::at_ceiling` remains an HLC stamp ceiling for tests that want
+one.

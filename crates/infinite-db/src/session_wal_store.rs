@@ -6,7 +6,7 @@
 //! Each session's record sits behind that session's mutex. The map lock is
 //! taken to find the record, not to append a claim.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -109,6 +109,7 @@ pub struct SessionWalStore {
     root: PathBuf,
     retirements: RwLock<BTreeMap<u32, Arc<Mutex<SessionWalRetirement>>>>,
     quarantined: Mutex<BTreeMap<u32, String>>,
+    live: Mutex<BTreeSet<u32>>,
     policy: ReplicationGatePolicy,
 }
 
@@ -119,6 +120,7 @@ impl SessionWalStore {
             root,
             retirements: RwLock::new(BTreeMap::new()),
             quarantined: Mutex::new(BTreeMap::new()),
+            live: Mutex::new(BTreeSet::new()),
             policy,
         });
         store.load_retirements();
@@ -198,8 +200,47 @@ impl SessionWalStore {
         fs::write(retirement_path(&self.root, session), record.encode())
     }
 
+    pub fn mark_live(&self, session: SessionId) {
+        unwrap_lock(&self.live).insert(session.0);
+    }
+
+    pub fn mark_idle(&self, session: SessionId) {
+        unwrap_lock(&self.live).remove(&session.0);
+    }
+
+    pub fn is_live(&self, session: SessionId) -> bool {
+        unwrap_lock(&self.live).contains(&session.0)
+    }
+
+    pub fn wal_exists(&self, session: SessionId) -> bool {
+        wal_path(&self.root, session).exists()
+    }
+
+    pub fn remove_retire_marker(&self, session: SessionId) -> io::Result<()> {
+        let path = retirement_path(&self.root, session);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        unwrap_write(&self.retirements).remove(&session.0);
+        Ok(())
+    }
+
+    pub fn remove_log_files(&self, session: SessionId) -> io::Result<()> {
+        let wal = wal_path(&self.root, session);
+        if wal.exists() {
+            fs::remove_file(wal)?;
+        }
+        self.remove_retire_marker(session)
+    }
+
     /// Delete the session WAL when every gate covers `highest`.
+    ///
+    /// A live writer still owns the file, so retirement waits until that
+    /// handle is closed. The matching `.retire` marker is removed with the WAL.
     pub fn try_retire(&self, session: SessionId) -> io::Result<bool> {
+        if self.is_live(session) {
+            return Ok(false);
+        }
         let Some(handle) = unwrap_read(&self.retirements).get(&session.0).cloned() else {
             return Ok(false);
         };
@@ -207,13 +248,73 @@ impl SessionWalStore {
         if !record.eligible(self.policy) {
             return Ok(false);
         }
+        drop(record);
         let path = wal_path(&self.root, session);
         if path.exists() {
-            fs::remove_file(path)?;
+            fs::remove_file(&path)?;
+            self.remove_retire_marker(session)?;
             Ok(true)
         } else {
+            self.remove_retire_marker(session)?;
             Ok(false)
         }
+    }
+
+    /// After recovery, drop finished logs. Quarantined files stay.
+    ///
+    /// Embedded (`NotApplicable`) recovery has already copied committed claims
+    /// onto the shards, so leftover 0.5.0 WALs and their markers can go.
+    /// `Required` keeps a WAL until the replication gate covers it.
+    pub fn gc_finished_logs(&self) -> io::Result<()> {
+        let dir = self.root.join("sessions");
+        if !dir.exists() {
+            return Ok(());
+        }
+        let quarantined = self.quarantined();
+        let mut wal_ids = BTreeSet::new();
+        let mut retire_ids = BTreeSet::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if let Some(stem) = text.strip_suffix(".wal") {
+                if let Ok(id) = stem.parse::<u32>() {
+                    wal_ids.insert(id);
+                }
+            } else if let Some(stem) = text.strip_suffix(".retire") {
+                if let Ok(id) = stem.parse::<u32>() {
+                    retire_ids.insert(id);
+                }
+            }
+        }
+        for id in wal_ids {
+            if quarantined.contains_key(&id) {
+                continue;
+            }
+            let session = SessionId(id);
+            let keep = match self.policy {
+                ReplicationGatePolicy::NotApplicable => false,
+                ReplicationGatePolicy::Required => {
+                    let handle = self.retirement_handle(session);
+                    let record = unwrap_lock(&handle);
+                    !record.eligible(self.policy)
+                }
+            };
+            if keep {
+                continue;
+            }
+            let _ = self.remove_log_files(session);
+        }
+        for id in retire_ids {
+            if quarantined.contains_key(&id) {
+                continue;
+            }
+            let session = SessionId(id);
+            if !self.wal_exists(session) {
+                let _ = self.remove_retire_marker(session);
+            }
+        }
+        Ok(())
     }
 
     pub fn quarantine(&self, session: SessionId, message: impl Into<String>) {

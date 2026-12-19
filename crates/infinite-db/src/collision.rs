@@ -18,9 +18,12 @@ pub struct CollisionEvaluation {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct IntentCommitOutcome {
     pub checkpoint: IntentCheckpoint,
     pub collisions: Vec<CollisionEvaluation>,
+    /// Version vector after this commit became visible.
+    pub vector: crate::session::VersionVector,
 }
 
 /// Report ids that `incoming` shares with `existing` or with an earlier member

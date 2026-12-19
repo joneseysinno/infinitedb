@@ -7,11 +7,26 @@
 use std::sync::Arc;
 use std::thread;
 
+use infinite_db::replication_gate::ReplicationGatePolicy;
+use infinite_db::session_wal::HEADER_LEN;
 use infinite_db::{
     Claim, Database, ErrorKind, ErrorRecordEntry, GLOBAL_SESSION, IntentOperationKind, Kind,
-    NodeId, OperationErrorRecord, OperationRevisionRange, SessionId, SessionWalFrame,
-    SessionWalReader, SpaceId,
+    NodeId, OpenOptions, OperationErrorRecord, OperationRevisionRange, SessionId, SessionWalReader,
+    SpaceId,
 };
+
+fn session_files(dir: &std::path::Path) -> Vec<String> {
+    let sessions = dir.join("sessions");
+    if !sessions.exists() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = std::fs::read_dir(sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
 
 fn commit(db: &Database, session: &infinite_db::WriteSession) {
     let durable = db.sync_session_wal(session).unwrap();
@@ -178,13 +193,17 @@ fn retirement_requires_the_sealed_and_collision_gates() {
     let sid = session.id();
     db.assert_claim(&session, claim(4, 1, vec![7])).unwrap();
     commit(&db, &session);
-    let through = db.stable_for_session(sid);
 
-    assert!(!db.retire_session_wal(sid).unwrap());
-    db.mark_session_wal_sealed(sid, through).unwrap();
-    db.mark_session_wal_collision_evaluated_through(sid, through)
-        .unwrap();
-    assert!(db.retire_session_wal(sid).unwrap());
+    assert!(
+        !db.retire_session_wal(sid).unwrap(),
+        "a live writer still owns the log"
+    );
+    drop(session);
+    assert!(
+        session_files(dir.path()).is_empty(),
+        "embedded commit plus drop retires the log: {:?}",
+        session_files(dir.path())
+    );
 }
 
 #[test]
@@ -245,10 +264,15 @@ fn session_wal_retains_the_intent_checkpoint_frame() {
         .read_committed_frames()
         .unwrap();
     assert!(
-        frames
-            .iter()
-            .any(|frame| matches!(frame, SessionWalFrame::Intent(_)))
+        frames.is_empty(),
+        "a successful commit truncates the live log to its header"
     );
+    let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
+    drop(session);
+    drop(db);
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.query(SpaceId(1))[0].payload(), &[7]);
 }
 
 #[test]
@@ -263,7 +287,8 @@ fn a_second_revision_of_the_same_id_is_stored_and_reported() {
     let outcome = db.commit_session_intent(&session, &durable).unwrap();
     assert_eq!(outcome.collisions.len(), 1);
     assert_eq!(outcome.collisions[0].node, NodeId::from_raw(11));
-    assert_eq!(db.query(SpaceId(1)).len(), 2);
+    assert_eq!(db.query(SpaceId(1)).len(), 1);
+    assert_eq!(db.query_revisions(SpaceId(1)).len(), 2);
 }
 
 #[test]
@@ -327,4 +352,150 @@ fn error_records_persist_and_a_tombstone_resolves_them() {
     db.resolve_error(&session, id).unwrap();
     commit(&db, &session);
     assert!(db.query_operation_errors(SpaceId(1)).is_empty());
+}
+
+#[test]
+fn fifty_one_command_sessions_leave_no_session_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    for i in 0..51u128 {
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, claim(100 + i, 1, vec![i as u8]))
+            .unwrap();
+        commit(&db, &session);
+        drop(session);
+    }
+    assert!(
+        session_files(dir.path()).is_empty(),
+        "one session per command leaked files: {:?}",
+        session_files(dir.path())
+    );
+    assert_eq!(db.query(SpaceId(1)).len(), 51);
+}
+
+#[test]
+fn long_lived_session_truncates_the_wal_after_each_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let sid = session.id();
+    for i in 0..8u128 {
+        db.assert_claim(&session, claim(200 + i, 1, vec![i as u8]))
+            .unwrap();
+        commit(&db, &session);
+        let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
+    }
+    assert_eq!(db.query(SpaceId(1)).len(), 8);
+    drop(session);
+    drop(db);
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.query(SpaceId(1)).len(), 8);
+}
+
+#[test]
+fn close_after_commit_removes_wal_and_retire_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, claim(30, 1, vec![3])).unwrap();
+    commit(&db, &session);
+    session.close().unwrap();
+    assert!(session_files(dir.path()).is_empty());
+}
+
+#[test]
+fn close_refuses_a_pending_intent_and_drop_leaves_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let sid = session.id();
+    db.assert_claim(&session, claim(31, 1, vec![1])).unwrap();
+    db.sync_session_wal(&session).unwrap();
+    let cloned = session.clone();
+    assert!(session.close().is_err());
+    drop(cloned);
+    let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    assert!(wal.exists());
+    drop(db);
+
+    let reopened = Database::open(dir.path()).unwrap();
+    assert!(reopened.query(SpaceId(1)).is_empty());
+    let errors = reopened.query_operation_errors(SpaceId(1));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].kind, ErrorKind::InterruptedSessionIntent);
+}
+
+#[test]
+fn required_replication_blocks_retirement_until_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_with(
+        dir.path(),
+        OpenOptions {
+            replication: ReplicationGatePolicy::Required,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let session = db.open_session().unwrap();
+    let sid = session.id();
+    db.assert_claim(&session, claim(32, 1, vec![9])).unwrap();
+    commit(&db, &session);
+    let through = db.stable_for_session(sid);
+    drop(session);
+    let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    assert!(wal.exists(), "replication-required logs stay until marked");
+    assert!(!db.retire_session_wal(sid).unwrap());
+    db.mark_session_wal_replication_confirmed_through(sid, through)
+        .unwrap();
+    assert!(db.retire_session_wal(sid).unwrap());
+    assert!(!wal.exists());
+}
+
+#[test]
+fn open_garbage_collects_leftover_session_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, claim(33, 1, vec![4])).unwrap();
+    commit(&db, &session);
+    drop(session);
+    drop(db);
+
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut header = Vec::from(*b"IDB_SWAL");
+    header.extend_from_slice(&HEADER_LEN.to_le_bytes());
+    std::fs::write(sessions.join("99.wal"), header).unwrap();
+    std::fs::write(sessions.join("99.retire"), [0u8; 67]).unwrap();
+    std::fs::write(sessions.join("100.retire"), [0u8; 67]).unwrap();
+
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.query(SpaceId(1))[0].payload(), &[4]);
+    assert!(
+        session_files(dir.path()).is_empty(),
+        "open should collect leftover logs: {:?}",
+        session_files(dir.path())
+    );
+}
+
+#[test]
+fn quarantined_corrupt_wal_is_not_garbage_collected() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let sid = session.id();
+    db.assert_claim(&session, claim(34, 1, vec![1])).unwrap();
+    commit(&db, &session);
+    drop(db);
+
+    let wal_path = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    let mut bytes = std::fs::read(&wal_path).unwrap();
+    bytes[0] ^= 0xFF;
+    std::fs::write(&wal_path, bytes).unwrap();
+
+    let reopened = Database::open(dir.path()).unwrap();
+    assert!(reopened.quarantined_session_wals().contains_key(&sid.0));
+    assert!(wal_path.exists());
+    assert_eq!(reopened.query(SpaceId(1)).len(), 1);
 }

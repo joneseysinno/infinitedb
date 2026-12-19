@@ -2,15 +2,15 @@
 //!
 //! Incidence, chart, judgment, and feed maintenance run on one derivation
 //! thread. A commit enqueues the batch after the WAL and the shard publish
-//! are durable. It does not wait for derivation. The thread applies each
-//! batch to a private working copy, then publishes an `Arc` through
-//! `ArcSwap`. The maps and the chart trie share structure, so that publish
-//! does not copy the claims. Row lists inside those maps are
-//! reference-counted: a publish bumps counters, and a write copies only
-//! the list it appends to. A live reader loads that snapshot and never
-//! waits on the writer. A sealed read waits until every submitted batch has
-//! been applied, and returns an error if the deadline passes first.
-//! Live index reads can lag a commit that has already returned. See D-050-18.
+//! are durable, then waits until that batch has been applied (D-050-18).
+//! The thread applies each batch to a private working copy, then publishes
+//! an `Arc` through `ArcSwap`. The maps and the chart trie share structure,
+//! so that publish does not copy the claims. Row lists inside those maps
+//! are reference-counted: a publish bumps counters, and a write copies only
+//! the list it appends to. A live index read waits until every published
+//! batch has been applied, then loads that snapshot. A sealed read waits
+//! until every submitted batch has been applied, and returns an error if
+//! the deadline passes first.
 //!
 //! ```compile_fail
 //! use infinite_db::derivation::DerivationBus;
@@ -128,8 +128,7 @@ impl Indexes {
             .expect("derivation thread stopped before the rebuild was applied");
     }
 
-    /// Enqueue. The commit returns once the WAL and the shard publish are
-    /// durable; it does not wait for this batch to be applied.
+    /// Enqueue. `commit` waits until this batch has been applied.
     pub(crate) fn admit(&self, claims: &[Claim]) {
         if claims.is_empty() {
             return;
@@ -153,7 +152,7 @@ impl Indexes {
     }
 
     /// Block until every batch submitted so far has been applied.
-    /// Sealed reads use this. Live reads do not.
+    /// Live index reads, sealed reads, and `commit` use this.
     pub(crate) fn wait_caught_up(&self) -> Result<(), crate::engine_error::EngineError> {
         self.wait_caught_up_for(Duration::from_secs(30))
     }
@@ -174,6 +173,7 @@ impl Indexes {
     }
 
     fn load_for_live_read(&self) -> Arc<IndexState> {
+        let _ = self.wait_caught_up();
         self.load()
     }
 }
@@ -420,8 +420,7 @@ impl Database {
     }
 
     /// Wait until every batch submitted so far has been applied to the
-    /// published indexes. Live reads do not wait on their own; sealed reads
-    /// and this helper do.
+    /// published indexes. Live index reads, sealed reads, and `commit` wait.
     pub fn wait_indexes(&self) -> Result<(), crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()
     }
@@ -465,7 +464,7 @@ fn wait_counts(
         if Instant::now() >= deadline_at {
             return Err(crate::engine_error::EngineError::IndexLag);
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::park_timeout(Duration::from_micros(200));
     }
 }
 

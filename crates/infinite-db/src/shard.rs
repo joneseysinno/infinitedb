@@ -26,6 +26,12 @@ pub struct ShardState {
     view: Arc<ShardViewHandle>,
     seal_claims: usize,
     seal_bytes: usize,
+    held: std::collections::BTreeMap<u64, HeldBatch>,
+}
+
+struct HeldBatch {
+    claims: Vec<Claim>,
+    flushed: bool,
 }
 
 impl ShardState {
@@ -62,6 +68,7 @@ impl ShardState {
             view,
             seal_claims: seal_claims.max(1),
             seal_bytes: seal_bytes.max(1),
+            held: std::collections::BTreeMap::new(),
         };
         state.publish();
         Ok(state)
@@ -73,6 +80,52 @@ impl ShardState {
         }
         self.tail.extend(claims.clone());
         self.view.append_segment(claims);
+    }
+
+    pub fn hold(&mut self, token: u64, claims: Vec<Claim>) {
+        self.held.insert(
+            token,
+            HeldBatch {
+                claims,
+                flushed: false,
+            },
+        );
+    }
+
+    pub fn flush_held(&mut self, token: u64, tail_file: &mut File) -> io::Result<()> {
+        let Some(batch) = self.held.get_mut(&token) else {
+            return Ok(());
+        };
+        if batch.flushed {
+            return Ok(());
+        }
+        for claim in &batch.claims {
+            let bytes = crate::claim_codec::encode_claim(claim);
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
+            })?;
+            tail_file.write_all(&len.to_le_bytes())?;
+            tail_file.write_all(&bytes)?;
+        }
+        tail_file.sync_all()?;
+        batch.flushed = true;
+        Ok(())
+    }
+
+    pub fn publish_held(&mut self, token: u64) {
+        if let Some(batch) = self.held.remove(&token) {
+            self.push_all(batch.claims);
+        }
+    }
+
+    pub fn abort_held(&mut self, token: u64) {
+        if let Some(batch) = self.held.get(&token) {
+            if batch.flushed {
+                // Bytes are already on the tail. Recovery replays the checkpoint.
+                return;
+            }
+        }
+        self.held.remove(&token);
     }
 
     pub fn should_seal(&self) -> bool {

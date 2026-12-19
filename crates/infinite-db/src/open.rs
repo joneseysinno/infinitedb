@@ -143,6 +143,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         next = next.max(sid.saturating_add(1));
     }
     watermarks.raise_next_session(next)?;
+    store.gc_finished_logs()?;
 
     Ok(Recovered {
         root: root.to_path_buf(),

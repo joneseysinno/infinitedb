@@ -875,7 +875,17 @@ fn commit_requires_durable_wal_sync() {
 #[test]
 fn session_wal_retains_intent_checkpoint_frame() {
     let (dir, db) = open();
-    commit(&db, vec![member(1, 1, vec![1])]);
+    let session = db.open_session().unwrap();
+    let sid = session.id();
+    db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
+    let durable = db.sync_session_wal(&session).unwrap();
+    db.commit_session_intent(&session, &durable).unwrap();
+    let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
+    assert_eq!(
+        std::fs::metadata(&wal).unwrap().len(),
+        infinite_db::session_wal::HEADER_LEN
+    );
+    drop(session);
     drop(db);
     assert_eq!(
         Database::open(dir.path()).unwrap().query(SpaceId(1)).len(),
@@ -1130,36 +1140,34 @@ fn global_allocator_monotone_in_session_zero() {
 
 #[test]
 fn retirement_requires_gates_through_highest_revision() {
-    let (_dir, db) = open();
+    let (dir, db) = open();
     let session = db.open_session().unwrap();
     let id = session.id();
     db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
-    let through = db.stable_for_session(id);
-    assert!(!db.retire_session_wal(id).unwrap());
-    db.mark_session_wal_sealed(id, through).unwrap();
-    db.mark_session_wal_collision_evaluated_through(id, through)
-        .unwrap();
-    assert!(db.retire_session_wal(id).unwrap());
+    assert!(
+        !db.retire_session_wal(id).unwrap(),
+        "a live writer still owns the log"
+    );
+    session.close().unwrap();
+    assert!(
+        !dir.path()
+            .join("sessions")
+            .join(format!("{}.wal", id.0))
+            .exists()
+    );
 }
 
 #[test]
 fn append_after_gates_blocks_retirement() {
     let (_dir, db) = open();
     let session = db.open_session().unwrap();
-    let id = session.id();
     db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
-    let through = db.stable_for_session(id);
-    db.mark_session_wal_sealed(id, through).unwrap();
-    db.mark_session_wal_collision_evaluated_through(id, through)
-        .unwrap();
     db.assert_claim(&session, member(2, 1, vec![2])).unwrap();
-    let durable = db.sync_session_wal(&session).unwrap();
-    db.commit_session_intent(&session, &durable).unwrap();
-    assert!(!db.retire_session_wal(id).unwrap());
+    assert!(session.close().is_err());
 }
 
 #[test]
@@ -2111,19 +2119,29 @@ fn quarantine_corrupt_session_wal_does_not_block_open() {
 
 #[test]
 fn retirement_requires_all_three_gates() {
-    let (_dir, db) = open();
+    let (dir, db) = open();
     let session = db.open_session().unwrap();
     let id = session.id();
     db.assert_claim(&session, member(1, 1, vec![1])).unwrap();
     let durable = db.sync_session_wal(&session).unwrap();
     db.commit_session_intent(&session, &durable).unwrap();
-    let through = db.stable_for_session(id);
-    assert!(!db.retire_session_wal(id).unwrap());
-    db.mark_session_wal_sealed(id, through).unwrap();
-    assert!(!db.retire_session_wal(id).unwrap());
-    db.mark_session_wal_collision_evaluated_through(id, through)
-        .unwrap();
-    assert!(db.retire_session_wal(id).unwrap());
+    assert!(
+        !db.retire_session_wal(id).unwrap(),
+        "a live writer still owns the log"
+    );
+    drop(session);
+    assert!(
+        !dir.path()
+            .join("sessions")
+            .join(format!("{}.wal", id.0))
+            .exists()
+    );
+    assert!(
+        !dir.path()
+            .join("sessions")
+            .join(format!("{}.retire", id.0))
+            .exists()
+    );
 }
 
 #[test]

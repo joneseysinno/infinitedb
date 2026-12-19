@@ -162,6 +162,30 @@ impl ShardQueue {
             .map_err(|_| broken())
     }
 
+    /// Keep `claims` unpublished. The tail file is not written yet.
+    pub fn hold_batch(&self, token: u64, claims: Vec<Claim>) -> io::Result<()> {
+        if claims.is_empty() {
+            return Ok(());
+        }
+        self.call(|done| IoCommand::WriteHold {
+            token,
+            claims,
+            done,
+        })
+    }
+
+    pub fn flush_held(&self, token: u64) -> io::Result<()> {
+        self.call(|done| IoCommand::FlushHold { token, done })
+    }
+
+    pub fn publish_held(&self, token: u64) -> io::Result<()> {
+        self.call(|done| IoCommand::PublishHold { token, done })
+    }
+
+    pub fn abort_held(&self, token: u64) -> io::Result<()> {
+        self.call(|done| IoCommand::AbortHold { token, done })
+    }
+
     pub fn sync(&self) -> io::Result<()> {
         self.call(|done| IoCommand::Sync { done })
     }
@@ -193,6 +217,10 @@ impl ShardQueue {
         claims_for(&self.view.load(), id)
     }
 
+    pub fn view(&self) -> std::sync::Arc<crate::shard_view::ShardView> {
+        self.view.load()
+    }
+
     pub fn occupancy(&self) -> usize {
         self.view.load().len()
     }
@@ -216,56 +244,95 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
         if matches!(cmd, IoCommand::Shutdown) {
             break;
         }
-        let (group, barrier) =
-            drain_write_group(&rx, cmd, interval, MAX_GROUP_FRAMES, MAX_GROUP_BYTES);
-        let mut failed: Option<io::Error> = None;
-        let mut accepted = Vec::with_capacity(group.claims.len());
-        for claim in group.claims {
-            if let Err(err) = write_claim(&mut file, &claim) {
-                failed = Some(err);
-                break;
+        match cmd {
+            IoCommand::WriteHold {
+                token,
+                claims,
+                done,
+            } => {
+                state.hold(token, claims);
+                let _ = done.send(Ok(()));
+                continue;
             }
-            accepted.push(claim);
-        }
-        if !accepted.is_empty() {
-            state.push_all(accepted);
-        }
-        if failed.is_none() && state.should_seal() {
-            if let Err(err) = state.seal(&mut file) {
-                failed = Some(err);
+            IoCommand::FlushHold { token, done } => {
+                let _ = done.send(state.flush_held(token, &mut file));
+                continue;
             }
-        }
-        let stop = match barrier {
-            Some(IoCommand::Sync { done }) => {
-                let result = match failed.take() {
-                    Some(err) => Err(err),
-                    None => file.sync_all(),
+            IoCommand::PublishHold { token, done } => {
+                state.publish_held(token);
+                let result = if state.should_seal() {
+                    state.seal(&mut file)
+                } else {
+                    Ok(())
                 };
                 let _ = done.send(result);
-                false
+                continue;
             }
-            Some(IoCommand::Seal { done }) => {
-                let result = match failed.take() {
-                    Some(err) => Err(err),
-                    None => state.seal(&mut file),
+            IoCommand::AbortHold { token, done } => {
+                state.abort_held(token);
+                let _ = done.send(Ok(()));
+                continue;
+            }
+            other => {
+                let (group, barrier) =
+                    drain_write_group(&rx, other, interval, MAX_GROUP_FRAMES, MAX_GROUP_BYTES);
+                let mut failed: Option<io::Error> = None;
+                let mut accepted = Vec::with_capacity(group.claims.len());
+                for claim in group.claims {
+                    if let Err(err) = write_claim(&mut file, &claim) {
+                        failed = Some(err);
+                        break;
+                    }
+                    accepted.push(claim);
+                }
+                if !accepted.is_empty() {
+                    state.push_all(accepted);
+                }
+                if failed.is_none() && state.should_seal() {
+                    if let Err(err) = state.seal(&mut file) {
+                        failed = Some(err);
+                    }
+                }
+                let stop = match barrier {
+                    Some(IoCommand::Sync { done }) => {
+                        let result = match failed.take() {
+                            Some(err) => Err(err),
+                            None => file.sync_all(),
+                        };
+                        let _ = done.send(result);
+                        false
+                    }
+                    Some(IoCommand::Seal { done }) => {
+                        let result = match failed.take() {
+                            Some(err) => Err(err),
+                            None => state.seal(&mut file),
+                        };
+                        let _ = done.send(result);
+                        false
+                    }
+                    Some(IoCommand::Compact { policy, done }) => {
+                        let result = match failed.take() {
+                            Some(err) => Err(err),
+                            None => state.compact(policy, &mut file),
+                        };
+                        let _ = done.send(result);
+                        false
+                    }
+                    Some(IoCommand::Shutdown) => true,
+                    None => failed.is_some(),
+                    Some(
+                        IoCommand::Write(_)
+                        | IoCommand::WriteBatch(_)
+                        | IoCommand::WriteHold { .. }
+                        | IoCommand::FlushHold { .. }
+                        | IoCommand::PublishHold { .. }
+                        | IoCommand::AbortHold { .. },
+                    ) => true,
                 };
-                let _ = done.send(result);
-                false
+                if stop {
+                    break;
+                }
             }
-            Some(IoCommand::Compact { policy, done }) => {
-                let result = match failed.take() {
-                    Some(err) => Err(err),
-                    None => state.compact(policy, &mut file),
-                };
-                let _ = done.send(result);
-                false
-            }
-            Some(IoCommand::Shutdown) => true,
-            None => failed.is_some(),
-            Some(IoCommand::Write(_) | IoCommand::WriteBatch(_)) => true,
-        };
-        if stop {
-            break;
         }
     }
 }

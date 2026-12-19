@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.1
+
+A commit is visible all at once (D-050-21) and visible to every read when
+`commit` returns (D-050-18, amended). Live index reads wait for published
+batches. `IntentCommitOutcome` carries the committed `VersionVector` and is
+`#[non_exhaustive]`.
+
+New reads: `fetch_latest`, `revision_count`, `live_ids`, `find_by_tag`,
+`history`, `cut_for_revision`, and `wait_indexes`. Latest-claim and tag
+maps live on each shard view (D-050-22). `WriteSession::discard` drops a
+pending intent and keeps the session.
+
+### Breaking
+
+- `query` and `query_cut` return the latest live revision of each id. A
+  tombstone hides the id. The old scan of every non-tombstone revision is
+  `query_revisions` and `query_cut_revisions`.
+- `IntentCommitOutcome` gained `vector` and is `#[non_exhaustive]`.
+
+Embedded session logs retire themselves (feedback F-1, D-050-20).
+`commit` certifies the sealed and collision gates, certifies replication
+when the policy is `NotApplicable`, and truncates the live WAL to its
+header. `WriteSession::close` and the last drop delete a finished log and
+its `.retire` marker. Open garbage-collects leftover session files and
+leaves quarantined logs in place. `Required` replication still needs an
+explicit replication mark before a log may be deleted.
+
 ## 0.5.0
 
 A new core against the storage contract. For an application, 0.5.0 stores and
