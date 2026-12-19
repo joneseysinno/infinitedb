@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use imbl::{HashMap as ImblMap, HashSet as ImblSet};
+
 use arc_swap::ArcSwap;
 
 use crate::block::SealedBlock;
@@ -24,6 +26,8 @@ pub struct TagIndexKey {
     pub tag: TagId,
     pub value: u64,
 }
+
+type TailIdMap = Arc<HashMap<NodeId, Vec<u32>>>;
 
 /// One stored revision without its payload. Sealed latest reads walk this list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,21 +58,23 @@ pub struct ShardView {
     /// Append-only unsealed segments. A publish of new claims pushes one.
     pub segments: Arc<[Arc<[Claim]>]>,
     /// Per-segment `NodeId → offsets`. Point fetch does not scan the tail.
-    tail_ids: Arc<[HashMap<NodeId, Vec<u32>>]>,
+    /// Each map is shared so a publish does not clone the whole tail index.
+    tail_ids: Arc<[TailIdMap]>,
     /// Highest revision of each id. Rebuilt on open, seal, and compact.
-    pub latest: Arc<HashMap<NodeId, Claim>>,
+    pub latest: Arc<ImblMap<NodeId, Claim>>,
     /// Non-tombstone revisions after the last tombstone.
-    pub since_tombstone: Arc<HashMap<NodeId, u64>>,
+    pub since_tombstone: Arc<ImblMap<NodeId, u64>>,
     /// Every stored revision of each id, including tombstones.
-    pub revision_total: Arc<HashMap<NodeId, u64>>,
+    pub revision_total: Arc<ImblMap<NodeId, u64>>,
     /// Latest-live `(scope, TagId, value) → ids`.
-    pub tags: Arc<HashMap<TagIndexKey, HashSet<NodeId>>>,
+    pub tags: Arc<ImblMap<TagIndexKey, ImblSet<NodeId>>>,
     /// Live ids whose latest revision is in that scope.
-    pub live_by_scope: Arc<HashMap<SpaceId, HashSet<NodeId>>>,
+    pub live_by_scope: Arc<ImblMap<SpaceId, ImblSet<NodeId>>>,
     /// Every id that has ever been written in that scope.
-    pub ids_by_scope: Arc<HashMap<SpaceId, HashSet<NodeId>>>,
-    /// Sorted revision metadata for each id.
-    pub revisions: Arc<HashMap<NodeId, Vec<RevisionMeta>>>,
+    pub ids_by_scope: Arc<ImblMap<SpaceId, ImblSet<NodeId>>>,
+    /// Sorted revision metadata for each id. The inner vec is shared so a
+    /// publish clones one id's history, not every id's.
+    pub revisions: Arc<ImblMap<NodeId, Arc<Vec<RevisionMeta>>>>,
 }
 
 impl ShardView {
@@ -78,13 +84,13 @@ impl ShardView {
             index: Arc::new(IdIndex::default()),
             segments: Arc::from([]),
             tail_ids: Arc::from([]),
-            latest: Arc::new(HashMap::new()),
-            since_tombstone: Arc::new(HashMap::new()),
-            revision_total: Arc::new(HashMap::new()),
-            tags: Arc::new(HashMap::new()),
-            live_by_scope: Arc::new(HashMap::new()),
-            ids_by_scope: Arc::new(HashMap::new()),
-            revisions: Arc::new(HashMap::new()),
+            latest: Arc::new(ImblMap::new()),
+            since_tombstone: Arc::new(ImblMap::new()),
+            revision_total: Arc::new(ImblMap::new()),
+            tags: Arc::new(ImblMap::new()),
+            live_by_scope: Arc::new(ImblMap::new()),
+            ids_by_scope: Arc::new(ImblMap::new()),
+            revisions: Arc::new(ImblMap::new()),
         }
     }
 
@@ -150,7 +156,7 @@ impl ShardViewHandle {
             tail_ids: if segment.is_empty() {
                 Arc::from([])
             } else {
-                Arc::from([index_segment(&segment)])
+                Arc::from([Arc::new(index_segment(&segment))])
             },
             segments: if segment.is_empty() {
                 Arc::from([])
@@ -180,7 +186,7 @@ impl ShardViewHandle {
         segments.push(Arc::clone(&segment));
         let mut tail_ids = Vec::with_capacity(prev.tail_ids.len() + 1);
         tail_ids.extend(prev.tail_ids.iter().cloned());
-        tail_ids.push(index_segment(&segment));
+        tail_ids.push(Arc::new(index_segment(&segment)));
         // Log-structured: merge while the newest run is at least as large as
         // the one before it. Point lookup then probes O(log n) maps, not one
         // map per write group.
@@ -197,7 +203,7 @@ impl ShardViewHandle {
             merged.extend(left.iter().cloned());
             merged.extend(right.iter().cloned());
             let merged: Arc<[Claim]> = Arc::from(merged);
-            tail_ids.push(index_segment(&merged));
+            tail_ids.push(Arc::new(index_segment(&merged)));
             segments.push(merged);
         }
         let mut next = ShardView {
@@ -301,13 +307,13 @@ pub fn latest_admitted_meta(
 }
 
 struct DerivedMaps {
-    latest: HashMap<NodeId, Claim>,
-    since_tombstone: HashMap<NodeId, u64>,
-    revision_total: HashMap<NodeId, u64>,
-    tags: HashMap<TagIndexKey, HashSet<NodeId>>,
-    live_by_scope: HashMap<SpaceId, HashSet<NodeId>>,
-    ids_by_scope: HashMap<SpaceId, HashSet<NodeId>>,
-    revisions: HashMap<NodeId, Vec<RevisionMeta>>,
+    latest: ImblMap<NodeId, Claim>,
+    since_tombstone: ImblMap<NodeId, u64>,
+    revision_total: ImblMap<NodeId, u64>,
+    tags: ImblMap<TagIndexKey, ImblSet<NodeId>>,
+    live_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
+    ids_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
+    revisions: ImblMap<NodeId, Arc<Vec<RevisionMeta>>>,
 }
 
 fn derive_maps(claims: &[Claim]) -> DerivedMaps {
@@ -316,13 +322,13 @@ fn derive_maps(claims: &[Claim]) -> DerivedMaps {
         by_id.entry(claim.id()).or_default().push(claim.clone());
     }
     let mut maps = DerivedMaps {
-        latest: HashMap::new(),
-        since_tombstone: HashMap::new(),
-        revision_total: HashMap::new(),
-        tags: HashMap::new(),
-        live_by_scope: HashMap::new(),
-        ids_by_scope: HashMap::new(),
-        revisions: HashMap::new(),
+        latest: ImblMap::new(),
+        since_tombstone: ImblMap::new(),
+        revision_total: ImblMap::new(),
+        tags: ImblMap::new(),
+        live_by_scope: ImblMap::new(),
+        ids_by_scope: ImblMap::new(),
+        revisions: ImblMap::new(),
     };
     for (id, mut history) in by_id {
         history.sort_by_key(Claim::revision);
@@ -336,6 +342,7 @@ fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
     for claim in added {
         ids.insert(claim.id());
     }
+    // Structural share: cloning an imbl map is O(1). Only touched ids change.
     let mut maps = DerivedMaps {
         latest: (*next.latest).clone(),
         since_tombstone: (*next.since_tombstone).clone(),
@@ -349,7 +356,11 @@ fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
         if let Some(old) = maps.latest.get(&id).cloned() {
             unindex_latest(&mut maps, &old);
         }
-        let mut history_meta = maps.revisions.get(&id).cloned().unwrap_or_default();
+        let mut history_meta = maps
+            .revisions
+            .get(&id)
+            .map(|history| (**history).clone())
+            .unwrap_or_default();
         let mut latest_claim = maps.latest.get(&id).cloned();
         for claim in added.iter().filter(|claim| claim.id() == id) {
             history_meta.push(RevisionMeta::from_claim(claim));
@@ -403,7 +414,7 @@ fn apply_meta(
         }
     }
     maps.since_tombstone.insert(id, count);
-    maps.revisions.insert(id, history.to_vec());
+    maps.revisions.insert(id, Arc::new(history.to_vec()));
     if let Some(claim) = latest_claim {
         if !claim.tombstone() {
             maps.live_by_scope
@@ -429,7 +440,7 @@ fn unindex_latest(maps: &mut DerivedMaps, claim: &Claim) {
     }
 }
 
-fn index_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
+fn index_tags(tags: &mut ImblMap<TagIndexKey, ImblSet<NodeId>>, claim: &Claim) {
     if claim.tombstone() {
         return;
     }
@@ -444,7 +455,7 @@ fn index_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
     }
 }
 
-fn unindex_tags(tags: &mut HashMap<TagIndexKey, HashSet<NodeId>>, claim: &Claim) {
+fn unindex_tags(tags: &mut ImblMap<TagIndexKey, ImblSet<NodeId>>, claim: &Claim) {
     if claim.tombstone() {
         return;
     }

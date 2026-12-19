@@ -93,7 +93,6 @@ fn commit_p50_at(ids: usize) -> Duration {
 /// S5: commit cost must stop growing with the ledger. Release-only; debug
 /// is too slow and too noisy for the 2× bound.
 #[test]
-#[ignore = "S5 bench, asserted in phase 5; run in release"]
 fn commit_p50_at_100k_ids_is_at_most_twice_1k() {
     if cfg!(debug_assertions) {
         eprintln!("skipping S5 scale gate in debug; run with --release");

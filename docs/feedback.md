@@ -242,6 +242,9 @@ Engine change: infinite-db 0.5.2 fsyncs the session WAL once per embedded
 commit, writes the batch as one buffer, and checkpoints shards and
 `commits.bin` every 64 commits and on close. SES pins `=0.5.2`.
 
+Update 2026-12-19, Windows release after S5: commit p50 of a fresh id
+with a 200-byte payload was 1.21 ms at 1k ids and 1.30 ms at 100k ids.
+
 SES works better because: every save, drag, and edit is one `apply`; the
 desktop feels instant only when that is a few ms on Windows.
 
@@ -298,6 +301,11 @@ revisions it was 1.07 ms p50. `live_ids` of a one-record scope stayed
 0.3 µs after 2,000 ids were added in another scope. Sealed `fetch_latest`
 of that 400-revision id was 0.6 µs. The 2.8 ms vs 1.7 ms gap was the
 history clone on collision and map refresh.
+
+Update 2026-12-19, Windows release after S5: `live_ids` of a one-record
+scope was 0.3 µs, and 0.5 µs after 2,000 ids in another scope. Sealed
+`fetch_latest` of a 400-revision id was 0.6 µs. Fresh-id commit p50 was
+1.27 ms; a put on the 400-revision id was 1.19 ms.
 
 ## Reader (infinite-db-reader)
 

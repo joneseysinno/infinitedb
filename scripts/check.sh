@@ -14,6 +14,7 @@ cargo fmt --all --check
 cargo test -p infinite-db --release --offline --test reader_clone_gate -- --ignored --test-threads=1
 cargo test -p infinite-db --release --offline --test memory_gate -- --ignored --test-threads=1
 cargo test -p infinite-db --release --offline --test crash_checkpoint concurrent_commits_and_seals_survive_unsynced_crash -- --ignored --test-threads=1
+cargo test -p infinite-db --release --offline --test scale_gate commit_p50_at_100k_ids_is_at_most_twice_1k -- --test-threads=1
 
 ledger="docs/spec_ledger.md"
 if [[ ! -f "$ledger" ]]; then
