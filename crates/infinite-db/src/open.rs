@@ -35,7 +35,9 @@ use crate::session_wal_store::SessionWalStore;
 use crate::snapshot_store;
 use crate::storage_error::StorageError;
 use crate::timed_fast_path::TimedFastPathPolicy;
-use crate::write_queue::{append_claims, load_shard, shard_index, shard_path};
+use crate::write_queue::{
+    append_claims, load_shard_tolerant, shard_index, shard_path, truncate_shard,
+};
 
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -84,6 +86,8 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     }
     fs::create_dir_all(root)?;
     format::ensure_v6(root)?;
+    crate::checkpoint::discard_tmp(root);
+    let checkpoint = crate::checkpoint::load(root)?;
     let shard_count = options.shard_count.max(1);
     let mut options = options;
     options.shard_count = shard_count;
@@ -97,7 +101,15 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
                 sealed_sessions.push((claim.session().0, claim.revision()));
             }
         }
-        let mut tail = load_shard(&shard_path(root, index))?;
+        let path = shard_path(root, index);
+        let synced = checkpoint
+            .as_ref()
+            .and_then(|record| record.shard_len(index as u16));
+        let (mut tail, valid_len) = load_shard_tolerant(&path, index as u16, synced)?;
+        let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if valid_len < file_len {
+            truncate_shard(&path, valid_len)?;
+        }
         tail.retain(|claim| present.insert(claim.residence_key()));
         tails.push(tail);
     }
@@ -165,6 +177,21 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     }
     watermarks.raise_next_session(next)?;
     store.gc_finished_logs()?;
+
+    let mut shards = Vec::with_capacity(shard_count);
+    for index in 0..shard_count {
+        shards.push((
+            index as u16,
+            crate::checkpoint::current_shard_len(root, index),
+        ));
+    }
+    crate::checkpoint::write(
+        root,
+        &crate::checkpoint::CheckpointRecord {
+            shards,
+            commits_len: crate::checkpoint::current_commits_len(root),
+        },
+    )?;
 
     Ok(Recovered {
         root: root.to_path_buf(),

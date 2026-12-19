@@ -39,7 +39,7 @@ pub enum IoCommand {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
     Sync {
-        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+        done: std::sync::mpsc::Sender<std::io::Result<u64>>,
     },
     /// Seal the live tail into a block. Readers keep the previous view until
     /// the new one is published.

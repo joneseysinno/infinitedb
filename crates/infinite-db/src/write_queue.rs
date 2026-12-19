@@ -33,35 +33,89 @@ pub(crate) fn shard_path(root: &Path, index: usize) -> PathBuf {
     root.join("shards").join(format!("{index}.log"))
 }
 
-pub(crate) fn load_shard(path: &Path) -> io::Result<Vec<Claim>> {
+/// Decode shard records until the first incomplete, empty, or undecodable
+/// record. A stop at or past `synced_len` (or with no checkpoint) is a torn
+/// tail. A stop below `synced_len` is corruption.
+pub(crate) fn load_shard_tolerant(
+    path: &Path,
+    index: u16,
+    synced_len: Option<u64>,
+) -> io::Result<(Vec<Claim>, u64)> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return finish_shard_load(index, synced_len, Vec::new(), 0);
+    }
     let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != SHARD_MAGIC {
+    if file.read_exact(&mut magic).is_err() || &magic != SHARD_MAGIC {
+        if file_len < 8 {
+            return finish_shard_load(index, synced_len, Vec::new(), 0);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "shard log magic mismatch",
         ));
     }
     let mut out = Vec::new();
+    let mut offset = 8u64;
     loop {
+        let record_start = offset;
         let mut len_buf = [0u8; 4];
         match file.read_exact(&mut len_buf) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return finish_shard_load(index, synced_len, out, record_start);
+            }
             Err(err) => return Err(err),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 {
+            return finish_shard_load(index, synced_len, out, record_start);
+        }
         let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf)?;
-        let claim = decode_claim(&buf)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        out.push(claim);
+        if file.read_exact(&mut buf).is_err() {
+            return finish_shard_load(index, synced_len, out, record_start);
+        }
+        match decode_claim(&buf) {
+            Ok(claim) => {
+                out.push(claim);
+                offset = record_start + 4 + len as u64;
+            }
+            Err(_) => {
+                return finish_shard_load(index, synced_len, out, record_start);
+            }
+        }
     }
-    Ok(out)
+}
+
+fn finish_shard_load(
+    index: u16,
+    synced_len: Option<u64>,
+    claims: Vec<Claim>,
+    stop: u64,
+) -> io::Result<(Vec<Claim>, u64)> {
+    if let Some(floor) = synced_len {
+        if stop < floor {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("shard {index} corrupt below its checkpointed length"),
+            ));
+        }
+    }
+    Ok((claims, stop))
+}
+
+pub(crate) fn truncate_shard(path: &Path, len: u64) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(len)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub(crate) fn append_claims(path: &Path, claims: &[Claim]) -> io::Result<()> {
@@ -190,8 +244,12 @@ impl ShardQueue {
         self.call(|done| IoCommand::AbortHold { token, done })
     }
 
-    pub fn sync(&self) -> io::Result<()> {
-        self.call(|done| IoCommand::Sync { done })
+    pub fn sync(&self) -> io::Result<u64> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(IoCommand::Sync { done: done_tx })
+            .map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())?
     }
 
     pub fn seal(&self) -> io::Result<()> {
@@ -301,7 +359,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     Some(IoCommand::Sync { done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => file.sync_all(),
+                            None => file.sync_all().and_then(|()| file.seek(SeekFrom::End(0))),
                         };
                         let _ = done.send(result);
                         false

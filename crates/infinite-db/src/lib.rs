@@ -20,6 +20,7 @@ pub mod block_codec;
 pub mod branch;
 pub mod branch_overlay;
 pub mod catalog;
+pub mod checkpoint;
 pub mod claim;
 pub mod claim_codec;
 pub mod collision;

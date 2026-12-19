@@ -1,8 +1,8 @@
 //! Crash simulation for the 0.5.2 audit tests.
 //!
-//! Until `meta/checkpoint.bin` exists, tests capture shard and `commits.bin`
-//! lengths after a checkpoint (or after open). [`lose_unsynced`] then drops
-//! every byte those files gained since that capture.
+//! After `meta/checkpoint.bin` exists, [`lose_unsynced`] truncates each shard
+//! and `commits.bin` to the lengths that checkpoint recorded. Until then,
+//! tests capture lengths with [`capture_checkpointed`].
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -35,6 +35,23 @@ fn file_len(path: &Path) -> u64 {
 
 /// Record the lengths a later crash is allowed to keep.
 pub fn capture_checkpointed(root: &Path) {
+    if let Ok(Some(record)) = infinite_db::checkpoint::load(root) {
+        let mut shards = BTreeMap::new();
+        for (index, len) in record.shards {
+            shards.insert(index, len);
+        }
+        captures()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                root.to_path_buf(),
+                Captured {
+                    shards,
+                    commits: record.commits_len,
+                },
+            );
+        return;
+    }
     let mut shards = BTreeMap::new();
     if let Ok(entries) = fs::read_dir(shard_dir(root)) {
         for entry in entries.flatten() {
@@ -73,20 +90,7 @@ fn truncate_file(path: &Path, len: u64) {
     file.flush().ok();
 }
 
-/// Drop every byte that a checkpoint has not fsynced: shard tails past
-/// their checkpointed length and `commits.bin` past its checkpointed length.
-pub fn lose_unsynced(root: &Path) {
-    let captured = captures()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&root.to_path_buf())
-        .cloned();
-    let Some(captured) = captured else {
-        panic!(
-            "lose_unsynced: capture_checkpointed was not called for {}",
-            root.display()
-        );
-    };
+fn apply_capture(root: &Path, captured: &Captured) {
     if let Ok(entries) = fs::read_dir(shard_dir(root)) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -102,4 +106,35 @@ pub fn lose_unsynced(root: &Path) {
         }
     }
     truncate_file(&commits_path(root), captured.commits);
+}
+
+/// Drop every byte that a checkpoint has not fsynced: shard tails past
+/// their checkpointed length and `commits.bin` past its checkpointed length.
+pub fn lose_unsynced(root: &Path) {
+    if let Ok(Some(record)) = infinite_db::checkpoint::load(root) {
+        let mut shards = BTreeMap::new();
+        for (index, len) in record.shards {
+            shards.insert(index, len);
+        }
+        apply_capture(
+            root,
+            &Captured {
+                shards,
+                commits: record.commits_len,
+            },
+        );
+        return;
+    }
+    let captured = captures()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&root.to_path_buf())
+        .cloned();
+    let Some(captured) = captured else {
+        panic!(
+            "lose_unsynced: capture_checkpointed was not called for {}",
+            root.display()
+        );
+    };
+    apply_capture(root, &captured);
 }

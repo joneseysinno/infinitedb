@@ -485,10 +485,19 @@ impl Database {
         if self.fail_checkpoint.load(Ordering::SeqCst) {
             return Ok(());
         }
-        for shard in &self.shards {
-            shard.sync()?;
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for (index, shard) in self.shards.iter().enumerate() {
+            let len = shard.sync()?;
+            shards.push((index as u16, len));
         }
         self.commits.sync()?;
+        crate::checkpoint::write(
+            &self.root,
+            &crate::checkpoint::CheckpointRecord {
+                shards,
+                commits_len: crate::checkpoint::current_commits_len(&self.root),
+            },
+        )?;
         self.store.persist_markers()?;
         self.store.truncate_live_wals()?;
         self.store.gc_checkpointed_logs()?;
