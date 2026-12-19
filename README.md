@@ -29,4 +29,6 @@ are the workspace gate, together with `scripts/check.sh`.
 
 When `commit` returns, `fetch` and live index reads see that intent. Seal
 is the repeatable-cut and as-of tool. On the embedded profile a commit
-fsyncs the session WAL once; `incident` can filter by kind.
+fsyncs the session WAL once; `incident` can filter by kind. A commit that
+returns `Ok` survives power loss, and a commit that returns `Err` is not
+admitted later.

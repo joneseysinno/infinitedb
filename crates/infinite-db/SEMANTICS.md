@@ -463,3 +463,23 @@ rows, then applies the same latest-live or latest-admitted and polarity
 filters. A later revision that changes kind is visible only under the
 latest admitted kind. This extends the closed incidence index (D-SC6). It
 is not a new subscriber.
+
+### D-050-25 — Checkpoint is a barrier
+
+Embedded commits hold `commit_gate` shared from WAL append through publish
+and `commits.bin` append. A checkpoint holds it exclusive, so every commit
+whose WAL it truncates is already in the shard tails it fsynced. Lock order
+is gate, then the session writer mutex. `assert_claim` takes only the
+writer mutex.
+
+Checkpoint truncates a live WAL with `truncate_committed_keep_pending`:
+the file returns to its header and the in-memory pending claim frames stay.
+`truncate_to` still clears pending, and is reserved for recovery, `Required`
+truncate-on-commit, and discard.
+
+After every shard `sync` succeeds, the checkpoint writes `meta/checkpoint.bin`
+with the fsynced shard lengths and `commits.bin` length. Open treats a torn
+or zero-filled shard or commit-log tail past that length as crash residue
+and truncates it. A bad record below the checkpointed length is corruption
+and fails open. A 0.5.1 directory has no `checkpoint.bin`; the same loader
+then treats a stop past the last decodable record as a torn tail.

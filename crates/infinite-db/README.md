@@ -63,7 +63,8 @@ When `commit` returns, `fetch`, `incident`, chart, judgments, and
 reads. `incident(node, polarity, kind, view)` with `Some(kind)` returns only
 that relationship kind. `cut_for_revision` pins those reads to one commit.
 On the embedded profile a commit fsyncs the session WAL once; shard logs
-and `commits.bin` are checkpointed.
+and `commits.bin` are checkpointed. A commit that returns `Ok` survives
+power loss, and a commit that returns `Err` is not admitted later.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

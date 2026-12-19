@@ -15,9 +15,12 @@ from the shard tail or from sealed blocks.
 On the embedded profile, `commit` fsyncs the session WAL once and certifies
 the session-log gates in memory. Shard logs and `commits.bin` are fsynced at
 a checkpoint every 64 commits, and on seal, compact, and drop. A checkpoint
-then truncates live WALs and deletes idle finished logs. One session per
-command leaves files until that checkpoint or a clean close of the database.
-A pending intent stays on disk until reopen records it as interrupted.
+waits for in-flight commits, writes `meta/checkpoint.bin`, then truncates
+only committed bytes of live WALs and deletes idle finished logs. One
+session per command leaves files until that checkpoint or a clean close of
+the database. Uncommitted claims of a dropped session live only in memory.
+`InterruptedSessionIntent` is recorded when claim frames reached a synced
+WAL without their intent.
 
 A 0.4 data directory is not opened. Format V4 and V5 are rejected before any
 new files are created. No persisted 0.4 database was found in this tree, so

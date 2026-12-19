@@ -245,6 +245,12 @@ commit, writes the batch as one buffer, and checkpoints shards and
 Update 2026-12-19, Windows release after S5: commit p50 of a fresh id
 with a 200-byte payload was 1.21 ms at 1k ids and 1.30 ms at 100k ids.
 
+Audit 2026-12-19 found B1–B4; fixed before publish.
+B1: checkpoint no longer clears another session's uncommitted claim frames.
+B2: a failed WAL sync rolls back and keeps the session pending.
+B3: a torn unsynced shard tail no longer blocks open.
+B4: checkpoint waits for an in-flight commit before truncating its WAL.
+
 SES works better because: every save, drag, and edit is one `apply`; the
 desktop feels instant only when that is a few ms on Windows.
 

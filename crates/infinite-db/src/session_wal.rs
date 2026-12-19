@@ -17,7 +17,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
@@ -47,6 +47,13 @@ pub static TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE_ARMED: AtomicBool = AtomicBoo
 pub static TEST_FAIL_SESSION_WAL_ROLLBACK: AtomicBool = AtomicBool::new(false);
 #[doc(hidden)]
 pub static TEST_FAIL_SESSION_WAL_ROLLBACK_ARMED: AtomicBool = AtomicBool::new(false);
+/// `sync_all` calls on session WAL writers. Test-only.
+#[doc(hidden)]
+pub static TEST_WAL_FSYNC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn note_wal_fsync() {
+    TEST_WAL_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
+}
 
 /// In-memory pending batch position. [`SessionWalWriter::rollback_to`] drops
 /// frames appended after the mark, typically just the intent.
@@ -207,6 +214,7 @@ impl SessionWalWriter {
                 "injected session wal fsync failure after write",
             ));
         }
+        note_wal_fsync();
         self.file.sync_all()?;
         Ok(())
     }
@@ -220,6 +228,7 @@ impl SessionWalWriter {
         self.file.set_len(start_len)?;
         self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         self.file.write_all(&start_len.to_le_bytes())?;
+        note_wal_fsync();
         self.file.sync_all()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
@@ -262,6 +271,7 @@ impl SessionWalWriter {
     fn write_committed_len_header(&mut self) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         self.file.write_all(&self.committed_len.to_le_bytes())?;
+        note_wal_fsync();
         self.file.sync_all()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())

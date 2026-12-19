@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
@@ -27,6 +28,14 @@ use crate::session::VersionVector;
 
 const MAGIC_V1: &[u8; 8] = b"IDB_CMT2";
 const MAGIC_V2: &[u8; 8] = b"IDB_CMT3";
+
+/// `sync_all` calls on the commit log. Test-only.
+#[doc(hidden)]
+pub static TEST_COMMIT_LOG_FSYNC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn note_commit_fsync() {
+    TEST_COMMIT_LOG_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRecord {
@@ -154,7 +163,10 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
             }
             Cmd::Sync(done) => {
                 let result = match file.as_mut() {
-                    Some(file) => file.sync_all(),
+                    Some(file) => {
+                        note_commit_fsync();
+                        file.sync_all()
+                    }
                     None => Err(broken()),
                 };
                 let _ = done.send(result);
@@ -385,6 +397,7 @@ fn append_record(
     );
     file.write_all(&bytes)?;
     if sync {
+        note_commit_fsync();
         file.sync_all()?;
     }
     Ok(())

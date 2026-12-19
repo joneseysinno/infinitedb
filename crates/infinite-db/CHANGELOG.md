@@ -13,6 +13,14 @@ reads a `(node, kind)` map (feedback F-12, D-050-24).
 Each shard view keeps live ids per scope, every id written in a scope,
 and a per-id revision list. The tag key is `(scope, TagId, value)`.
 
+A checkpoint is a barrier (D-050-25): it waits for in-flight commits and
+truncates only committed WAL bytes. A failed WAL sync rolls back and keeps
+the session pending. Torn unsynced shard tails no longer block open.
+`meta/checkpoint.bin` records fsynced lengths. `commits.bin` records are
+v2 with a checksum; open converts a v1 file. `checkpoint_health` reports a
+checkpoint or post-publish commit-log failure. Shard view maps use
+structural sharing so commit cost stays flat as the ledger grows.
+
 ### Breaking
 
 - `InfiniteDb::incident` and `Database::incident` take `kind: Option<&Kind>`.

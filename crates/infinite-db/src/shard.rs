@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::block::SealedBlock;
 use crate::block_codec::{self, load_shard_blocks};
@@ -16,6 +17,10 @@ use crate::claim::Claim;
 use crate::gc;
 use crate::live_tail::LiveTail;
 use crate::shard_view::ShardViewHandle;
+
+/// `sync_all` calls from [`ShardState::flush_held`]. Test-only.
+#[doc(hidden)]
+pub static TEST_SHARD_FLUSH_FSYNC_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub struct ShardState {
     root: PathBuf,
@@ -108,6 +113,7 @@ impl ShardState {
             tail_file.write_all(&bytes)?;
         }
         if sync {
+            TEST_SHARD_FLUSH_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
             tail_file.sync_all()?;
         }
         batch.flushed = true;
