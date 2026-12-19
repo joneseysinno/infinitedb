@@ -275,7 +275,7 @@ fn endpoint(claim: &Claim, polarity: Polarity, profile: &Profile) -> Option<Node
     claim
         .endpoints()
         .iter()
-        .find(|end| endpoint_polarity(end, profile) == polarity)
+        .find(|end| endpoint_polarity(claim.kind().as_str(), end, profile) == polarity)
         .map(|end| end.node())
 }
 

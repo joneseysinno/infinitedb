@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+Reader answers for feedback R-11. Additive for callers on 0.1.1, except stored profiles are now written as encoding version 3. Versions 1 and 2 still decode.
+
+- `Profile.role_polarity_by_kind` names a polarity for one `(kind, role)`. Lookup checks that map before `role_polarity`.
+- `orient_by_role` lets either map override a stored endpoint polarity.
+
 ## 0.1.1
 
 Reader answers for feedback R-1 through R-10. Additive for callers on 0.1.0, except stored profiles are now written as encoding version 2. Version 1 profiles still decode. Requires `infinite-db` 0.5.1 for `live_ids`, `fetch_latest`, and `revision_count`.

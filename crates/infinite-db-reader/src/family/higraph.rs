@@ -234,13 +234,17 @@ fn member_edges(claims: &[Claim], profile: &Profile) -> (Vec<Member>, Vec<NodeId
             let tails: Vec<NodeId> = claim
                 .endpoints()
                 .iter()
-                .filter(|end| endpoint_polarity(end, profile) == Polarity::Tail)
+                .filter(|end| {
+                    endpoint_polarity(claim.kind().as_str(), end, profile) == Polarity::Tail
+                })
                 .map(|end| end.node())
                 .collect();
             let heads: Vec<NodeId> = claim
                 .endpoints()
                 .iter()
-                .filter(|end| endpoint_polarity(end, profile) == Polarity::Head)
+                .filter(|end| {
+                    endpoint_polarity(claim.kind().as_str(), end, profile) == Polarity::Head
+                })
                 .map(|end| end.node())
                 .collect();
             if tails.is_empty() || heads.is_empty() {
@@ -332,7 +336,7 @@ fn decompositions(claims: &[Claim], profile: &Profile) -> BTreeMap<NodeId, Decom
         let Some(blob) = claim
             .endpoints()
             .iter()
-            .find(|end| endpoint_polarity(end, profile) == Polarity::Tail)
+            .find(|end| endpoint_polarity(claim.kind().as_str(), end, profile) == Polarity::Tail)
             .map(|end| end.node())
         else {
             continue;

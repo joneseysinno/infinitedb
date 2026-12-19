@@ -258,7 +258,7 @@ pub fn place_sites(claims: &[Claim], profile: &Profile) -> Vec<(NodeId, u64)> {
             .endpoints()
             .iter()
             .find(|end| {
-                crate::claim_graph::endpoint_polarity(end, profile)
+                crate::claim_graph::endpoint_polarity(claim.kind().as_str(), end, profile)
                     == infinite_db::kind::Polarity::Head
             })
             .map(|end| end.node())

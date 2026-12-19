@@ -433,6 +433,91 @@ fn two_containment_kinds_and_profile_regions_form_one_higraph() {
 }
 
 #[test]
+fn role_polarity_by_kind_orients_the_same_role_on_two_kinds() {
+    let scope = Claim::new(id(1), RevisionId::legacy(1), SpaceId(1), Kind::new("scope"))
+        .with_directionality(Directionality::Directed)
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("edition"), id(10)).with_polarity(Polarity::Tail),
+            Endpoint::new(Role::new("symbol"), id(50)).with_polarity(Polarity::Head),
+        ]);
+    let adopts = Claim::new(
+        id(2),
+        RevisionId::legacy(1),
+        SpaceId(1),
+        Kind::new("adopts"),
+    )
+    .with_directionality(Directionality::Directed)
+    .with_endpoints(vec![
+        Endpoint::new(Role::new("bundle"), id(40)).with_polarity(Polarity::Tail),
+        Endpoint::new(Role::new("edition"), id(10)).with_polarity(Polarity::Head),
+    ]);
+    let nest = Claim::new(
+        id(3),
+        RevisionId::legacy(1),
+        SpaceId(1),
+        Kind::new("contains"),
+    )
+    .with_directionality(Directionality::Directed)
+    .with_endpoints(vec![
+        Endpoint::new(Role::new("item"), id(20)).with_polarity(Polarity::Tail),
+        Endpoint::new(Role::new("in"), id(10)).with_polarity(Polarity::Head),
+    ]);
+    let claims = vec![scope, adopts, nest];
+    let mut profile = Profile::higraph()
+        .with_orient_by_role(true)
+        .with_containment_kinds(vec!["contains".into()])
+        .with_membership(vec![("adopts".into(), Some(1)), ("scope".into(), Some(2))])
+        .with_role_polarity_by_kind(vec![
+            ("contains".into(), "in".into(), Polarity::Tail),
+            ("contains".into(), "item".into(), Polarity::Head),
+            ("scope".into(), "edition".into(), Polarity::Tail),
+            ("scope".into(), "symbol".into(), Polarity::Head),
+            ("adopts".into(), "bundle".into(), Polarity::Tail),
+            ("adopts".into(), "edition".into(), Polarity::Head),
+        ]);
+    profile.containment_kind = "contains".into();
+    let shape = Higraph::read(&admit(&claims, &cut_at(1)), &profile)
+        .into_parts()
+        .0;
+    assert!(matches!(
+        shape.forest().parent_of(id(20)),
+        Resolved::Known(Some(parent)) if parent == id(10)
+    ));
+    assert!(shape.encloses(id(10), id(50)));
+    assert!(shape.encloses(id(40), id(10)));
+    assert!(shape.encloses(id(40), id(20)));
+    assert_eq!(shape.regions(), vec![(1, vec![id(10)]), (2, vec![id(50)])]);
+    assert!(shape.enclosure_report().unoriented.is_empty());
+
+    let stored = Profile::decode(&profile.encode()).unwrap();
+    let pinned = profile::to_claim(&stored, id(99), SpaceId(1));
+    let from_claim = profile::from_claim(&pinned).unwrap();
+    let again = Higraph::read(&admit(&claims, &cut_at(1)), &from_claim)
+        .into_parts()
+        .0;
+    assert!(again.encloses(id(10), id(50)));
+    assert!(again.encloses(id(40), id(10)));
+}
+
+#[test]
+fn unknown_roles_stay_unoriented_when_by_kind_maps_are_set() {
+    let unknown = Claim::new(id(2), RevisionId::legacy(1), SpaceId(1), Kind::new("scope"))
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("left"), id(8)),
+            Endpoint::new(Role::new("right"), id(9)),
+        ]);
+    let profile = Profile::higraph()
+        .with_membership(vec![("scope".into(), Some(2))])
+        .with_role_polarity_by_kind(vec![
+            ("scope".into(), "edition".into(), Polarity::Tail),
+            ("scope".into(), "symbol".into(), Polarity::Head),
+        ]);
+    let shape = Higraph::read(&admit(&[unknown], &cut_at(1)), &profile);
+    assert!(!shape.value().encloses(id(8), id(9)));
+    assert_eq!(shape.value().enclosure_report().unoriented, vec![id(2)]);
+}
+
+#[test]
 fn higraph_reads_claims_already_admitted_at_the_cut() {
     let claims = vec![place(1, 1, 2)];
     let cut = cut_at(1);

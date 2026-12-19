@@ -139,7 +139,7 @@ fn tail(claim: &Claim, profile: &Profile) -> Option<NodeId> {
     claim
         .endpoints()
         .iter()
-        .find(|end| endpoint_polarity(end, profile) == Polarity::Tail)
+        .find(|end| endpoint_polarity(claim.kind().as_str(), end, profile) == Polarity::Tail)
         .map(|end| end.node())
 }
 
@@ -147,6 +147,6 @@ fn head(claim: &Claim, profile: &Profile) -> Option<NodeId> {
     claim
         .endpoints()
         .iter()
-        .find(|end| endpoint_polarity(end, profile) == Polarity::Head)
+        .find(|end| endpoint_polarity(claim.kind().as_str(), end, profile) == Polarity::Head)
         .map(|end| end.node())
 }

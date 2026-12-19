@@ -4,7 +4,7 @@ Readers over an [InfiniteDB](https://crates.io/crates/infinite-db) claim ledger.
 
 A claim is one asserted fact: an id, a revision, a kind, and zero or more endpoints. The ledger keeps every revision. This crate does not write claims. It reads them as a graph, a hypergraph, a place forest, a bigraph, or a higraph, depending on the profile you pass.
 
-A profile is data. It says which kinds are edges, which kinds are containment, which roles are tails or heads, and which tags carry weights, names, and regions. The same claims plus a different profile are a different structure. `orient_by_role` lets those roles override a stored polarity.
+A profile is data. It says which kinds are edges, which kinds are containment, which roles are tails or heads, and which tags carry weights, names, and regions. The same claims plus a different profile are a different structure. `role_polarity_by_kind` names a polarity for one `(kind, role)` and is checked before `role_polarity`. `orient_by_role` lets those maps override a stored polarity.
 
 ## Live and sealed
 

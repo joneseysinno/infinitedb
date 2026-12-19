@@ -30,7 +30,7 @@ its own crate only if its dependencies diverge (G-R-SPLIT).
 
 ## D-R2 — Independent versioning
 
-The crate starts at `0.1.0`. Version `0.1.1` depends on `infinite-db` 0.5.1
+The crate starts at `0.1.0`. Version `0.1.2` depends on `infinite-db` 0.5.1
 and `infinite-db-vkey` 0.5.0. 0.1 publishes when G-R-PUBLISH is green.
 
 ## D-R3 — The reader never writes, except profile claims
@@ -52,6 +52,9 @@ because that map is not unique.
 A view built from a stored profile records that claim's `(id, revision)`.
 Encoding version 2 adds `orient_by_role`, extra containment kinds, and
 membership regions. Version 1 bytes still decode, with those fields off.
+Encoding version 3 adds `role_polarity_by_kind`. A polarity lookup checks
+`(kind, role)` first, then `role`. Versions 1 and 2 still decode, with an
+empty by-kind map.
 
 ## D-R6 — Tag registry with namespaces
 

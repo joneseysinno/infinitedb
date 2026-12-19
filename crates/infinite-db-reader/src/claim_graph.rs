@@ -401,7 +401,7 @@ fn edge_from_claim(claim: &Claim, profile: &Profile) -> Edge {
     let ends = claim
         .endpoints()
         .iter()
-        .map(|endpoint| end_from(endpoint, profile))
+        .map(|endpoint| end_from(claim.kind().as_str(), endpoint, profile))
         .collect();
     Edge {
         id: claim.id(),
@@ -411,25 +411,23 @@ fn edge_from_claim(claim: &Claim, profile: &Profile) -> Edge {
     }
 }
 
-pub(crate) fn endpoint_polarity(endpoint: &Endpoint, profile: &Profile) -> Polarity {
+pub(crate) fn endpoint_polarity(kind: &str, endpoint: &Endpoint, profile: &Profile) -> Polarity {
     if profile.orient_by_role {
-        if let Some(polarity) = profile.role_polarity.get(endpoint.role().as_str()) {
-            return *polarity;
+        if let Some(polarity) = profile.role_polarity_for(kind, endpoint.role().as_str()) {
+            return polarity;
         }
     }
     if endpoint.polarity() == Polarity::Neutral {
         profile
-            .role_polarity
-            .get(endpoint.role().as_str())
-            .copied()
+            .role_polarity_for(kind, endpoint.role().as_str())
             .unwrap_or(Polarity::Neutral)
     } else {
         endpoint.polarity()
     }
 }
 
-fn end_from(endpoint: &Endpoint, profile: &Profile) -> End {
-    let polarity = endpoint_polarity(endpoint, profile);
+fn end_from(kind: &str, endpoint: &Endpoint, profile: &Profile) -> End {
+    let polarity = endpoint_polarity(kind, endpoint, profile);
     End {
         node: endpoint.node(),
         role: endpoint.role().as_str().to_string(),
@@ -562,5 +560,89 @@ mod tests {
         let ends = graph.endpoints_of(NodeId::from_raw(10));
         assert_eq!(ends[0].polarity, Polarity::Head);
         assert_eq!(ends[1].polarity, Polarity::Tail);
+    }
+
+    #[test]
+    fn by_kind_polarity_wins_over_the_role_map() {
+        let claim = Claim::new(
+            NodeId::from_raw(10),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("scope"),
+        )
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("edition"), NodeId::from_raw(1)),
+            Endpoint::new(Role::new("symbol"), NodeId::from_raw(2)),
+        ]);
+        let mut profile = Profile::graph();
+        profile
+            .role_polarity
+            .insert("edition".into(), Polarity::Head);
+        profile = profile.with_role_polarity_by_kind(vec![(
+            "scope".into(),
+            "edition".into(),
+            Polarity::Tail,
+        )]);
+        let graph = ClaimGraph::from_claims(&[claim], &profile);
+        assert_eq!(
+            graph.endpoints_of(NodeId::from_raw(10))[0].polarity,
+            Polarity::Tail
+        );
+    }
+
+    #[test]
+    fn missing_by_kind_falls_back_to_the_role_map() {
+        let claim = Claim::new(
+            NodeId::from_raw(10),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("other"),
+        )
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("edition"), NodeId::from_raw(1)),
+            Endpoint::new(Role::new("symbol"), NodeId::from_raw(2)),
+        ]);
+        let mut profile = Profile::graph();
+        profile
+            .role_polarity
+            .insert("edition".into(), Polarity::Head);
+        profile = profile.with_role_polarity_by_kind(vec![(
+            "scope".into(),
+            "edition".into(),
+            Polarity::Tail,
+        )]);
+        let graph = ClaimGraph::from_claims(&[claim], &profile);
+        assert_eq!(
+            graph.endpoints_of(NodeId::from_raw(10))[0].polarity,
+            Polarity::Head
+        );
+    }
+
+    #[test]
+    fn by_kind_fills_neutral_and_leaves_stored_polarity() {
+        let claim = Claim::new(
+            NodeId::from_raw(10),
+            RevisionId::legacy(1),
+            SpaceId(1),
+            Kind::new("scope"),
+        )
+        .with_endpoints(vec![
+            Endpoint::new(Role::new("edition"), NodeId::from_raw(1)).with_polarity(Polarity::Head),
+            Endpoint::new(Role::new("symbol"), NodeId::from_raw(2)),
+        ]);
+        let profile = Profile::graph().with_role_polarity_by_kind(vec![
+            ("scope".into(), "edition".into(), Polarity::Tail),
+            ("scope".into(), "symbol".into(), Polarity::Head),
+        ]);
+        let graph = ClaimGraph::from_claims(std::slice::from_ref(&claim), &profile);
+        let ends = graph.endpoints_of(NodeId::from_raw(10));
+        assert_eq!(ends[0].polarity, Polarity::Head);
+        assert_eq!(ends[1].polarity, Polarity::Head);
+
+        let oriented = profile.with_orient_by_role(true);
+        let graph = ClaimGraph::from_claims(&[claim], &oriented);
+        let ends = graph.endpoints_of(NodeId::from_raw(10));
+        assert_eq!(ends[0].polarity, Polarity::Tail);
+        assert_eq!(ends[1].polarity, Polarity::Head);
     }
 }
