@@ -57,6 +57,7 @@ pub mod judgment;
 pub mod judgment_codec;
 pub mod kind;
 pub mod kind_catalog;
+pub mod kind_definition;
 pub mod live_tail;
 pub mod lock_audit;
 pub mod merge;

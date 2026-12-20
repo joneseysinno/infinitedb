@@ -54,6 +54,140 @@ pub const KIND_JUDGMENT: &str = "judgment";
 /// Operation error record, stored in the companion error scope.
 pub const KIND_ERROR: &str = "error";
 
+/// Prefix reserved for kinds storage interprets (CF5). A user kind may not
+/// start with it; an unknown `idb:` kind is refused.
+pub const SYSTEM_KIND_PREFIX: &str = "idb:";
+
+/// A kind storage interprets. Each has a bare legacy name (`place`) and a
+/// prefixed name (`idb:place`); which spellings a database treats as
+/// system kinds is its [`SystemKindNames`] (D-050-61).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SystemKind {
+    Chart,
+    Place,
+    Judgment,
+    Error,
+    Frame,
+    IndexRecipe,
+    /// A claim describing a kind: its payload encoding, roles and owner
+    /// (CF9). Prefixed only: it has no bare name.
+    KindDefinition,
+}
+
+impl SystemKind {
+    pub const ALL: [SystemKind; 7] = [
+        SystemKind::Chart,
+        SystemKind::Place,
+        SystemKind::Judgment,
+        SystemKind::Error,
+        SystemKind::Frame,
+        SystemKind::IndexRecipe,
+        SystemKind::KindDefinition,
+    ];
+
+    /// The legacy bare name, for the kinds that had one before the prefix.
+    pub const fn bare(self) -> Option<&'static str> {
+        match self {
+            SystemKind::Chart => Some(KIND_CHART),
+            SystemKind::Place => Some(KIND_PLACE),
+            SystemKind::Judgment => Some(KIND_JUDGMENT),
+            SystemKind::Error => Some(KIND_ERROR),
+            SystemKind::Frame => Some(crate::frame::KIND_FRAME),
+            SystemKind::IndexRecipe => Some(crate::index_recipe::KIND_INDEX_RECIPE),
+            SystemKind::KindDefinition => None,
+        }
+    }
+
+    /// The prefixed name. Every database reads it as this system kind.
+    pub const fn prefixed(self) -> &'static str {
+        match self {
+            SystemKind::Chart => "idb:chart",
+            SystemKind::Place => "idb:place",
+            SystemKind::Judgment => "idb:judgment",
+            SystemKind::Error => "idb:error",
+            SystemKind::Frame => "idb:frame",
+            SystemKind::IndexRecipe => "idb:index_recipe",
+            SystemKind::KindDefinition => "idb:kind_definition",
+        }
+    }
+
+    /// The prefixed name as a [`Kind`]. Builders write this spelling, so
+    /// what they write means the same in every database.
+    pub fn kind(self) -> Kind {
+        Kind::new(self.prefixed())
+    }
+
+    fn from_prefixed(kind: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|which| which.prefixed() == kind)
+    }
+
+    fn from_bare(kind: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|which| which.bare() == Some(kind))
+    }
+}
+
+/// Which spellings a database reads as system kinds (CF5, D-050-61). Fixed
+/// when the database is created and recorded in `meta/system_kinds.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum SystemKindNames {
+    /// `place` and `idb:place` are both the system kind (the default, and
+    /// every database made before D-050-61).
+    #[default]
+    BareAndPrefixed,
+    /// Only `idb:place` is; `place`, `chart` and the other bare names are
+    /// ordinary user kinds with no storage rules.
+    PrefixedOnly,
+}
+
+impl SystemKindNames {
+    /// The system kind `kind` names in this database, if any.
+    pub fn of(self, kind: &str) -> Option<SystemKind> {
+        if let Some(found) = SystemKind::from_prefixed(kind) {
+            return Some(found);
+        }
+        match self {
+            SystemKindNames::BareAndPrefixed => SystemKind::from_bare(kind),
+            SystemKindNames::PrefixedOnly => None,
+        }
+    }
+
+    /// The spelling a builder writes for `which` in this database: the bare
+    /// name where it has one and bare names are system kinds, so an
+    /// existing database keeps writing what it always wrote; the prefixed
+    /// name otherwise.
+    pub fn kind_for(self, which: SystemKind) -> Kind {
+        match (self, which.bare()) {
+            (SystemKindNames::BareAndPrefixed, Some(bare)) => Kind::new(bare),
+            _ => which.kind(),
+        }
+    }
+
+    /// Whether `kind` is `which` in this database.
+    pub fn is(self, kind: &str, which: SystemKind) -> bool {
+        self.of(kind) == Some(which)
+    }
+
+    /// Byte form for `meta/system_kinds.bin`.
+    pub fn to_byte(self) -> u8 {
+        match self {
+            SystemKindNames::BareAndPrefixed => 0,
+            SystemKindNames::PrefixedOnly => 1,
+        }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(SystemKindNames::BareAndPrefixed),
+            1 => Some(SystemKindNames::PrefixedOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Structural endpoint polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Polarity {
@@ -69,4 +203,30 @@ pub enum Directionality {
     #[default]
     Undirected,
     Directed,
+}
+
+#[cfg(test)]
+mod system_kind_tests {
+    use super::*;
+
+    #[test]
+    fn both_spellings_are_system_kinds_by_default() {
+        let names = SystemKindNames::default();
+        for which in SystemKind::ALL {
+            assert_eq!(names.of(which.prefixed()), Some(which));
+            if let Some(bare) = which.bare() {
+                assert_eq!(names.of(bare), Some(which));
+            }
+        }
+        assert_eq!(names.of("member"), None);
+        assert_eq!(names.of("kind_definition"), None, "no bare name");
+    }
+
+    #[test]
+    fn prefixed_only_frees_the_bare_names() {
+        let names = SystemKindNames::PrefixedOnly;
+        assert_eq!(names.of("place"), None);
+        assert_eq!(names.of("chart"), None);
+        assert_eq!(names.of("idb:place"), Some(SystemKind::Place));
+    }
 }

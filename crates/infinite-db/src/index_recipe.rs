@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
-use crate::kind::Kind;
+use crate::kind::{SystemKind, SystemKindNames};
 use crate::options::ReverseIndex;
 use crate::tags::TagId;
 
@@ -149,8 +149,20 @@ impl IndexRecipe {
     /// The claim that declares this index. `id` names the index node; a
     /// later revision of the same id changes it, a tombstone removes it.
     pub fn claim(&self, id: NodeId, scope: SpaceId) -> Claim {
-        Claim::new(id, RevisionId::ZERO, scope, Kind::new(KIND_INDEX_RECIPE))
-            .with_payload(self.encode())
+        self.claim_named(id, scope, SystemKindNames::default())
+    }
+
+    /// [`Self::claim`] for a database whose system kinds are spelled
+    /// `names`: `idb:index_recipe` where bare names are user kinds
+    /// (D-050-61).
+    pub fn claim_named(&self, id: NodeId, scope: SpaceId, names: SystemKindNames) -> Claim {
+        Claim::new(
+            id,
+            RevisionId::ZERO,
+            scope,
+            names.kind_for(SystemKind::IndexRecipe),
+        )
+        .with_payload(self.encode())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -341,7 +353,17 @@ impl IndexPlan {
     /// The plan for every live recipe among `claims`, which must be sorted
     /// by `(id, revision)` so the last of each id is its latest.
     pub fn from_sorted_claims(claims: &[Claim], undeclared_reverse: &ReverseIndex) -> Self {
-        let recipes = latest_recipes(claims);
+        Self::from_sorted_claims_named(claims, undeclared_reverse, SystemKindNames::default())
+    }
+
+    /// [`Self::from_sorted_claims`] in a database whose system kinds are
+    /// spelled `names` (D-050-61).
+    pub fn from_sorted_claims_named(
+        claims: &[Claim],
+        undeclared_reverse: &ReverseIndex,
+        names: SystemKindNames,
+    ) -> Self {
+        let recipes = latest_recipes(claims, names);
         Self::from_recipes(recipes.iter(), undeclared_reverse)
     }
 
@@ -352,11 +374,13 @@ impl IndexPlan {
 
 /// The live recipes among `claims`, sorted by `(id, revision)`. A recipe
 /// that does not decode is skipped; validation refuses it at commit.
-pub(crate) fn latest_recipes(claims: &[Claim]) -> Vec<IndexRecipe> {
+pub(crate) fn latest_recipes(claims: &[Claim], names: SystemKindNames) -> Vec<IndexRecipe> {
     claims
         .chunk_by(|a, b| a.id() == b.id())
         .filter_map(|group| group.last())
-        .filter(|claim| claim.kind().as_str() == KIND_INDEX_RECIPE && !claim.tombstone())
+        .filter(|claim| {
+            names.is(claim.kind().as_str(), SystemKind::IndexRecipe) && !claim.tombstone()
+        })
         .filter_map(|claim| IndexRecipe::decode(claim.payload()).ok())
         .collect()
 }

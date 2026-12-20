@@ -1325,3 +1325,47 @@ corpus in `tests/fixtures/claims_golden.txt` pins them.
 5. **Labels compare as typed (CF7).** A kind or role must be Unicode NFC
    with no leading or trailing whitespace (`ValidateError::LabelNotNormalized`).
    Imports are not re-checked, so older data still merges.
+
+### D-050-61 — System kinds have one reserved namespace; kinds describe themselves; a claim may name one node
+
+Phase 1 of the claim format audit (CF5, CF9, CF10). The claim bytes do not
+change.
+
+1. **`idb:` is the system namespace (CF5).** Each kind storage interprets
+   (`SystemKind`: chart, place, judgment, error, frame, index_recipe,
+   kind_definition) has a prefixed name, `idb:place`, that every database
+   reads as that system kind. An unknown `idb:` kind is refused
+   (`ValidateError::ReservedKind`), so a future system kind can never
+   collide with user data. Other prefixes (`idb.reader:`) are ordinary.
+2. **Bare names are opt-in per database (aj's choice).**
+   `OpenOptions::system_kind_names` is `SystemKindNames::BareAndPrefixed`
+   by default: `place` and `idb:place` are both the system kind, as every
+   database was before. `PrefixedOnly` makes `place`, `chart` and the
+   other bare names ordinary user kinds with no storage rules. The rule is
+   chosen when the database is created and kept in `meta/system_kinds.bin`
+   (written only for `PrefixedOnly`, so a default database is unchanged on
+   disk); opening with a different rule is
+   `StorageError::SystemKindNamesMismatch`. Validation, the chart and
+   judgment indexes, frames, branch merges, recipes and error records all
+   read the database's rule. Builders inside the database write the
+   spelling it uses (`SystemKindNames::kind_for`): the bare name by default,
+   so existing databases keep writing what they wrote. Free builders and
+   helpers keep their old behaviour and gain `_named` variants
+   (`IndexRecipe::claim_named`, `resolve_frame_named`,
+   `judgments_by_subject_named`, `merge_ids_named`, the reader's
+   `ChartView::from_claims_named` and `absence::contested_named`). Block
+   layout sorts either spelling of `place` by key; that only orders claims
+   inside a block.
+3. **Kinds describe themselves (CF9).** An `idb:kind_definition` claim
+   (`KindDefinitionClaim`) names a kind and records its payload encoding,
+   description, owner, roles and directionality, so the database carries
+   its own dictionary with history. Validation checks only that the payload
+   is a definition; a definition is testimony, not a rule.
+   `Database::kind_definitions()` returns the live ones by kind, newest
+   first, keeping disagreements.
+4. **A claim may name one node (CF10).** A generic claim with one endpoint
+   is accepted: a statement about one node. A directed claim still needs a
+   tail and a head. The same node may appear under several roles or twice
+   under one. `ValidateError::TooFewEndpoints` is no longer raised.
+5. **Tags are index keys.** A tag is one `u64` per id, by design: strings,
+   lists and decimals go in the payload or in their own claims.

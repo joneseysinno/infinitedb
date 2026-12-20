@@ -6,13 +6,15 @@
 use crate::catalog::{CatalogSnapshot, ChartSpec};
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId};
-use crate::kind::{Directionality, KIND_CHART, KIND_JUDGMENT, KIND_PLACE, Polarity};
+use crate::kind::{Directionality, Polarity, SYSTEM_KIND_PREFIX, SystemKind};
 use crate::kind_catalog::CatalogError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidateError {
     EmptyKind,
     EmptyEndpointRole,
+    /// No longer raised: a generic claim may have one endpoint (D-050-61).
+    /// Kept so existing matches still compile.
     TooFewEndpoints,
     PolarityOnUndirectedEdge,
     DirectedEdgeMissingTail {
@@ -78,6 +80,14 @@ pub enum ValidateError {
     LabelNotNormalized {
         label: String,
     },
+    /// A kind in the reserved `idb:` namespace that this build does not
+    /// know (CF5). User kinds may not start with `idb:`.
+    ReservedKind {
+        kind: String,
+    },
+    /// An `idb:kind_definition` claim whose payload is not a definition
+    /// (CF9).
+    KindDefinitionMalformed(crate::kind_definition::KindDefinitionError),
 }
 
 /// Largest payload a claim may carry: 1 GiB. A whole encoded claim must fit
@@ -199,15 +209,24 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
         .validate_edge_directionality(claim.kind().as_str(), claim.directionality())
         .map_err(ValidateError::Kind)?;
 
-    match claim.kind().as_str() {
-        KIND_CHART => validate_chart(claim),
-        KIND_PLACE => validate_place(claim, catalog),
-        KIND_JUDGMENT => validate_judgment(claim),
-        crate::index_recipe::KIND_INDEX_RECIPE if !claim.tombstone() => {
+    let kind = claim.kind().as_str();
+    match catalog.kind_names.of(kind) {
+        Some(SystemKind::Chart) => validate_chart(claim),
+        Some(SystemKind::Place) => validate_place(claim, catalog),
+        Some(SystemKind::Judgment) => validate_judgment(claim),
+        Some(SystemKind::IndexRecipe) if !claim.tombstone() => {
             crate::index_recipe::IndexRecipe::decode(claim.payload())
                 .map(|_| ())
                 .map_err(ValidateError::IndexRecipeMalformed)
         }
+        Some(SystemKind::KindDefinition) if !claim.tombstone() => {
+            crate::kind_definition::KindDefinitionClaim::decode(claim.payload())
+                .map(|_| ())
+                .map_err(ValidateError::KindDefinitionMalformed)
+        }
+        None if kind.starts_with(SYSTEM_KIND_PREFIX) => Err(ValidateError::ReservedKind {
+            kind: kind.to_string(),
+        }),
         _ => validate_generic(claim),
     }
 }
@@ -249,12 +268,14 @@ fn validate_absence(claim: &Claim) -> Result<(), ValidateError> {
     Ok(())
 }
 
+/// Any number of endpoints (CF10, D-050-61): none is a content record, one
+/// is a statement about one node (`wall 5 is red`), two or more an edge or
+/// hyperedge. A directed claim still needs a tail and a head, so it has at
+/// least two. The same node may appear under several roles, or twice under
+/// one: each endpoint is its own incidence.
 fn validate_generic(claim: &Claim) -> Result<(), ValidateError> {
     if claim.endpoints().is_empty() {
         return Ok(());
-    }
-    if claim.endpoints().len() < 2 {
-        return Err(ValidateError::TooFewEndpoints);
     }
     polarity_matrix(claim)
 }

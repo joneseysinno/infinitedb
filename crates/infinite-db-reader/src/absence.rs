@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use infinite_db::claim::Claim;
-use infinite_db::frame_engine::judgments_by_subject;
+use infinite_db::frame_engine::judgments_by_subject_named;
 use infinite_db::judgment::{JudgmentRecord, JudgmentVerdict, SubjectPin};
 use infinite_db::{NodeId, Presence, RevisionId, SilentOr};
 
@@ -102,7 +102,16 @@ pub fn void_ratio(space: &[NodeId], presence: impl Fn(NodeId) -> Presence) -> Si
 /// Subjects that at least one judgment in `claims` marks as a conflict,
 /// with those judgments. A subject is a pinned `(node, revision)`.
 pub fn contested(claims: &[Claim]) -> BTreeMap<SubjectPin, Vec<JudgmentRecord>> {
-    judgments_by_subject(claims)
+    contested_named(claims, infinite_db::kind::SystemKindNames::default())
+}
+
+/// [`contested`] for a database whose system kinds are spelled `names`
+/// (`Database::system_kind_names`).
+pub fn contested_named(
+    claims: &[Claim],
+    names: infinite_db::kind::SystemKindNames,
+) -> BTreeMap<SubjectPin, Vec<JudgmentRecord>> {
+    judgments_by_subject_named(claims, names)
         .into_iter()
         .filter_map(|(subject, records)| {
             let conflicts: Vec<JudgmentRecord> = records

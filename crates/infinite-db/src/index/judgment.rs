@@ -10,7 +10,7 @@ use crate::claim::Claim;
 use crate::ids::NodeId;
 use crate::judgment::SubjectPin;
 use crate::judgment_codec::decode_subject_revision;
-use crate::kind::KIND_JUDGMENT;
+use crate::kind::{SystemKind, SystemKindNames};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgmentHit {
@@ -21,11 +21,22 @@ pub struct JudgmentHit {
 #[derive(Debug, Clone, Default)]
 pub struct JudgmentIndex {
     by_subject: OrdMap<NodeId, SharedVec<JudgmentHit>>,
+    /// Which spelling of `judgment` this database reads (D-050-61).
+    names: SystemKindNames,
 }
 
 impl JudgmentIndex {
     pub fn from_claims(claims: &[Claim]) -> Self {
-        let mut index = Self::default();
+        Self::from_claims_named(claims, SystemKindNames::default())
+    }
+
+    /// The judgments among `claims` in a database whose system kinds are
+    /// spelled `names` (D-050-61).
+    pub fn from_claims_named(claims: &[Claim], names: SystemKindNames) -> Self {
+        let mut index = Self {
+            names,
+            ..Self::default()
+        };
         index.admit(claims);
         index
     }
@@ -37,7 +48,7 @@ impl JudgmentIndex {
     }
 
     fn admit_one(&mut self, claim: &Claim) {
-        if claim.kind().as_str() != KIND_JUDGMENT {
+        if !self.names.is(claim.kind().as_str(), SystemKind::Judgment) {
             return;
         }
         let Some(endpoint) = claim.endpoints().first() else {

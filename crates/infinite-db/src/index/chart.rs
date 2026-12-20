@@ -19,7 +19,7 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 use crate::claim::Claim;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
-use crate::kind::KIND_PLACE;
+use crate::kind::{SystemKind, SystemKindNames};
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone)]
@@ -129,12 +129,19 @@ fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
 pub struct ChartIndex {
     by_container: OrdMap<NodeId, ContainerChart>,
     floor: VersionVector,
+    /// Which spelling of `place` this database's chart reads (D-050-61).
+    names: SystemKindNames,
 }
 
 /// The container a `place` claim files its subject under (its tail), or
 /// `None` for any other claim.
 pub fn container_of(claim: &Claim) -> Option<NodeId> {
-    if claim.kind().as_str() != KIND_PLACE {
+    container_of_named(claim, SystemKindNames::default())
+}
+
+/// [`container_of`] in a database whose system kinds are spelled `names`.
+pub fn container_of_named(claim: &Claim, names: SystemKindNames) -> Option<NodeId> {
+    if !names.is(claim.kind().as_str(), SystemKind::Place) {
         return None;
     }
     claim
@@ -146,7 +153,16 @@ pub fn container_of(claim: &Claim) -> Option<NodeId> {
 
 impl ChartIndex {
     pub fn from_claims(claims: &[Claim]) -> Self {
-        let mut index = Self::default();
+        Self::from_claims_named(claims, SystemKindNames::default())
+    }
+
+    /// A chart of `claims` in a database whose system kinds are spelled
+    /// `names` (D-050-61).
+    pub fn from_claims_named(claims: &[Claim], names: SystemKindNames) -> Self {
+        let mut index = Self {
+            names,
+            ..Self::default()
+        };
         let mut ordered: Vec<&Claim> = claims.iter().collect();
         ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
         for claim in ordered {
@@ -156,7 +172,7 @@ impl ChartIndex {
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
-        if claim.kind().as_str() != KIND_PLACE {
+        if !self.names.is(claim.kind().as_str(), SystemKind::Place) {
             return;
         }
         let Some(container) = claim
@@ -585,7 +601,7 @@ mod tests {
             NodeId::from_raw(id),
             RevisionId::legacy(id as u64),
             SpaceId(1),
-            Kind::new(KIND_PLACE),
+            Kind::new(crate::kind::KIND_PLACE),
         )
         .with_directionality(Directionality::Directed)
         .with_endpoints(vec![

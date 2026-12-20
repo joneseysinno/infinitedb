@@ -507,8 +507,15 @@ impl Drop for Inner {
 
 /// Place claims sort by their key bytes. Every other claim has an empty key,
 /// so a block with no places stays in `(id, revision)` order.
+///
+/// Either spelling of `place` counts, whatever the database's
+/// `SystemKindNames`: this only orders claims inside a block, so a user
+/// kind spelled `place` sorting by its payload changes no answer
+/// (D-050-61).
 fn chart_key(claim: &Claim) -> &[u8] {
-    if claim.kind().as_str() == crate::kind::KIND_PLACE {
+    if crate::kind::SystemKindNames::BareAndPrefixed
+        .is(claim.kind().as_str(), crate::kind::SystemKind::Place)
+    {
         claim.payload()
     } else {
         b""

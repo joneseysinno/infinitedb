@@ -94,6 +94,8 @@ pub struct CatalogSnapshot {
     pub scopes: BTreeMap<SpaceId, ScopeEntry>,
     pub charts: BTreeMap<NodeId, ChartSpec>,
     pub kinds: KindCatalog,
+    /// Which spellings are system kinds in this database (D-050-61).
+    pub kind_names: crate::kind::SystemKindNames,
 }
 
 impl Default for CatalogSnapshot {
@@ -102,6 +104,7 @@ impl Default for CatalogSnapshot {
             scopes: BTreeMap::new(),
             charts: BTreeMap::new(),
             kinds: KindCatalog::new(UnknownKindPolicy::AllowUnknown),
+            kind_names: crate::kind::SystemKindNames::default(),
         }
     }
 }
@@ -120,6 +123,16 @@ impl ScopeCatalog {
     pub fn new() -> Self {
         Self {
             inner: ArcSwap::from_pointee(CatalogSnapshot::default()),
+        }
+    }
+
+    /// A catalog for a database whose system kinds are spelled `names`.
+    pub fn with_kind_names(names: crate::kind::SystemKindNames) -> Self {
+        Self {
+            inner: ArcSwap::from_pointee(CatalogSnapshot {
+                kind_names: names,
+                ..CatalogSnapshot::default()
+            }),
         }
     }
 

@@ -20,6 +20,13 @@ pub enum StorageError {
         stored: usize,
         requested: usize,
     },
+    /// `OpenOptions::system_kind_names` differs from the spelling rule the
+    /// database was created with (D-050-61). Changing it would change what
+    /// stored claims mean.
+    SystemKindNamesMismatch {
+        stored: crate::kind::SystemKindNames,
+        requested: crate::kind::SystemKindNames,
+    },
     Corrupt(String),
     Io(io::Error),
 }
@@ -35,6 +42,11 @@ impl std::fmt::Display for StorageError {
                 f,
                 "database has {stored} shards but was opened with shard_count {requested}; \
                  open it with shard_count {stored}, or export and merge into a new database to reshard"
+            ),
+            StorageError::SystemKindNamesMismatch { stored, requested } => write!(
+                f,
+                "database reads system kinds as {stored:?} but was opened with {requested:?}; \
+                 the rule is fixed when the database is created"
             ),
             StorageError::Corrupt(message) => f.write_str(message),
             StorageError::Io(err) => write!(f, "{err}"),
