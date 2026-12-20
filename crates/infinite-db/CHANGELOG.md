@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Memory per claim falls from 7.4 KB to 3.1 KB (`memory_gate`, Linux).
+
+- `Claim` is one `Arc` around its body, with endpoints and payload as
+  shared slices, so a clone is a refcount bump. The tail, segments, latest
+  map, feed and snapshots each held a deep copy. `Kind` and `Role` are
+  `Arc<str>`. The public API is unchanged.
+- Index row lists spill to a persistent vector past 64 rows, so a commit
+  that touches a hub node, a hot chart key or a long judgment list appends
+  in O(log n) instead of copying the whole list.
+- `memory_gate`'s baseline is re-recorded at 3,054 bytes per claim.
+
 Low-priority fixes from the audit.
 
 - The `testing_*` fault-injection hooks on `Database` need the new

@@ -97,11 +97,11 @@ fn is_tip(bucket: &ContainerChart, admits: &impl Fn(SessionId, RevisionId) -> bo
 /// That list is a handful of revisions. The key's own claim list is not: a
 /// clamped cell is shared by every point that landed on it, and scanning it
 /// on each admit is quadratic.
-fn revision_list_has_key(
-    revisions: &[(RevisionId, SessionId, Option<ChartHit>)],
+fn revision_list_has_key<'a>(
+    revisions: impl IntoIterator<Item = &'a (RevisionId, SessionId, Option<ChartHit>)>,
     key: &VectorKey,
 ) -> bool {
-    revisions.iter().any(|(_, _, previous)| {
+    revisions.into_iter().any(|(_, _, previous)| {
         previous
             .as_ref()
             .is_some_and(|previous| &previous.key == key)
@@ -216,7 +216,7 @@ impl ChartIndex {
         let already = bucket
             .history
             .get(&hit.claim)
-            .is_some_and(|revisions| revision_list_has_key(revisions.as_slice(), &hit.key));
+            .is_some_and(|revisions| revision_list_has_key(revisions, &hit.key));
         if !already {
             bucket
                 .ever_by_key
