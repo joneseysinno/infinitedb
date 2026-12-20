@@ -267,6 +267,10 @@ impl FrameSource {
     }
 }
 
+/// A chunk that changes more than one in `REBUILD_RATIO` visible claims
+/// rebuilds [`FeedSource::claims`] instead of shifting it per id.
+const REBUILD_RATIO: usize = 16;
+
 /// A live tail merged onto a snapshot.
 #[derive(Debug, Clone)]
 pub struct FeedSource {
@@ -295,6 +299,12 @@ impl FeedSource {
     ///
     /// Only ids whose winning claim changes are touched in [`Self::claims`].
     /// The returned ids are those winners, including ids that became tombstones.
+    ///
+    /// Cost is O(chunk log n) for the join. [`Self::claims`] is a sorted
+    /// `Vec`, so each changed id costs a shift there; once a chunk changes
+    /// more than a small fraction of it, the `Vec` is rebuilt from the join
+    /// in one O(n) pass instead. A bootstrap is one such chunk, so it is
+    /// O(n log n), not O(n²) (H6).
     pub fn apply_chunk(&mut self, chunk: &[Claim]) -> Vec<NodeId> {
         let mut changed = Vec::new();
         for claim in chunk {
@@ -313,12 +323,17 @@ impl FeedSource {
                 continue;
             }
             join_claim(&mut self.by_id, claim);
-            let winner = self.by_id.get(&claim.id());
-            sync_visible(&mut self.claims, claim.id(), winner);
             changed.push(claim.id());
         }
         changed.sort();
         changed.dedup();
+        if changed.len().saturating_mul(REBUILD_RATIO) > self.claims.len() {
+            self.claims = visible(&self.by_id);
+        } else {
+            for id in &changed {
+                sync_visible(&mut self.claims, *id, self.by_id.get(id));
+            }
+        }
         changed
     }
 
@@ -382,6 +397,73 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    fn empty_feed() -> FeedSource {
+        FeedSource {
+            by_id: BTreeMap::new(),
+            claims: Vec::new(),
+            cursor: VersionVector::default(),
+        }
+    }
+
+    fn revision(id: u128, seq: u64, tombstone: bool) -> Claim {
+        let claim = Claim::new(
+            NodeId::from_raw(id),
+            RevisionId::legacy(seq),
+            SpaceId(1),
+            Kind::new("item"),
+        )
+        .with_payload(vec![seq as u8]);
+        claim.with_tombstone(tombstone)
+    }
+
+    // H6: whatever the chunk sizes, the incremental Vec matches a full join.
+    #[test]
+    fn feed_claims_match_a_full_join_for_any_chunking() {
+        let mut all = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seq in 1..=3000u64 {
+            let id = (next() % 700) as u128;
+            all.push(revision(id, seq, next() % 9 == 0));
+        }
+        for chunk_len in [1usize, 3, 40, 500, 3000] {
+            let mut feed = empty_feed();
+            for chunk in all.chunks(chunk_len) {
+                feed.apply_chunk(chunk);
+            }
+            assert_eq!(feed.claims, latest(&all), "chunk length {chunk_len}");
+        }
+    }
+
+    #[test]
+    fn a_large_first_chunk_is_not_quadratic() {
+        let claims: Vec<_> = (0..200_000u128)
+            .map(|id| {
+                revision(
+                    id.wrapping_mul(0x9e37_79b9_7f4a_7c15) % 1_000_000_007,
+                    1,
+                    false,
+                )
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut feed = empty_feed();
+        feed.apply_chunk(&claims);
+        assert_eq!(feed.claims.len(), 200_000);
+        assert!(
+            feed.claims
+                .windows(2)
+                .all(|pair| pair[0].id() < pair[1].id())
+        );
+        // The quadratic path took minutes here; the rebuild takes well under one.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
     }
 
     #[test]
