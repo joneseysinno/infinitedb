@@ -19,7 +19,30 @@ pub struct Lane {
     pub spill: Option<Box<[u8]>>,
 }
 
+/// A lane would hold more than [`Lane::MAX_BITS`] bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneTooLong {
+    pub bits: usize,
+}
+
+impl core::fmt::Display for LaneTooLong {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "a lane holds at most {} bits, not {}",
+            Lane::MAX_BITS,
+            self.bits
+        )
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for LaneTooLong {}
+
 impl Lane {
+    /// The longest lane: `len_bits` is a `u16`.
+    pub const MAX_BITS: usize = u16::MAX as usize;
+
     pub fn empty(closed: bool) -> Self {
         Self {
             bits: 0,
@@ -30,9 +53,24 @@ impl Lane {
     }
 
     /// Build a lane from MSB-first bits.
+    ///
+    /// # Panics
+    ///
+    /// If `bits` is longer than [`Lane::MAX_BITS`]. Use
+    /// [`Lane::try_from_bools`] for input of unknown length.
     pub fn from_bools(bits: &[bool], closed: bool) -> Self {
+        match Self::try_from_bools(bits, closed) {
+            Ok(lane) => lane,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// [`Lane::from_bools`], or [`LaneTooLong`] past [`Lane::MAX_BITS`]
+    /// bits. The length used to wrap through `as u16` instead (audit L5).
+    pub fn try_from_bools(bits: &[bool], closed: bool) -> Result<Self, LaneTooLong> {
+        let len_bits = u16::try_from(bits.len()).map_err(|_| LaneTooLong { bits: bits.len() })?;
         let mut lane = Self::empty(closed);
-        lane.len_bits = bits.len() as u16;
+        lane.len_bits = len_bits;
         let fast = bits.len().min(64);
         for (i, bit) in bits.iter().take(fast).enumerate() {
             if *bit {
@@ -49,7 +87,7 @@ impl Lane {
             }
             lane.spill = Some(bytes.into_boxed_slice());
         }
-        lane
+        Ok(lane)
     }
 
     pub fn bit(&self, index: u16) -> bool {
@@ -66,9 +104,29 @@ impl Lane {
         }
     }
 
+    /// Append one bit.
+    ///
+    /// The spill is an exact-size box, so it is reallocated every eighth bit
+    /// past 64. To build a long lane, collect the bits and call
+    /// [`Lane::from_bools`] once.
+    ///
+    /// # Panics
+    ///
+    /// If the lane already holds [`Lane::MAX_BITS`] bits. It used to
+    /// overwrite the last bit instead (audit L5); see [`Lane::try_push_bit`].
     pub fn push_bit(&mut self, bit: bool) {
+        if let Err(err) = self.try_push_bit(bit) {
+            panic!("{err}");
+        }
+    }
+
+    /// [`Lane::push_bit`], or [`LaneTooLong`] when the lane is full. A full
+    /// lane is left unchanged.
+    pub fn try_push_bit(&mut self, bit: bool) -> Result<(), LaneTooLong> {
         let index = self.len_bits;
-        self.len_bits = self.len_bits.saturating_add(1);
+        self.len_bits = index.checked_add(1).ok_or(LaneTooLong {
+            bits: Self::MAX_BITS + 1,
+        })?;
         if index < 64 {
             if bit {
                 self.bits |= 1u64 << (63 - index);
@@ -85,6 +143,7 @@ impl Lane {
             }
             self.spill = Some(bytes.into_boxed_slice());
         }
+        Ok(())
     }
 
     pub fn truncate(&mut self, len_bits: u16) {
