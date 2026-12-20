@@ -16,6 +16,20 @@ sessions from 3.2k to 10.8k, and 8 sessions from 1.6k to 13.1k. Batches of
   count-triggered checkpoints so they take at most about 5% of wall time,
   measured from the last checkpoint's cost. `None` keeps the count alone.
 
+Shards can split (D-050-48). Routing is now a suffix trie over the mixed
+id, so splitting a shard looks at one more bit and moves only that shard's
+claims. Existing databases convert on open by writing `meta/routing.bin`;
+no claim moves and an unsplit database stays format 6.
+
+- `Database::split_shard(path, options, shard)` splits a shard of a closed
+  database into two, under new shard ids. The first split writes format 7,
+  which older builds refuse.
+- `Database::routing()` returns the `Router`: the live leaves, their shard
+  ids, the base count and the epoch. `occupancy()[i]` is the shard at
+  `routing().leaves()[i]`.
+- `OpenOptions::shard_count` is the base count. It is still recorded and
+  checked (D-050-29), but the live shard count can be higher after splits.
+
 Incidence rows route by the node they index (D-050-47), so `incident(x)`
 reads and waits on one partition instead of asking every one, and the
 partition count is chosen at each open.

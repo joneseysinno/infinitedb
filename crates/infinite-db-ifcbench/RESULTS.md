@@ -265,3 +265,4 @@ paced checkpoints), same runs:
 The lanes had not been scaling because of the fixed 64-commit checkpoint:
 its cost grows with shards and sessions, so with one-claim commits it took
 most of the wall time.
+

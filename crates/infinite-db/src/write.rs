@@ -29,6 +29,7 @@ use crate::io_thread::{IoStats, IoThreadConfig};
 use crate::kind::{KIND_ERROR, Kind};
 use crate::open::{self, OpenOptions};
 use crate::replication_gate::ReplicationGatePolicy;
+use crate::routing::Router;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
@@ -39,13 +40,15 @@ use crate::tags::TagId;
 use crate::timed_fast_path::{SessionWriteStats, TimedFastPathPolicy, select_medium};
 use crate::validate::validate_claim;
 use crate::watermark::RevisionRange;
-use crate::write_queue::{ShardQueue, shard_index};
+use crate::write_queue::ShardQueue;
 
 pub struct Database {
     pub(crate) root: PathBuf,
     catalog: ScopeCatalog,
     watermarks: Arc<SessionWatermarks>,
     store: Arc<SessionWalStore>,
+    /// Which shard holds an id (D-050-48). `shards[i]` is `router.leaves()[i]`.
+    router: Arc<Router>,
     shards: Vec<Arc<ShardQueue>>,
     pub(crate) branches: crate::branch_overlay::BranchStore,
     pub(crate) indexes: Indexes,
@@ -121,7 +124,7 @@ impl Database {
         for (index, tail) in recovered.tails.into_iter().enumerate() {
             shards.push(ShardQueue::spawn(
                 &recovered.root,
-                index,
+                usize::from(recovered.router.shard_id(index)),
                 tail,
                 recovered.options.io.write_queue_capacity,
                 recovered.options.io.wal_group_commit_interval,
@@ -141,6 +144,7 @@ impl Database {
             catalog: ScopeCatalog::new(),
             watermarks: recovered.watermarks,
             store: recovered.store,
+            router: Arc::new(recovered.router),
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             shards,
             branches,
@@ -253,6 +257,22 @@ impl Database {
         self.replication == ReplicationGatePolicy::NotApplicable
     }
 
+    /// Which shard holds which ids (D-050-48). `occupancy()[i]` and the
+    /// shard at `routing().leaves()[i]` are the same shard.
+    pub fn routing(&self) -> &Router {
+        &self.router
+    }
+
+    /// Split shard `shard` of the closed database at `path` into two
+    /// (D-050-48). See [`crate::reshard::split_shard`].
+    pub fn split_shard(
+        path: impl AsRef<Path>,
+        options: OpenOptions,
+        shard: u16,
+    ) -> Result<(u16, u16), EngineError> {
+        crate::reshard::split_shard(path.as_ref(), options, shard)
+    }
+
     pub fn occupancy(&self) -> Vec<usize> {
         self.shards.iter().map(|shard| shard.occupancy()).collect()
     }
@@ -315,7 +335,7 @@ impl Database {
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {
-        let index = shard_index(id, self.shards.len());
+        let index = self.router.route(id);
         let mut out = self.shards[index].claims_for(id);
         out.sort_by_key(|claim| claim.revision());
         out
@@ -581,7 +601,7 @@ impl Database {
         }
         let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
-            let index = shard_index(id, self.shards.len());
+            let index = self.router.route(id);
             let rows: Vec<(SessionId, RevisionId)> = self.shards[index]
                 .view()
                 .revisions
@@ -703,8 +723,9 @@ impl Database {
         let mut blocks = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
             let (len, next_block) = shard.sync()?;
-            shards.push((index as u16, len));
-            blocks.push((index as u16, next_block));
+            let id = self.router.shard_id(index);
+            shards.push((id, len));
+            blocks.push((id, next_block));
         }
         // `sync` is queued behind every append sent before the gate, so
         // the failure flag is settled once it returns.
@@ -862,7 +883,7 @@ impl Database {
         let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
         for claim in claims {
             by_shard
-                .entry(shard_index(claim.id(), self.shards.len()))
+                .entry(self.router.route(claim.id()))
                 .or_default()
                 .push(claim.clone());
         }
@@ -961,6 +982,7 @@ impl Database {
     pub fn live_view(&self) -> LiveView {
         let _gate = unwrap_read(&self.publish_gate);
         LiveView {
+            router: Arc::clone(&self.router),
             shards: self.shards.iter().map(|shard| shard.view()).collect(),
         }
     }
@@ -1063,7 +1085,7 @@ impl Database {
     pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
         match view {
             ReadView::Live => {
-                let index = shard_index(id, self.shards.len());
+                let index = self.router.route(id);
                 let shard = self.shards[index].view();
                 if since_tombstone {
                     shard.since_tombstone.get(&id).copied().unwrap_or(0)
@@ -1072,7 +1094,7 @@ impl Database {
                 }
             }
             ReadView::Sealed(cut) => {
-                let index = shard_index(id, self.shards.len());
+                let index = self.router.route(id);
                 let shard = self.shards[index].view();
                 let Some(history) = shard.revisions.get(&id) else {
                     return 0;
@@ -1212,7 +1234,7 @@ impl Database {
     }
 
     fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
-        let index = shard_index(id, self.shards.len());
+        let index = self.router.route(id);
         let loaded = self.shards[index].view();
         match view {
             ReadView::Live => loaded.latest.get(&id).cloned(),
@@ -1347,12 +1369,13 @@ impl Database {
 /// A held `LiveView` keeps its picture: later commits do not change it.
 #[derive(Clone)]
 pub struct LiveView {
+    router: Arc<Router>,
     shards: Vec<std::sync::Arc<crate::shard_view::ShardView>>,
 }
 
 impl LiveView {
     fn shard(&self, id: NodeId) -> &crate::shard_view::ShardView {
-        &self.shards[shard_index(id, self.shards.len())]
+        &self.shards[self.router.route(id)]
     }
 
     /// Latest live revision of `id`. `None` merges silent and buried; use
