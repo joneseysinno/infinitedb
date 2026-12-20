@@ -4,10 +4,10 @@
 //! sharing the previous block list and the sealed id index. The id index is
 //! rebuilt only when blocks change (open, seal, compact).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use imbl::{HashMap as ImblMap, HashSet as ImblSet};
+use imbl::{HashMap as ImblMap, HashSet as ImblSet, Vector as ImblVector};
 
 use arc_swap::ArcSwap;
 
@@ -38,6 +38,151 @@ pub struct RevisionMeta {
     pub scope: SpaceId,
     pub kind: Kind,
 }
+
+/// One id's revision metadata, oldest first.
+///
+/// Most ids have a handful of revisions, and an `imbl::Vector` costs a full
+/// chunk even for one row (see `index::shared_vec`), so a short history is a
+/// plain `Vec`: a write copies it, but it is short. Past
+/// [`RevisionList::SPILL`] rows it moves to an `imbl::Vector`, where an
+/// append shares the rest of the history with earlier views. That keeps a
+/// commit to a hot id from copying its whole history (audit M9) without
+/// paying a chunk per id.
+#[derive(Clone, Debug, Default)]
+pub struct RevisionList(Arc<Rows>);
+
+/// Behind one `Arc`, so a map value stays one pointer wide.
+#[derive(Clone, Debug)]
+enum Rows {
+    Short(Vec<RevisionMeta>),
+    /// Boxed: an `imbl::Vector` is several words wide, and every short
+    /// list would pay for it.
+    Long(Box<ImblVector<RevisionMeta>>),
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self::Short(Vec::new())
+    }
+}
+
+impl RevisionList {
+    /// Rows at which a history moves to a persistent vector.
+    pub const SPILL: usize = 64;
+
+    pub fn len(&self) -> usize {
+        match &*self.0 {
+            Rows::Short(rows) => rows.len(),
+            Rows::Long(rows) => rows.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn last(&self) -> Option<&RevisionMeta> {
+        match &*self.0 {
+            Rows::Short(rows) => rows.last(),
+            Rows::Long(rows) => rows.last(),
+        }
+    }
+
+    pub fn iter(&self) -> RevisionIter<'_> {
+        match &*self.0 {
+            Rows::Short(rows) => RevisionIter::Short(rows.iter()),
+            Rows::Long(rows) => RevisionIter::Long(rows.iter()),
+        }
+    }
+
+    /// Appends a row. A short list shared with a published view is copied
+    /// (it is short); a long one clones in O(1) and shares its chunks.
+    pub fn push_back(&mut self, meta: RevisionMeta) {
+        let rows = Arc::make_mut(&mut self.0);
+        match rows {
+            Rows::Short(short) if short.len() < Self::SPILL => {
+                // Exact growth: a default push reserves four rows, and most
+                // ids keep one.
+                short.reserve_exact(1);
+                short.push(meta);
+            }
+            Rows::Short(short) => {
+                let mut long: ImblVector<RevisionMeta> = short.drain(..).collect();
+                long.push_back(meta);
+                *rows = Rows::Long(Box::new(long));
+            }
+            Rows::Long(long) => long.push_back(meta),
+        }
+    }
+}
+
+impl FromIterator<RevisionMeta> for RevisionList {
+    fn from_iter<I: IntoIterator<Item = RevisionMeta>>(iter: I) -> Self {
+        let rows: Vec<RevisionMeta> = iter.into_iter().collect();
+        if rows.len() <= Self::SPILL {
+            Self(Arc::new(Rows::Short(rows)))
+        } else {
+            Self(Arc::new(Rows::Long(Box::new(rows.into_iter().collect()))))
+        }
+    }
+}
+
+impl IntoIterator for RevisionList {
+    type Item = RevisionMeta;
+    type IntoIter = std::vec::IntoIter<RevisionMeta>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match Arc::unwrap_or_clone(self.0) {
+            Rows::Short(rows) => rows.into_iter(),
+            Rows::Long(rows) => (*rows).into_iter().collect::<Vec<_>>().into_iter(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a RevisionList {
+    type Item = &'a RevisionMeta;
+    type IntoIter = RevisionIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over a [`RevisionList`], oldest first; `.rev()` walks newest
+/// first.
+pub enum RevisionIter<'a> {
+    Short(std::slice::Iter<'a, RevisionMeta>),
+    Long(imbl::vector::Iter<'a, RevisionMeta, imbl::shared_ptr::DefaultSharedPtr>),
+}
+
+impl<'a> Iterator for RevisionIter<'a> {
+    type Item = &'a RevisionMeta;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Short(rows) => rows.next(),
+            Self::Long(rows) => rows.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Short(rows) => rows.size_hint(),
+            Self::Long(rows) => rows.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for RevisionIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Short(rows) => rows.next_back(),
+            Self::Long(rows) => rows.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for RevisionIter<'_> {}
 
 impl RevisionMeta {
     fn from_claim(claim: &Claim) -> Self {
@@ -74,7 +219,9 @@ pub struct ShardView {
     pub ids_by_scope: Arc<ImblMap<SpaceId, ImblSet<NodeId>>>,
     /// Sorted revision metadata for each id. The inner vec is shared so a
     /// publish clones one id's history, not every id's.
-    pub revisions: Arc<ImblMap<NodeId, Arc<Vec<RevisionMeta>>>>,
+    /// A short history is a shared `Vec`; a long one is a persistent
+    /// vector, so a write to a hot id appends in O(log n) (M9).
+    pub revisions: Arc<ImblMap<NodeId, RevisionList>>,
 }
 
 impl ShardView {
@@ -240,11 +387,21 @@ fn index_segment(segment: &[Claim]) -> HashMap<NodeId, Vec<u32>> {
     map
 }
 
+/// The block with `id`. Blocks are kept in id order (seal appends a higher
+/// number, compaction replaces them all), so this is a binary search, not a
+/// scan per lookup (M9). A miss falls back to a scan.
+fn find_block(view: &ShardView, id: crate::block::BlockId) -> Option<&SealedBlock> {
+    match view.blocks.binary_search_by_key(&id, |block| block.id) {
+        Ok(at) => view.blocks.get(at),
+        Err(_) => view.blocks.iter().find(|block| block.id == id),
+    }
+}
+
 /// Claims for `id` from the sealed id index plus each tail segment's id map.
 pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
     let mut out = Vec::new();
     for block_id in view.index.blocks_for(id) {
-        if let Some(block) = view.blocks.iter().find(|block| block.id == *block_id) {
+        if let Some(block) = find_block(view, *block_id) {
             out.extend(
                 block
                     .claims
@@ -269,7 +426,7 @@ pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
 /// One revision of `id`, without cloning the rest of its history.
 pub fn claim_at(view: &ShardView, id: NodeId, revision: RevisionId) -> Option<Claim> {
     for block_id in view.index.blocks_for(id) {
-        if let Some(block) = view.blocks.iter().find(|block| block.id == *block_id) {
+        if let Some(block) = find_block(view, *block_id) {
             if let Some(claim) = block
                 .claims
                 .iter()
@@ -313,7 +470,7 @@ struct DerivedMaps {
     tags: ImblMap<TagIndexKey, ImblSet<NodeId>>,
     live_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
     ids_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
-    revisions: ImblMap<NodeId, Arc<Vec<RevisionMeta>>>,
+    revisions: ImblMap<NodeId, RevisionList>,
 }
 
 fn derive_maps(claims: &[Claim]) -> DerivedMaps {
@@ -338,10 +495,14 @@ fn derive_maps(claims: &[Claim]) -> DerivedMaps {
 }
 
 fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
-    let mut ids: HashSet<NodeId> = HashSet::new();
-    for claim in added {
-        ids.insert(claim.id());
-    }
+    // Group once: filtering `added` per id made a large intent O(k²) (M9).
+    // A stable sort keeps each id's claims in intent order and costs one
+    // pointer per claim; a map of per-id vecs cost an allocation per id.
+    let mut sorted: Vec<&Claim> = added.iter().collect();
+    sorted.sort_by_key(|claim| claim.id());
+    let by_id = sorted
+        .chunk_by(|left, right| left.id() == right.id())
+        .map(|group| (group[0].id(), group));
     // Structural share: cloning an imbl map is O(1). Only touched ids change.
     let mut maps = DerivedMaps {
         latest: (*next.latest).clone(),
@@ -352,18 +513,27 @@ fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
         ids_by_scope: (*next.ids_by_scope).clone(),
         revisions: (*next.revisions).clone(),
     };
-    for id in ids {
+    for (id, claims) in by_id {
         if let Some(old) = maps.latest.get(&id).cloned() {
             unindex_latest(&mut maps, &old);
         }
-        let mut history_meta = maps
-            .revisions
-            .get(&id)
-            .map(|history| (**history).clone())
-            .unwrap_or_default();
+        let mut history = maps.revisions.get(&id).cloned().unwrap_or_default();
         let mut latest_claim = maps.latest.get(&id).cloned();
-        for claim in added.iter().filter(|claim| claim.id() == id) {
-            history_meta.push(RevisionMeta::from_claim(claim));
+        let mut in_order = true;
+        let mut since = maps.since_tombstone.get(&id).copied().unwrap_or(0);
+        for &claim in claims {
+            if history
+                .last()
+                .is_some_and(|last| claim.revision() < last.revision)
+            {
+                in_order = false;
+            }
+            history.push_back(RevisionMeta::from_claim(claim));
+            since = if claim.tombstone() {
+                0
+            } else {
+                since.saturating_add(1)
+            };
             maps.ids_by_scope
                 .entry(claim.scope())
                 .or_default()
@@ -375,8 +545,18 @@ fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
                 latest_claim = Some(claim.clone());
             }
         }
-        history_meta.sort_by_key(|meta| meta.revision);
-        apply_meta(id, &history_meta, latest_claim, &mut maps);
+        if in_order {
+            // The common case: each new revision is the newest. Append and
+            // carry the counts forward without walking the history.
+            maps.revision_total.insert(id, history.len() as u64);
+            maps.since_tombstone.insert(id, since);
+            maps.revisions.insert(id, history);
+            index_latest(id, latest_claim, &mut maps);
+        } else {
+            let mut sorted: Vec<RevisionMeta> = history.into_iter().collect();
+            sorted.sort_by_key(|meta| meta.revision);
+            apply_meta(id, &sorted, latest_claim, &mut maps);
+        }
     }
     next.latest = Arc::new(maps.latest);
     next.since_tombstone = Arc::new(maps.since_tombstone);
@@ -414,7 +594,12 @@ fn apply_meta(
         }
     }
     maps.since_tombstone.insert(id, count);
-    maps.revisions.insert(id, Arc::new(history.to_vec()));
+    maps.revisions
+        .insert(id, history.iter().cloned().collect::<RevisionList>());
+    index_latest(id, latest_claim, maps);
+}
+
+fn index_latest(id: NodeId, latest_claim: Option<Claim>, maps: &mut DerivedMaps) {
     if let Some(claim) = latest_claim {
         if !claim.tombstone() {
             maps.live_by_scope

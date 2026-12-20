@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+Fixes from audit M6 to M9.
+
+- Blocks end with a blake3 checksum trailer, and every count in a block is
+  bounded by the bytes left (M6, D-050-34). A bad block is quarantined
+  instead of failing the open; `Database::quarantined_blocks` lists it.
+  Blocks written before this still read. `block_codec::load_shard_blocks`
+  now returns `ShardBlocks`.
+- `merge_branch` commits through its own session, and `merge_claims`
+  records a commit per source session (M7, D-050-35).
+- Collisions are computed against the published view, so two commits
+  racing on one id cannot both miss each other.
+  `IntentCommitOutcome::superseded` lists ids whose committed value was
+  already older than the latest (M8, D-050-33).
+- Committing to an id with a long history no longer copies that history
+  (M9). `ShardView::revisions` holds a `RevisionList`: a plain list up to
+  64 rows, then a persistent vector with an O(log n) append. Appends take
+  the in-order fast path, a large intent is grouped by id once, and block
+  lookup is a binary search. Memory per claim is unchanged. The remaining
+  per-commit cost on a hot id is the collision report, which lists every
+  earlier revision.
+- Chart indexes skip a key whose lane count differs from the chart's
+  instead of panicking (with vkey M3).
+
 Durability fixes from audit H1 to H5.
 
 - The shard count is recorded in `meta/shard_count.bin` and fixed at

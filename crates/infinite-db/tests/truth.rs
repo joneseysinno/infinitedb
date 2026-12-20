@@ -293,3 +293,72 @@ fn a_session_frame_survives_reopen() {
     let resolved = db.query_frame(FrameId(4), SpaceId(1), &cut).unwrap();
     assert_eq!(resolved.len(), 1);
 }
+
+fn plain(id: u128, payload: u8) -> Claim {
+    Claim::new(
+        NodeId::from_raw(id),
+        RevisionId::ZERO,
+        SpaceId(1),
+        infinite_db::Kind::new("member"),
+    )
+    .with_payload(vec![payload])
+}
+
+// M7: a merge used to stamp `current + 1` in the target writer's session,
+// a stamp that writer never allocated. Sealed cuts and feed cursors built
+// from watermarks could miss it, and the writer could mint it again.
+#[test]
+fn a_branch_merge_commits_through_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let writer = db.open_session().unwrap();
+    db.assert_claim(&writer, plain(7, 1)).unwrap();
+    db.commit(&writer).unwrap();
+    let branch = db
+        .fork_branch("edit", BTreeSet::from([SpaceId(1)]))
+        .unwrap();
+    db.append_branch(branch, vec![plain(7, 2)]).unwrap();
+    db.assert_claim(&writer, plain(7, 3)).unwrap();
+    db.commit(&writer).unwrap();
+    let target = db.claims_for(NodeId::from_raw(7)).pop().unwrap();
+    let before = db.capture_version_vector();
+
+    let merged = db
+        .merge_branch(branch, MergeStrategy::PreferSource)
+        .unwrap();
+    let applied = merged
+        .applied
+        .first()
+        .expect("the branch edit applies")
+        .clone();
+    assert_eq!(applied.payload(), &[2u8][..]);
+    assert_ne!(
+        applied.session(),
+        writer.id(),
+        "not stamped in the writer's session"
+    );
+    assert!(
+        applied.revision() > target.revision(),
+        "the merge is the latest"
+    );
+
+    // Watermarks know the stamp: a cut sealed now admits it, and a feed
+    // cursor from before the merge delivers it.
+    let cut = db.read().seal(Duration::from_secs(5)).unwrap();
+    assert!(cut.admits(&applied));
+    let mut feed = db.subscribe(&before).unwrap();
+    let chunk = feed.next_chunk(usize::MAX);
+    assert!(
+        chunk
+            .iter()
+            .any(|claim| claim.residence_key() == applied.residence_key())
+    );
+
+    // The writer's next stamp is its own and does not collide.
+    db.assert_claim(&writer, plain(7, 4)).unwrap();
+    db.commit(&writer).unwrap();
+    let history = db.claims_for(NodeId::from_raw(7));
+    let mut revisions: Vec<_> = history.iter().map(Claim::revision).collect();
+    revisions.dedup();
+    assert_eq!(revisions.len(), 4);
+}

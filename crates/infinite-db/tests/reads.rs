@@ -860,3 +860,54 @@ fn a_validation_error_is_not_committed() {
     };
     assert!(!err.is_committed());
 }
+
+// M8: "latest" is stamp order, and a claim is stamped when it is asserted.
+// The commit that returns last is not always the value reads return; the
+// outcome now says so.
+#[test]
+fn a_commit_whose_value_is_already_superseded_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let slow = db.open_session().unwrap();
+    db.assert_claim(&slow, member(5, vec![1])).unwrap();
+    let fast = db.open_session().unwrap();
+    db.assert_claim(&fast, member(5, vec![2])).unwrap();
+    let first = db.commit(&fast).unwrap();
+    assert!(first.superseded.is_empty());
+    let last = db.commit(&slow).unwrap();
+    assert_eq!(last.superseded, vec![NodeId::from_raw(5)]);
+    assert_eq!(last.collisions.len(), 1, "the earlier write is a collision");
+    assert_eq!(
+        db.fetch_latest(NodeId::from_raw(5), ReadView::Live)
+            .unwrap()
+            .payload(),
+        &[2u8][..]
+    );
+}
+
+// M8: collisions were computed from a view loaded before publish, so two
+// commits racing on one id could each report none.
+#[test]
+fn of_two_racing_commits_on_one_id_at_least_one_reports_the_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
+    for round in 0..200u128 {
+        let id = 10_000 + round;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let racers: Vec<_> = (0..2u8)
+            .map(|payload| {
+                let db = Arc::clone(&db);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let session = db.open_session().unwrap();
+                    db.assert_claim(&session, member(id, vec![payload]))
+                        .unwrap();
+                    barrier.wait();
+                    db.commit(&session).unwrap().collisions.len()
+                })
+            })
+            .collect();
+        let reported: usize = racers.into_iter().map(|racer| racer.join().unwrap()).sum();
+        assert!(reported >= 1, "round {round}: neither commit saw the other");
+    }
+}

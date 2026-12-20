@@ -72,7 +72,8 @@ pub(crate) fn load_shard_tolerant(
             Err(err) => return Err(err),
         }
         let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 {
+        // Bound the length by the bytes left before allocating for it (M6).
+        if len == 0 || len as u64 > file_len.saturating_sub(record_start + 4) {
             return finish_shard_load(index, synced_len, out, record_start);
         }
         let mut buf = vec![0u8; len];

@@ -68,6 +68,14 @@ power loss. A commit that returns `Err` is not admitted later, unless the
 error is `EngineError::CommittedWithError` (`err.is_committed()`): the WAL
 fsync landed, reopen admits the intent, and a retry would write it twice.
 
+Every claim lives in memory: sealed blocks are loaded at open, and open
+rebuilds the derived maps from every claim. The largest database is bounded
+by RAM, and open time grows with the ledger. That is the embedded trade-off;
+`memory_gate` records the bytes per claim. `export_claims`,
+`query_operation_errors`, and `merge_branch` scan every claim. A commit's
+collision report lists every earlier revision of each id it writes, so a
+commit to an id with a long history costs time in proportion to it.
+
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue
 returns `Busy`. Without `ServerConfig::auth` every connection gets the bind

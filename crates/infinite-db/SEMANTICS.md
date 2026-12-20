@@ -579,3 +579,35 @@ session with the reason. A bad magic or a frame whose checksum holds but
 does not decode still quarantines the log. Mid-log corruption is now
 treated the same way as a torn tail: replay keeps every commit before it
 (audit H4).
+
+### D-050-33 — "Latest" is stamp order; a commit says when it lost
+
+A claim's latest revision is the one with the newest stamp, not the one
+whose commit finished last. Collisions are computed after the intent
+publishes, against the published view, and leave out the intent's own
+rows, so of two commits racing on one id at least one reports the other.
+`IntentCommitOutcome::superseded` lists the ids where a newer revision was
+already visible when this commit published: the commit is durable, but its
+value is not the latest (audit M8).
+
+### D-050-34 — Blocks carry a checksum; a bad block is quarantined
+
+`write_block` appends a trailer, `IDB_BSUM` and a blake3 hash of the block
+body. The block format stays version 6: a block without the trailer still
+reads, and older readers ignore the trailing bytes. Every count in a block
+is checked against the bytes left before anything is allocated. A block
+that fails to decode or fails its checksum is skipped, left on disk, and
+listed by `Database::quarantined_blocks`; the rest of the shard opens. The
+next block number comes from the newest block file name, so a quarantined
+block's number is never reused. A shard tail length past the end of the
+file is treated as a torn tail (audit M6).
+
+### D-050-35 — A branch merge commits through its own session
+
+`merge_branch` opens a session, asserts each applied claim, and commits, so
+a merge has a WAL record, a commit stamp, and a revision per claim like
+any other commit. `merge_claims` records one commit per source session over
+that session's revision span. Imported claims are not re-validated against
+the target's charts: they were valid where they were written, and a
+re-check would reject claims whose charts the import has not created yet
+(audit M7).

@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.6.0 (unreleased)
+
+Fixes from audit M2 to M5. Breaking for callers on 0.5.0, so the version
+is now 0.6.0; `infinite-db` and `infinite-db-reader` require it.
+
+- Box queries match keys whose lanes are longer than 64 bits (M2). The
+  scalar, SoA, x86, and NEON paths all handle them; `LaneBatch` gains a
+  `spill` field for the bytes past 64 bits.
+- `Trie::insert` returns `Result<(), LaneCountMismatch>` instead of
+  panicking when a key's lane count differs from the trie's (M3).
+  `Trie::lane_count` reports it, and `remove` of a mismatched key returns
+  `false`.
+- Lane equality and hashing use only the bits inside `len_bits` (M4).
+  `encode` writes the canonical form, `decode` canonicalizes and rejects a
+  spill shorter than the length needs (`BadSpill`). `Lane::canonical`,
+  `Lane::is_canonical`, and `Lane::masked_bits` are new.
+- `encode_measured` and `encode_measured_mapped` return
+  `Result<Lane, MeasuredError>` (M5). NaN is `MeasuredError::NotANumber`
+  instead of a key that sorts arbitrarily; infinities clamp to the axis
+  ends.

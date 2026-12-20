@@ -17,8 +17,31 @@ use crate::scalar::{common_prefix, prefix_overlap};
 #[derive(Clone, Debug)]
 pub struct Trie {
     budget: usize,
+    /// Fixed by the first insert. Every key in one trie has the same lane
+    /// count; the split and cover code indexes lanes on that basis (M3).
+    lanes: Option<usize>,
     root: Cell,
 }
+
+/// A key's lane count differs from the keys already in the trie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneCountMismatch {
+    pub expected: usize,
+    pub found: usize,
+}
+
+impl core::fmt::Display for LaneCountMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "key has {} lanes but this trie holds {}-lane keys",
+            self.found, self.expected
+        )
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for LaneCountMismatch {}
 
 #[derive(Clone, Debug)]
 struct Cell {
@@ -42,6 +65,7 @@ impl Trie {
     pub fn new(budget: usize) -> Self {
         Self {
             budget: budget.max(1),
+            lanes: None,
             root: Cell {
                 key: VectorKey { lanes: Vec::new() },
                 items: Arc::new(Vec::new()),
@@ -51,8 +75,23 @@ impl Trie {
         }
     }
 
-    pub fn insert(&mut self, key: VectorKey) {
+    /// Insert `key`. The first key fixes the lane count; a key with another
+    /// count is refused and the trie is unchanged.
+    pub fn insert(&mut self, key: VectorKey) -> Result<(), LaneCountMismatch> {
+        let found = key.lane_count();
+        match self.lanes {
+            Some(expected) if expected != found => {
+                return Err(LaneCountMismatch { expected, found });
+            }
+            _ => self.lanes = Some(found),
+        }
         insert_cell(&mut self.root, key, self.budget);
+        Ok(())
+    }
+
+    /// The lane count every key in this trie has, once one is inserted.
+    pub fn lane_count(&self) -> Option<usize> {
+        self.lanes
     }
 
     pub fn leaves(&self) -> Vec<(VectorKey, Vec<VectorKey>)> {
@@ -71,6 +110,9 @@ impl Trie {
     /// Drop every copy of `key`. The cell covers are rebuilt so a removed key
     /// cannot keep pruning the keys that remain.
     pub fn remove(&mut self, key: &VectorKey) -> bool {
+        if self.lanes.is_some_and(|lanes| lanes != key.lane_count()) {
+            return false;
+        }
         remove_cell(&mut self.root, key)
     }
 }
@@ -285,10 +327,7 @@ fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
             && items
                 .iter()
                 .all(|item| item.lane_count() == query.lane_count())
-            && query.lanes.iter().all(|lane| lane.len_bits <= 64)
-            && items
-                .iter()
-                .all(|item| item.lanes.iter().all(|lane| lane.len_bits <= 64));
+            && query.lanes.iter().all(|lane| lane.len_bits <= 64);
         if lanes_fit {
             let mut mask = alloc::vec![true; items.len()];
             for lane in 0..query.lane_count() {

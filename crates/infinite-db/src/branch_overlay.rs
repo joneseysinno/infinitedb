@@ -350,31 +350,26 @@ impl Database {
             .branches
             .merge_sources(branch, &base, &target, strategy)
             .map_err(|err| crate::engine_error::EngineError::Intent(err.to_string()))?;
-        let applied = result
-            .applied
-            .into_iter()
-            .map(|claim| {
-                let revision = match target.get(&claim.id()).map(Claim::revision) {
-                    Some(current) if claim.revision() <= current => step_revision(current),
-                    _ => claim.revision(),
-                };
-                claim.at_revision(revision)
-            })
-            .collect::<Vec<_>>();
-        self.merge_claims(applied.clone())?;
+        // Commit the merge through a real session (M7): each claim gets a
+        // stamp the session's watermark allocated, is validated, goes
+        // through the WAL, and reaches the feed and sealed cuts like any
+        // other commit. A made-up stamp in another writer's session could
+        // collide with one that writer mints later, or sit behind cursors.
+        let applied = if result.applied.is_empty() {
+            Vec::new()
+        } else {
+            let session = self.open_session()?;
+            let mut applied = Vec::with_capacity(result.applied.len());
+            for claim in result.applied {
+                let revision = self.assert_claim(&session, claim.clone())?;
+                applied.push(claim.at_revision(revision));
+            }
+            self.commit(&session)?;
+            applied
+        };
         Ok(MergeResult {
             applied,
             conflicts: result.conflicts,
         })
-    }
-}
-
-fn step_revision(current: RevisionId) -> RevisionId {
-    if current.is_global_legacy() {
-        RevisionId::legacy(current.legacy_sequence().saturating_add(1))
-    } else {
-        let mut stamp = current.stamp();
-        stamp.sequence = stamp.sequence.saturating_add(1);
-        RevisionId::from_stamp(stamp)
     }
 }

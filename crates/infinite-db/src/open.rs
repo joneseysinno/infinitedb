@@ -73,6 +73,8 @@ pub(crate) struct Recovered {
     pub options: OpenOptions,
     pub next_snapshot: u64,
     pub next_commit_seq: u64,
+    /// Blocks that failed to read, left on disk (M6).
+    pub quarantined_blocks: Vec<(crate::block::BlockId, String)>,
 }
 
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
@@ -101,10 +103,12 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
     let mut sealed_sessions: Vec<(u32, RevisionId)> = Vec::new();
     let mut next_blocks = Vec::with_capacity(shard_count);
+    let mut quarantined_blocks = Vec::new();
     for index in 0..shard_count {
-        let mut newest_block = None;
-        for block in load_shard_blocks(root, index as u16)? {
-            newest_block = newest_block.max(Some(block.id.local));
+        let loaded = load_shard_blocks(root, index as u16)?;
+        let newest_block = loaded.newest_local;
+        quarantined_blocks.extend(loaded.corrupt);
+        for block in &loaded.blocks {
             for claim in block.claims.iter() {
                 present.insert(claim.residence_key());
                 sealed_sessions.push((claim.session().0, claim.revision()));
@@ -228,6 +232,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         options,
         next_snapshot: snapshot_store::next_snapshot_id(root)?,
         next_commit_seq,
+        quarantined_blocks,
     })
 }
 

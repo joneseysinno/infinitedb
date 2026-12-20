@@ -1,4 +1,8 @@
 //! Length-prefixed lane encoding. Spill bytes are inline.
+//!
+//! `encode` writes each lane in canonical form, so equal lanes encode to
+//! equal bytes. `decode` clears bits past a lane's length and drops extra
+//! spill bytes (M4); a spill too short for the length is `BadSpill`.
 
 #[allow(unused_imports)]
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
@@ -15,6 +19,7 @@ pub fn encode(key: &VectorKey) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(key.lanes.len() as u16).to_le_bytes());
     for lane in &key.lanes {
+        let lane = &lane.canonical();
         out.extend_from_slice(&lane.bits.to_le_bytes());
         out.extend_from_slice(&lane.len_bits.to_le_bytes());
         out.push(u8::from(lane.closed));
@@ -63,10 +68,11 @@ pub fn decode(bytes: &[u8]) -> Result<VectorKey, CodecError> {
             closed,
             spill,
         };
-        if lane.len_bits > 64 && lane.spill.is_none() {
+        let needed = usize::from(lane.len_bits.saturating_sub(64)).div_ceil(8);
+        if lane.spill.as_deref().map_or(0, <[u8]>::len) < needed {
             return Err(CodecError::BadSpill);
         }
-        lanes.push(lane);
+        lanes.push(lane.canonical());
     }
     if at != bytes.len() {
         return Err(CodecError::Truncated);

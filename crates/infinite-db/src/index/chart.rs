@@ -185,6 +185,16 @@ impl ChartIndex {
         let Some(key) = new_key else {
             return;
         };
+        // One chart's keys share a lane count. A key with another count
+        // cannot answer this chart's boxes; skip it before touching any
+        // map, as the trie would refuse it (M3).
+        let expected = bucket
+            .history_trie
+            .lane_count()
+            .or(bucket.trie.lane_count());
+        if expected.is_some_and(|lanes| lanes != key.lane_count()) {
+            return;
+        }
         let subject = claim
             .endpoints()
             .iter()
@@ -201,7 +211,7 @@ impl ChartIndex {
         };
         let encoded = codec::encode(&hit.key);
         if !bucket.ever_by_key.contains_key(&encoded) {
-            bucket.history_trie.insert(hit.key.clone());
+            let _ = bucket.history_trie.insert(hit.key.clone());
         }
         let already = bucket
             .history
@@ -216,7 +226,7 @@ impl ChartIndex {
         }
         if !keep_live_key {
             if bucket.known.insert(encoded.clone()).is_none() {
-                bucket.trie.insert(hit.key.clone());
+                let _ = bucket.trie.insert(hit.key.clone());
             }
             bucket
                 .by_key
@@ -268,7 +278,7 @@ impl ChartIndex {
                     if let Some(hit) = hit {
                         let encoded = codec::encode(&hit.key);
                         if !rebuilt.ever_by_key.contains_key(&encoded) {
-                            rebuilt.history_trie.insert(hit.key.clone());
+                            let _ = rebuilt.history_trie.insert(hit.key.clone());
                         }
                         if !revision_list_has_key(&retained[..index], &hit.key) {
                             rebuilt
@@ -284,7 +294,7 @@ impl ChartIndex {
                 {
                     let encoded = codec::encode(&hit.key);
                     if rebuilt.known.insert(encoded.clone()).is_none() {
-                        rebuilt.trie.insert(hit.key.clone());
+                        let _ = rebuilt.trie.insert(hit.key.clone());
                     }
                     rebuilt
                         .by_key

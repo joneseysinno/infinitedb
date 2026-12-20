@@ -55,6 +55,8 @@ pub struct Database {
     next_snapshot: AtomicU64,
     fail_sync: Arc<AtomicBool>,
     fail_shard_hold: Arc<AtomicBool>,
+    /// Blocks open could not read, left on disk (M6).
+    quarantined_blocks: Vec<(crate::block::BlockId, String)>,
     fail_checkpoint: Arc<AtomicBool>,
     fail_next_checkpoint: Arc<AtomicBool>,
     last_checkpoint_error: Mutex<Option<String>>,
@@ -128,6 +130,7 @@ impl Database {
             catalog: ScopeCatalog::new(),
             watermarks: recovered.watermarks,
             store: recovered.store,
+            quarantined_blocks: recovered.quarantined_blocks.clone(),
             shards,
             branches,
             indexes: Indexes::empty(),
@@ -252,24 +255,30 @@ impl Database {
         Ok(())
     }
 
-    /// Admit claims that already carry revisions, as a branch merge does.
-    /// They are not stamped again.
+    /// Import claims that already carry revisions, as resharding or a copy
+    /// from another database does. They are not stamped again and not
+    /// validated: they were validated where they were written, and a batch
+    /// can hold a chart and the places that need it in any order. One commit
+    /// is recorded per source session (M7). Branch merges do not come here:
+    /// they commit through a session.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
         let admitted = claims;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
-        let session = admitted.first().map(Claim::session).unwrap_or(SessionId(0));
-        let first = admitted
-            .iter()
-            .map(Claim::revision)
-            .min()
-            .unwrap_or(RevisionId::ZERO);
-        let last = admitted
-            .iter()
-            .map(Claim::revision)
-            .max()
-            .unwrap_or(RevisionId::ZERO);
-        self.record_commit(session, first, last)?;
+        let mut spans: BTreeMap<SessionId, (RevisionId, RevisionId)> = BTreeMap::new();
+        for claim in &admitted {
+            let revision = claim.revision();
+            spans
+                .entry(claim.session())
+                .and_modify(|(first, last)| {
+                    *first = (*first).min(revision);
+                    *last = (*last).max(revision);
+                })
+                .or_insert((revision, revision));
+        }
+        for (session, (first, last)) in spans {
+            self.record_commit(session, first, last)?;
+        }
         drop(gate);
         if self.embedded() {
             self.checkpoint()?;
@@ -478,9 +487,18 @@ impl Database {
         checkpoint: crate::intent::IntentCheckpoint,
         claims: Vec<Claim>,
     ) -> Result<IntentCommitOutcome, EngineError> {
+        self.publish_intent(&claims)?;
+        self.note_commit_stage(CommitStage::AfterPublish);
+        // Collisions read the view after this intent is visible (M8). Of
+        // two commits racing on one id, the one that publishes second then
+        // always sees the first; computed before publish, both could see
+        // neither. This intent's own revisions are not prior writes.
+        let ours: std::collections::HashSet<(NodeId, RevisionId)> =
+            claims.iter().map(Claim::residence_key).collect();
+        let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
             let index = shard_index(id, self.shards.len());
-            self.shards[index]
+            let rows: Vec<(SessionId, RevisionId)> = self.shards[index]
                 .view()
                 .revisions
                 .get(&id)
@@ -489,10 +507,23 @@ impl Database {
                         .map(|meta| (meta.session, meta.revision))
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let newest_ours = claims
+                .iter()
+                .filter(|claim| claim.id() == id)
+                .map(Claim::revision)
+                .max();
+            // History is in revision order: the last row is the newest.
+            if rows
+                .last()
+                .is_some_and(|(_, revision)| Some(*revision) > newest_ours)
+            {
+                superseded.push(id);
+            }
+            rows.into_iter()
+                .filter(|(_, revision)| !ours.contains(&(id, *revision)))
+                .collect()
         });
-        self.publish_intent(&claims)?;
-        self.note_commit_stage(CommitStage::AfterPublish);
         for claim in &claims {
             session.retire(claim.revision());
         }
@@ -521,9 +552,12 @@ impl Database {
                 session.truncate_committed_wal()?;
             }
         }
+        superseded.sort();
+        superseded.dedup();
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
+            superseded,
             vector: self.watermarks.capture_version_vector(),
         })
     }
@@ -1041,6 +1075,14 @@ impl Database {
 
     pub fn quarantined_session_wals(&self) -> BTreeMap<u32, String> {
         self.store.quarantined()
+    }
+
+    /// Blocks that failed to read at open (bad magic, a count past the
+    /// file's bytes, a checksum mismatch), by shard and block number, with
+    /// the reason. Their claims are not visible; the files are kept for
+    /// recovery by hand, and new blocks are numbered past them.
+    pub fn quarantined_blocks(&self) -> &[(crate::block::BlockId, String)] {
+        &self.quarantined_blocks
     }
 
     /// Session WALs that recovery replayed only up to a torn frame, with
