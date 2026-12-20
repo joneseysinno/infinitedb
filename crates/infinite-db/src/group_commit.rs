@@ -15,7 +15,6 @@ pub const MAX_GROUP_BYTES: usize = 4 * 1024 * 1024;
 /// One command on a single shard's queue.
 pub enum IoCommand {
     Write(Box<Claim>),
-    WriteBatch(Vec<Claim>),
     /// Keep a batch unpublished. The tail file is not written yet.
     WriteHold {
         token: u64,
@@ -85,15 +84,6 @@ fn push_into_group(group: &mut WriteGroup, cmd: IoCommand) -> Option<IoCommand> 
                 .frame_bytes
                 .saturating_add(estimate_claim_bytes(&claim));
             group.claims.push(claim);
-            None
-        }
-        IoCommand::WriteBatch(batch) => {
-            for claim in batch {
-                group.frame_bytes = group
-                    .frame_bytes
-                    .saturating_add(estimate_claim_bytes(&claim));
-                group.claims.push(claim);
-            }
             None
         }
         barrier => Some(barrier),

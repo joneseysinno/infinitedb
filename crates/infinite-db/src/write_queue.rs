@@ -197,16 +197,6 @@ impl ShardQueue {
         }))
     }
 
-    pub fn enqueue_batch(&self, claims: Vec<Claim>) -> io::Result<()> {
-        if claims.is_empty() {
-            return Ok(());
-        }
-        note_lock(LockSite::ShardQueue);
-        self.tx
-            .send(IoCommand::WriteBatch(claims))
-            .map_err(|_| broken())
-    }
-
     /// Keep `claims` unpublished. The tail file is not written yet.
     pub fn hold_batch(&self, token: u64, claims: Vec<Claim>) -> io::Result<()> {
         if claims.is_empty() {
@@ -261,6 +251,7 @@ impl ShardQueue {
         &self,
         command: impl FnOnce(std::sync::mpsc::Sender<io::Result<()>>) -> IoCommand,
     ) -> io::Result<()> {
+        note_lock(LockSite::ShardQueue);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.tx.send(command(done_tx)).map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
@@ -295,10 +286,16 @@ impl Drop for ShardQueue {
 }
 
 fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interval: Duration) {
+    // A hold or seal command that ends a write group is handled on the
+    // next turn instead of stopping the worker.
+    let mut carried: Option<IoCommand> = None;
     loop {
-        let cmd = match rx.recv() {
-            Ok(cmd) => cmd,
-            Err(_) => break,
+        let cmd = match carried.take() {
+            Some(cmd) => cmd,
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
         };
         if matches!(cmd, IoCommand::Shutdown) {
             break;
@@ -388,15 +385,18 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     }
                     Some(IoCommand::Shutdown) => true,
                     None => failed.is_some(),
+                    // A write never ends a group; it joins it.
+                    Some(IoCommand::Write(_)) => unreachable!("writes join the group"),
                     Some(
-                        IoCommand::Write(_)
-                        | IoCommand::WriteBatch(_)
-                        | IoCommand::WriteHold { .. }
+                        cmd @ (IoCommand::WriteHold { .. }
                         | IoCommand::FlushHold { .. }
                         | IoCommand::PublishHold { .. }
                         | IoCommand::MaybeSeal { .. }
-                        | IoCommand::AbortHold { .. },
-                    ) => true,
+                        | IoCommand::AbortHold { .. }),
+                    ) => {
+                        carried = Some(cmd);
+                        failed.is_some()
+                    }
                 };
                 if stop {
                     break;
@@ -418,5 +418,49 @@ mod tests {
             assert!(index < n);
             assert_eq!(index, shard_index(NodeId::from_raw(id), n));
         }
+    }
+
+    #[test]
+    fn a_hold_that_ends_a_write_group_does_not_stop_the_worker() {
+        use crate::kind::Kind;
+        use crate::{RevisionId, SpaceId};
+        let dir = tempfile::tempdir().unwrap();
+        // A long group interval so the hold arrives while the write drains.
+        let queue = ShardQueue::spawn(
+            dir.path(),
+            0,
+            Vec::new(),
+            16,
+            Duration::from_millis(200),
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap();
+        let claim = |id: u128| {
+            Claim::new(
+                NodeId::from_raw(id),
+                RevisionId::ZERO,
+                SpaceId(1),
+                Kind::new("k"),
+            )
+        };
+        // Queue the write and the hold back to back: the worker usually
+        // drains the hold as the barrier that ends the write's group.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        queue.tx.send(IoCommand::Write(Box::new(claim(1)))).unwrap();
+        queue
+            .tx
+            .send(IoCommand::WriteHold {
+                token: 7,
+                claims: vec![claim(2)],
+                done: done_tx,
+            })
+            .unwrap();
+        done_rx.recv().unwrap().unwrap();
+        queue.publish_held(7).unwrap();
+        // The worker is still alive and answers the next command.
+        queue.maybe_seal().unwrap();
+        let ids: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();
+        assert!(ids.contains(&2), "{ids:?}");
     }
 }
