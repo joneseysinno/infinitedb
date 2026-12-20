@@ -22,13 +22,14 @@ use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
 use crate::error_record_codec::encode_error_record;
-use crate::format::{self, FORMAT_VERSION_V6};
+use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V7};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
 use crate::io_thread::IoThreadConfig;
 use crate::kind::{KIND_ERROR, Kind};
 use crate::replication_gate::ReplicationGatePolicy;
+use crate::routing::{self, Router};
 use crate::session::SessionWatermarks;
 use crate::session_wal::{
     HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids,
@@ -37,15 +38,14 @@ use crate::session_wal_store::SessionWalStore;
 use crate::snapshot_store;
 use crate::storage_error::StorageError;
 use crate::timed_fast_path::TimedFastPathPolicy;
-use crate::write_queue::{
-    append_claims, load_shard_tolerant, shard_index, shard_path, truncate_shard,
-};
+use crate::write_queue::{append_claims, load_shard_tolerant, shard_path, truncate_shard};
 
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
-    /// Fixed when the database is created and recorded in
-    /// `meta/shard_count.bin`. Opening with a different count fails with
-    /// `StorageError::ShardCountMismatch` (D-050-29). Zero means one.
+    /// The base shard count, fixed when the database is created and recorded
+    /// in `meta/shard_count.bin`. Opening with a different count fails with
+    /// `StorageError::ShardCountMismatch` (D-050-29). Shards can split
+    /// later (D-050-48), so the live count can be higher. Zero means one.
     pub shard_count: usize,
     pub replication: ReplicationGatePolicy,
     pub io: IoThreadConfig,
@@ -84,6 +84,8 @@ impl Default for OpenOptions {
 
 pub(crate) struct Recovered {
     pub root: PathBuf,
+    /// Which shard holds which ids; `tails[i]` belongs to its `leaves()[i]`.
+    pub router: Router,
     pub tails: Vec<Vec<Claim>>,
     pub watermarks: std::sync::Arc<SessionWatermarks>,
     pub store: std::sync::Arc<SessionWalStore>,
@@ -97,10 +99,10 @@ pub(crate) struct Recovered {
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
     if root.exists() {
         if let Some(found) = format::read_format(root)? {
-            if found != FORMAT_VERSION_V6 {
+            if found != FORMAT_VERSION_V6 && found != FORMAT_VERSION_V7 {
                 return Err(StorageError::UnsupportedFormat {
                     found,
-                    supported: FORMAT_VERSION_V6,
+                    supported: FORMAT_VERSION_V7,
                 }
                 .into());
             }
@@ -114,15 +116,18 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let checkpoint = crate::checkpoint::load(root)?;
     let shard_count = options.shard_count.max(1);
     format::settle_shard_count(root, shard_count)?;
+    let router = settle_router(root, shard_count)?;
+    let shard_count = router.len();
     let mut options = options;
-    options.shard_count = shard_count;
+    options.shard_count = router.base();
     let mut tails = Vec::with_capacity(shard_count);
     let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
     let mut sealed_sessions: Vec<(u32, RevisionId)> = Vec::new();
     let mut next_blocks = Vec::with_capacity(shard_count);
     let mut quarantined_blocks = Vec::new();
-    for index in 0..shard_count {
-        let loaded = load_shard_blocks(root, index as u16)?;
+    for (index, leaf) in router.leaves().iter().enumerate() {
+        let id = leaf.shard;
+        let loaded = load_shard_blocks(root, id)?;
         let newest_block = loaded.newest_local;
         quarantined_blocks.extend(loaded.corrupt);
         for block in &loaded.blocks {
@@ -132,18 +137,19 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
             }
         }
         // Matches `ShardState::open`: one past the newest block, else 1.
-        next_blocks.push((index as u16, newest_block.unwrap_or(0).saturating_add(1)));
-        let path = shard_path(root, index);
+        next_blocks.push((id, newest_block.unwrap_or(0).saturating_add(1)));
+        let path = shard_path(root, usize::from(id));
         // A seal after the checkpoint truncated the tail it measured (C2).
         let synced = checkpoint
             .as_ref()
-            .and_then(|record| record.tail_floor(index as u16, newest_block));
-        let (mut tail, valid_len) = load_shard_tolerant(&path, index as u16, synced)?;
+            .and_then(|record| record.tail_floor(id, newest_block));
+        let (mut tail, valid_len) = load_shard_tolerant(&path, id, synced)?;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if valid_len < file_len {
             truncate_shard(&path, valid_len)?;
         }
         tail.retain(|claim| present.insert(claim.residence_key()));
+        debug_assert_eq!(tails.len(), index);
         tails.push(tail);
     }
     let store = SessionWalStore::open(root.to_path_buf(), options.replication);
@@ -174,10 +180,11 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
                         session,
                         checkpoint,
                     });
-                    stage(&mut tails, &mut fresh, &mut present, group);
+                    stage(&router, &mut tails, &mut fresh, &mut present, group);
                 }
                 if !trailing.is_empty() {
                     stage(
+                        &router,
                         &mut tails,
                         &mut fresh,
                         &mut present,
@@ -192,7 +199,10 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     // Shards and `commits.bin` become durable before the WAL is truncated.
     // A crash between those steps still has the WAL as the recovery source.
     for (index, claims) in fresh.iter().enumerate() {
-        append_claims(&shard_path(root, index), claims)?;
+        append_claims(
+            &shard_path(root, usize::from(router.shard_id(index))),
+            claims,
+        )?;
     }
     let commits_floor = if converted_v1 {
         None
@@ -235,10 +245,10 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     store.gc_finished_logs()?;
 
     let mut shards = Vec::with_capacity(shard_count);
-    for index in 0..shard_count {
+    for leaf in router.leaves() {
         shards.push((
-            index as u16,
-            crate::checkpoint::current_shard_len(root, index),
+            leaf.shard,
+            crate::checkpoint::current_shard_len(root, usize::from(leaf.shard)),
         ));
     }
     crate::checkpoint::write(
@@ -252,6 +262,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
 
     Ok(Recovered {
         root: root.to_path_buf(),
+        router,
         tails,
         watermarks,
         store,
@@ -343,7 +354,27 @@ fn split_frames(frames: Vec<SessionWalFrame>) -> (Vec<(Vec<Claim>, IntentCheckpo
     (groups, current)
 }
 
+/// The stored router, or the depth-0 router of `base` shards, written now.
+/// A database from before D-050-48 converts here: `hash % base` is the top
+/// level of the trie, so no claim moves.
+fn settle_router(root: &Path, base: usize) -> Result<Router, EngineError> {
+    if let Some(router) = routing::read(root)? {
+        if router.base() != base {
+            return Err(StorageError::ShardCountMismatch {
+                stored: router.base(),
+                requested: base,
+            }
+            .into());
+        }
+        return Ok(router);
+    }
+    let router = Router::modulo(base);
+    routing::write(root, &router)?;
+    Ok(router)
+}
+
 fn stage(
+    router: &Router,
     tails: &mut [Vec<Claim>],
     fresh: &mut [Vec<Claim>],
     present: &mut HashSet<(NodeId, RevisionId)>,
@@ -353,7 +384,7 @@ fn stage(
         if !present.insert(claim.residence_key()) {
             continue;
         }
-        let index = shard_index(claim.id(), tails.len());
+        let index = router.route(claim.id());
         tails[index].push(claim.clone());
         fresh[index].push(claim);
     }

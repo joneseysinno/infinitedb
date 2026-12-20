@@ -551,6 +551,10 @@ from before the record is accepted when its shard files fit in the
 requested count, and the count is recorded from then on. To change the
 count, export the claims and merge them into a new database (audit H1).
 
+Amended by D-050-48: the count recorded here is now the *base* count. It is
+still fixed and still checked, but a shard can split, so the live number of
+shards can be higher.
+
 ### D-050-30 — Blocks load each claim once
 
 Compaction writes the merged block, then deletes the blocks it replaced, so
@@ -877,3 +881,37 @@ does not depend on `shard_count`, because the index is rebuilt at open
 (D-050-46). Changing it changes no answer, only how derivation is spread.
 A hub node's rows all sit in one partition, so a model with a few huge hubs
 derives those hubs on one thread.
+
+### D-050-48 — Shards split by one more bit
+
+Routing is a suffix trie over the mixed id. A shard is a leaf
+`(residue, depth)` and holds the ids with
+`mix(id) mod (base << depth) == residue`, where `base` is the count from
+D-050-29. Splitting a leaf gives `(residue, depth + 1)` and
+`(residue + (base << depth), depth + 1)`. Every id outside the leaf routes
+as before, so a split moves only the split shard's claims, and leaves may
+sit at different depths.
+
+`mix` is the hash `hash(id) % shard_count` always used (`Scheme::Legacy64`).
+So `hash % base` is the depth-0 level of the trie, and every existing
+database converts by writing one file, `meta/routing.bin`: the scheme, the
+base, an epoch, and the leaves with their shard ids. A shard id names the
+shard's files under `shards/`, and ids are never reused. Open writes
+`routing.bin` when it is missing; no claim moves, and an unsplit database
+stays format 6.
+
+`Database::split_shard(path, options, shard)` splits a shard of a closed
+database. It runs recovery, writes the parent's claims into two child
+shards under fresh ids, writes format 7, then renames `routing.bin`. The
+rename is the commit point. A crash before it leaves the old layout plus
+files that no leaf names, which open ignores; a crash after it leaves the
+parent's files unnamed. A 6 build refuses format 7, because its ids no
+longer route by `hash % shard_count`. Session WALs and `commits.bin` name
+no shard, so recovery and as-of reads are unchanged: recovery routes each
+replayed claim with the router on disk.
+
+Splitting while the database is open, and inheriting the parent's blocks
+by reference instead of rewriting them, come later (design note:
+splittable shards). `Legacy64` reads only the low bits of an id, so ids
+whose low bits are all alike land in one shard; a full 128-bit mix for new
+databases is planned.
