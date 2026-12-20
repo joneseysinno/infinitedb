@@ -255,24 +255,30 @@ impl Database {
         Ok(())
     }
 
-    /// Admit claims that already carry revisions, as a branch merge does.
-    /// They are not stamped again.
+    /// Import claims that already carry revisions, as resharding or a copy
+    /// from another database does. They are not stamped again and not
+    /// validated: they were validated where they were written, and a batch
+    /// can hold a chart and the places that need it in any order. One commit
+    /// is recorded per source session (M7). Branch merges do not come here:
+    /// they commit through a session.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
         let admitted = claims;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
-        let session = admitted.first().map(Claim::session).unwrap_or(SessionId(0));
-        let first = admitted
-            .iter()
-            .map(Claim::revision)
-            .min()
-            .unwrap_or(RevisionId::ZERO);
-        let last = admitted
-            .iter()
-            .map(Claim::revision)
-            .max()
-            .unwrap_or(RevisionId::ZERO);
-        self.record_commit(session, first, last)?;
+        let mut spans: BTreeMap<SessionId, (RevisionId, RevisionId)> = BTreeMap::new();
+        for claim in &admitted {
+            let revision = claim.revision();
+            spans
+                .entry(claim.session())
+                .and_modify(|(first, last)| {
+                    *first = (*first).min(revision);
+                    *last = (*last).max(revision);
+                })
+                .or_insert((revision, revision));
+        }
+        for (session, (first, last)) in spans {
+            self.record_commit(session, first, last)?;
+        }
         drop(gate);
         if self.embedded() {
             self.checkpoint()?;
