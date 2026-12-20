@@ -266,3 +266,43 @@ The lanes had not been scaling because of the fixed 64-commit checkpoint:
 its cost grows with shards and sessions, so with one-claim commits it took
 most of the wall time.
 
+
+## Evictable sealed blocks (2026-12-20, D-050-51)
+
+Full HITOS file, 8 shards, batch 1000, reverse index all, 1 writer, same
+4-vCPU machine. "Before" is main at b923c2a (Phase 0 profile); "after" is
+this branch merged with PRs 11 to 13. `ifcbench open` is new: it opens a
+converted database, reports open time, RSS, glibc's live heap, the block
+cache, and cold and warm fetches of 20,000 random ids. Heap profiles and
+the holder breakdown are in `/mnt/project-files/evictable-blocks-2026-12/`.
+
+| | before | after |
+| --- | --- | --- |
+| full write (convert) | 45.6 s, peak RSS 8.26 GiB | 26.8 s, peak RSS 4.28 GiB |
+| full write, `--block-cache 0` | | 28.2 s, peak RSS 4.03 GiB |
+| reopen | 13.9 s, RSS 5.01 GiB | 11.5 s, RSS 3.44 GiB |
+| live heap after reopen | 4.58 GiB (massif) | 3.26 GiB |
+| live heap after reopen, `--block-cache 64m` | | 2.67 GiB |
+| live heap after reopen, `--block-cache 0` | | 2.57 GiB |
+| fetch p50, all resident | 217 µs | 4.7 µs |
+| fetch p50, `--block-cache 64m` (86% misses) | | 169 µs |
+
+Where the write-path memory went, by heap profile (before): the shard
+view's tag index 26% (a one-id imbl set costs about 1.2 KB), claim bodies
+17%, incidence 17%, the since-tombstone and revision-total maps 7%. Claim
+bodies were pinned three times: by sealed blocks, by the shard view's
+latest map and by the feed index. All three now let go, the tag index
+holds small sets inline, and the counter maps are derived.
+
+Notes:
+
+- Write got faster mostly because a seal no longer re-derives every shard
+  map from every claim; it moves the sealed revisions to the new block.
+- A budget frees about 0.7 GiB of live heap here (the decoded bodies), but
+  RSS barely moves: glibc keeps the freed pages, because the bodies were
+  decoded at open between allocations that stay. An allocator that
+  returns memory, or open not decoding bodies at all (index runs on disk),
+  is what turns live heap into RSS.
+- A miss decodes one page of about 16 KiB (about 90 claims). Decoding is
+  about 2 µs per claim, so a miss costs 150 to 200 µs; with 64 KiB pages
+  it was 650 µs. Faster claim decode is the next lever for small budgets.

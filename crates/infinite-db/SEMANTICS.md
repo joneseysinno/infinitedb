@@ -124,6 +124,11 @@ justified: lookup has to be exact, and the block is already sorted by
 filters on open and replaced atomically with the shard view on seal and
 compaction.
 
+**Amended by D-050-51.** The map and the in-memory filters are gone. Each
+revision's row in the shard view names the block that holds it, so a
+lookup goes to exactly one block and binary searches it. The block file
+still stores the sorted id list, and decode still checks it.
+
 ### D-ID5 — Migration
 
 **Confirmed at P0.** No persisted 0.4 database is in this repository, and the 0.4.1
@@ -945,8 +950,6 @@ least 20 times that one's measured cost, and still runs at 64 times the
 count, which bounds WAL replay. The same probe then runs 11.6k commits/s.
 `None` restores the count alone. Checkpoints on seal, compact, close and
 drop are not paced.
-
-
 ### D-050-50 — A session opened after a commit stamps after it
 
 Every session has its own hybrid logical clock, and stamps order by
@@ -965,3 +968,52 @@ that are open at the same time still race, as before: concurrent writes
 have no causal order and the stamp decides. The seed is per process; a
 reopen starts from zero, which is safe while the wall clock moves forward
 across the restart.
+
+### D-050-51 — Durable sealed blocks leave memory
+
+Durable means disposable. Once a block is synced, renamed and its directory
+synced, its decoded claims may leave memory: the file is the copy.
+`OpenOptions::block_cache_bytes` bounds the decoded blocks the database
+keeps, across every shard; past it the least recently used block goes, and
+the next read of it decodes the file again. `None`, the default, keeps every
+block decoded, as before. The budget is not stored.
+
+**What a reader sees never changes.** A `SealedBlock` is a shared handle. A
+read that decoded a block holds an `Arc` to it, so eviction drops only the
+cache's own reference. Blocks are immutable, so a block read back is the
+block that was evicted. Compaction pins every block it replaces in its
+handle before deleting the file, so a view loaded before the compaction
+keeps reading them; the memory goes when the last such view does. Open
+rewrites a block that it trimmed of claims duplicated in a newer block, so
+the file always holds what memory held.
+
+**A missing file stops the read.** Reads of claims return values, not
+`Result`s. If an evicted block's file can no longer be read, the read
+panics, naming the block. Answering without it would report durable claims
+as absent, which the absence vocabulary (D-050-38) forbids.
+
+**No body is held twice.** Evicting blocks frees nothing if other maps keep
+the bodies. The shard view's `latest` map (every live id's claim) is gone:
+the latest is the last revision row. The feed index keeps
+`(session, revision, id)` keys and resolves them through the shard views.
+Revision rows carry the revision's tags, so tag reads and tag maintenance
+read no body. Reads of many ids (`query`, `query_cut`, the feed,
+`bootstrap`) gather their keys first and decode each block once.
+
+**The index is the revision list.** Each revision row names its block
+(D-ID2 amended). Seal moves the tail's rows to the new block in place, at a
+cost of the sealed claims, not of the shard; only open and compaction
+derive the shard maps from every claim. Compaction cuts its output at the
+seal limit in `(id, revision)` order, so each block covers one id range and
+the cache never has to hold a whole shard as one unit.
+
+**Small sets stay small.** A tag key that names one claim (a step number, a
+hash) holds its id inline, a few ids are a sorted slice, and only past 8 does
+it become a persistent set. The persistent set allocated a 32-slot node,
+about 1.2 KB, for its first id, which made the tag map the largest holder of
+heap on the HITOS model. The `since_tombstone` and `revision_total` maps are
+gone; both counts come from the revision list.
+
+Open still decodes every block once, to derive the in-memory indexes. Until
+indexes are stored on disk, memory at steady state is bounded only for
+claim bodies, not for the per-revision rows and index entries.

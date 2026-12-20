@@ -25,6 +25,8 @@ pub struct Options {
     pub workdir: Option<PathBuf>,
     pub skip_reads: bool,
     pub reverse_index: ReverseIndex,
+    /// Decoded sealed-block budget in bytes; `None` keeps every block.
+    pub block_cache: Option<u64>,
     /// Incidence partitions; 0 = one per CPU.
     pub index_partitions: usize,
 }
@@ -35,6 +37,7 @@ impl Options {
             shard_count: self.shards.max(1),
             checkpoint_commits: self.checkpoint_commits,
             reverse_index: self.reverse_index.clone(),
+            block_cache_bytes: self.block_cache,
             index_partitions: self.index_partitions,
             ..OpenOptions::default()
         }

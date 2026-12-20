@@ -66,6 +66,11 @@ pub struct OpenOptions {
     /// Which kinds get reverse-indexed (node → claims) rows. Not stored:
     /// the index is rebuilt under this policy at every open (D-050-46).
     pub reverse_index: crate::options::ReverseIndex,
+    /// Bytes of decoded sealed blocks to keep in memory, shared by every
+    /// shard. Past it, the least recently used blocks leave memory and are
+    /// decoded from their files again when read (D-050-51). `None` (the
+    /// default) keeps every block decoded, as before. Not stored.
+    pub block_cache_bytes: Option<u64>,
     /// Incidence partitions to derive into, each on its own thread. Zero
     /// (the default) means one per available CPU. Clamped to
     /// `1..=MAX_INDEX_PARTITIONS` (64). Not stored and independent of
@@ -84,6 +89,7 @@ impl Default for OpenOptions {
             checkpoint_overhead: Some(0.05),
             capacity_bytes: None,
             reverse_index: crate::options::ReverseIndex::All,
+            block_cache_bytes: None,
             index_partitions: 0,
         }
     }
@@ -138,7 +144,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         let newest_block = loaded.newest_local;
         quarantined_blocks.extend(loaded.corrupt);
         for block in &loaded.blocks {
-            for claim in block.claims.iter() {
+            for claim in block.decoded().claims() {
                 present.insert(claim.residence_key());
                 sealed_sessions.push((claim.session().0, claim.revision()));
             }
