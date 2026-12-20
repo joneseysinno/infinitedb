@@ -180,30 +180,50 @@ pub struct EndScopeSource {
 
 impl EndScopeSource {
     /// Load node claims and the relationships that stay inside those nodes.
+    ///
+    /// A relationship may end on another relationship. Accepting one makes
+    /// its id an endpoint others can use, so the load runs to a fixpoint:
+    /// the answer does not depend on id order (M10).
     pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
+        use std::collections::{BTreeMap, BTreeSet};
         let nodes = load_scopes(db, &self.cut, &self.node_scopes)?;
-        let mut ids: std::collections::BTreeSet<NodeId> = nodes.iter().map(Claim::id).collect();
+        let mut ids: BTreeSet<NodeId> = nodes.iter().map(Claim::id).collect();
         let view = ReadView::Sealed(&self.cut);
-        let mut edge_ids = std::collections::BTreeSet::new();
-        for id in &ids {
-            for (edge, _) in db.incident(*id, None, None, view)? {
-                edge_ids.insert(edge);
-            }
-        }
         let mut claims = nodes;
-        for edge in edge_ids {
-            let Some(claim) = db.fetch_latest(edge, view) else {
-                continue;
-            };
-            if claim.endpoints().is_empty() {
-                continue;
+        let mut frontier: Vec<NodeId> = ids.iter().copied().collect();
+        let mut seen_edges: BTreeSet<NodeId> = BTreeSet::new();
+        let mut pending: BTreeMap<NodeId, Claim> = BTreeMap::new();
+        loop {
+            for id in frontier.drain(..) {
+                for (edge, _) in db.incident(id, None, None, view)? {
+                    if !seen_edges.insert(edge) {
+                        continue;
+                    }
+                    let Some(claim) = db.fetch_latest(edge, view) else {
+                        continue;
+                    };
+                    if !claim.endpoints().is_empty() {
+                        pending.insert(edge, claim);
+                    }
+                }
             }
-            if claim
-                .endpoints()
+            let ready: Vec<NodeId> = pending
                 .iter()
-                .all(|end| ids.contains(&end.node()))
-            {
-                ids.insert(claim.id());
+                .filter(|(_, claim)| {
+                    claim
+                        .endpoints()
+                        .iter()
+                        .all(|end| ids.contains(&end.node()))
+                })
+                .map(|(edge, _)| *edge)
+                .collect();
+            if ready.is_empty() {
+                break;
+            }
+            for edge in ready {
+                let claim = pending.remove(&edge).expect("ready edge is pending");
+                ids.insert(edge);
+                frontier.push(edge);
                 claims.push(claim);
             }
         }
@@ -681,5 +701,53 @@ mod tests {
             .map(Claim::id)
             .collect();
         assert_eq!(ids_of(loaded.claims()), inside);
+    }
+
+    #[test]
+    fn end_scope_source_keeps_links_on_links_whatever_the_id_order() {
+        let (_dir, db) = open();
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, item(1, 1)).unwrap();
+        db.assert_claim(&session, item(2, 1)).unwrap();
+        let link = |edge: u128, left: u128, right: u128| {
+            Claim::new(
+                NodeId::from_raw(edge),
+                RevisionId::ZERO,
+                SpaceId(9),
+                Kind::new("link"),
+            )
+            .with_endpoints(vec![
+                infinite_db::claim::Endpoint::new(
+                    infinite_db::kind::Role::new("n"),
+                    NodeId::from_raw(left),
+                ),
+                infinite_db::claim::Endpoint::new(
+                    infinite_db::kind::Role::new("n"),
+                    NodeId::from_raw(right),
+                ),
+            ])
+        };
+        // A chain of links on links, each pointing at a link with a larger
+        // id: one id-ordered pass would admit only the base link.
+        db.assert_claim(&session, link(20, 1, 21)).unwrap();
+        db.assert_claim(&session, link(21, 1, 22)).unwrap();
+        db.assert_claim(&session, link(22, 1, 2)).unwrap();
+        // A link to a node outside the scope stays out, and so does any
+        // link that rests on it.
+        db.assert_claim(&session, link(23, 1, 99)).unwrap();
+        db.assert_claim(&session, link(5, 1, 23)).unwrap();
+        db.commit(&session).unwrap();
+        let cut = db.seal(Duration::from_secs(5)).unwrap();
+
+        let loaded = EndScopeSource {
+            cut,
+            node_scopes: vec![SpaceId(1)],
+        }
+        .load(&db)
+        .unwrap();
+        assert_eq!(
+            ids_of(loaded.claims()),
+            [1, 2, 20, 21, 22].map(NodeId::from_raw).to_vec()
+        );
     }
 }
