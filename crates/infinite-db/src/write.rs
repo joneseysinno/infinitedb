@@ -269,7 +269,13 @@ impl Database {
     /// can hold a chart and the places that need it in any order. One commit
     /// is recorded per source session (M7). Branch merges do not come here:
     /// they commit through a session.
+    ///
+    /// Each call checkpoints once, so pass a large batch rather than calling
+    /// it per claim. An empty batch does nothing.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
+        if claims.is_empty() {
+            return Ok(());
+        }
         let admitted = claims;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
@@ -714,7 +720,51 @@ impl Database {
     }
 
     /// Session-0 allocator. One legacy stream, applied directly to its shard.
+    ///
+    /// Legacy writes have no session WAL, so each call is made durable by a
+    /// checkpoint, which fsyncs every shard. For a bulk load use
+    /// [`Database::insert_legacy_many`], which checkpoints once.
     pub fn insert_legacy(
+        &self,
+        scope: SpaceId,
+        payload: Vec<u8>,
+    ) -> Result<RevisionId, EngineError> {
+        let revision = self.insert_legacy_unsynced(scope, payload)?;
+        if self.embedded() {
+            self.checkpoint()?;
+        }
+        Ok(revision)
+    }
+
+    /// [`Database::insert_legacy`] for many payloads, with one checkpoint at
+    /// the end instead of one per payload. On an error the payloads before
+    /// it are published, and they are made durable before the error returns.
+    pub fn insert_legacy_many(
+        &self,
+        scope: SpaceId,
+        payloads: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Vec<RevisionId>, EngineError> {
+        let mut revisions = Vec::new();
+        let mut failed = None;
+        for payload in payloads {
+            match self.insert_legacy_unsynced(scope, payload) {
+                Ok(revision) => revisions.push(revision),
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        if self.embedded() && !revisions.is_empty() {
+            self.checkpoint()?;
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(revisions),
+        }
+    }
+
+    fn insert_legacy_unsynced(
         &self,
         scope: SpaceId,
         payload: Vec<u8>,
@@ -737,9 +787,6 @@ impl Database {
         self.watermarks.note_legacy_revision(revision)?;
         self.record_commit(SessionId(0), revision, revision)?;
         drop(gate);
-        if self.embedded() {
-            self.checkpoint()?;
-        }
         Ok(revision)
     }
 
