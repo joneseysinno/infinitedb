@@ -110,6 +110,7 @@ pub use frame::{AssertionScope, FrameDefinition, OverlayPolicy};
 pub use frame_engine::ResolvedClaim;
 pub use hlc::{GLOBAL_SESSION, HlcStamp, SessionId};
 pub use ids::{NodeId, RevisionId, SpaceId};
+pub use index::MAX_INDEX_PARTITIONS;
 pub use intent::{IntentCheckpoint, IntentOperationKind};
 pub use judgment::{ArbiterId, JudgmentRecord, JudgmentVerdict, RESERVED_ARBITER_ID_THRESHOLD};
 pub use kind::Kind;

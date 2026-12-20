@@ -132,7 +132,10 @@ impl Database {
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open(&recovered.root)?;
         let floor = crate::index::read_floor(&recovered.root);
-        let partitions = shards.len();
+        let partitions = match recovered.options.index_partitions {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),

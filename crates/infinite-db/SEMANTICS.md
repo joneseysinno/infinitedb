@@ -828,7 +828,8 @@ snapshots; a reader that finds its number evicted takes a new cut.
 
 `incident(x)` now asks every partition and concatenates the rows, because
 an edge names x from whichever shard holds the edge. That costs a fan-out
-on read (p50 5 µs to 15 µs on HITOS) to buy parallel writes.
+on read (p50 5 µs to 15 µs on HITOS) to buy parallel writes. Amended by
+D-050-47: rows now route by node, and `incident(x)` reads one partition.
 
 **Selective.** An edge's stored endpoints are already its forward index:
 from a claim, its nodes are free. The reverse index, node to the claims
@@ -845,6 +846,37 @@ sealed cut sees them and a newer one does not.
 The policy is not stored. Reopening under another policy rebuilds the
 index under the new one. Changing it is a read-side decision, never a
 migration.
+
+### D-050-47 — Incidence rows route by the node they index
+
+D-050-46 kept each claim's rows with the claim, so `incident(x)` had to ask
+every partition. Now a row lives in the partition of the node it indexes:
+every row naming x is in x's partition, and `incident(x)`, live or sealed,
+reads and waits on that one partition only. The read cost no longer grows
+with the partition count, and a read of x never waits for derivation of
+other nodes.
+
+A claim therefore goes to each partition one of its endpoints routes to.
+Its revision list is kept in each of them, so each partition still decides
+on its own whether a row is live. A later revision may point elsewhere, so
+the global worker remembers, per claim id, the set of partitions any of its
+revisions left rows in, and sends every later revision there too, as well
+as to the partitions of its own endpoints. A partition that gets a revision
+with no rows for it records only the revision, which retires its old rows
+for live reads and keeps them for older cuts. A tombstone goes to that set
+and adds none. That set is one `u64` per claim id that ever had rows, which
+caps the partitions at 64 (`MAX_INDEX_PARTITIONS`).
+
+A batch is still seen whole: the global worker numbers it, and a read takes
+the newest number and reads its partition as of that number. Two reads of
+different nodes are two cuts, as before; use `seal` for one repeatable cut.
+
+The partition count is `OpenOptions::index_partitions`, chosen at every
+open: zero (the default) means one per available CPU. It is not stored and
+does not depend on `shard_count`, because the index is rebuilt at open
+(D-050-46). Changing it changes no answer, only how derivation is spread.
+A hub node's rows all sit in one partition, so a model with a few huge hubs
+derives those hubs on one thread.
 
 ### D-050-49 — Small commits pay for what they touch
 
