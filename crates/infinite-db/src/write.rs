@@ -513,9 +513,10 @@ impl Database {
                 .filter(|claim| claim.id() == id)
                 .map(Claim::revision)
                 .max();
+            // History is in revision order: the last row is the newest.
             if rows
-                .iter()
-                .any(|(_, revision)| Some(*revision) > newest_ours)
+                .last()
+                .is_some_and(|(_, revision)| Some(*revision) > newest_ours)
             {
                 superseded.push(id);
             }
