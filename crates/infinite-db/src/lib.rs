@@ -117,7 +117,7 @@ pub use tags::{TagId, TagSet};
 pub use traversal::{TraversalArrival, TraversalDirection, TraversalMode, TraversalSpec};
 pub use validate::encode_place_lanes;
 pub use void::{Presence, VoidOr, VoidState};
-pub use write::{CommitStage, Database, ReadTxn};
+pub use write::{CommitStage, Database, LiveView, ReadTxn};
 
 #[cfg(feature = "server")]
 pub use server::{

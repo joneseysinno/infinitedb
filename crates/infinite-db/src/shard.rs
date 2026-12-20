@@ -136,6 +136,11 @@ impl ShardState {
         self.held.remove(&token);
     }
 
+    /// The number the next sealed block gets. Block numbers only grow.
+    pub fn next_block(&self) -> u64 {
+        self.next_local
+    }
+
     pub fn should_seal(&self) -> bool {
         self.tail.should_seal(self.seal_claims, self.seal_bytes)
     }

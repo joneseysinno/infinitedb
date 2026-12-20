@@ -251,3 +251,98 @@ fn concurrent_commits_and_seals_survive_unsynced_crash() {
     }
     let _ = started;
 }
+
+/// C2: a tail sealed after a checkpoint must not make that checkpoint's tail
+/// length a floor the new, shorter tail fails.
+fn sealing_db(path: &std::path::Path) -> Database {
+    Database::open_with(
+        path,
+        OpenOptions {
+            shard_count: 1,
+            checkpoint_commits: 0,
+            io: infinite_db::io_thread::IoThreadConfig {
+                hot_segment_seal_threshold: 20,
+                ..infinite_db::io_thread::IoThreadConfig::default()
+            },
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+fn seal_after_checkpoint_then_crash(path: &std::path::Path) {
+    let db = sealing_db(path);
+    let session = db.open_session().unwrap();
+    for id in 0..15u128 {
+        db.assert_claim(&session, member(id, vec![0; 64])).unwrap();
+        db.commit(&session).unwrap();
+    }
+    db.checkpoint().unwrap();
+    // The automatic seal at 20 claims truncates the tail the checkpoint measured.
+    for id in 15..25u128 {
+        db.assert_claim(&session, member(id, vec![1; 8])).unwrap();
+        db.commit(&session).unwrap();
+    }
+    db.testing_skip_checkpoint();
+}
+
+#[test]
+fn a_crash_after_an_automatic_seal_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_after_checkpoint_then_crash(dir.path());
+    let db = sealing_db(dir.path());
+    for id in 0..25u128 {
+        assert!(claim_present(&db, id), "claim {id} after reopen");
+    }
+}
+
+#[test]
+fn a_power_loss_after_an_automatic_seal_recovers_from_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_after_checkpoint_then_crash(dir.path());
+    // The seal fsynced the truncated tail; every append after it is lost.
+    let tail = dir.path().join("shards").join("0.log");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tail)
+        .unwrap()
+        .set_len(8)
+        .unwrap();
+    let db = sealing_db(dir.path());
+    for id in 0..25u128 {
+        assert!(claim_present(&db, id), "claim {id} after reopen");
+    }
+}
+
+#[test]
+fn a_tail_shorter_than_its_checkpoint_without_a_seal_is_still_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = sealing_db(dir.path());
+        let session = db.open_session().unwrap();
+        for id in 0..10u128 {
+            db.assert_claim(&session, member(id, vec![0; 64])).unwrap();
+            db.commit(&session).unwrap();
+        }
+        db.checkpoint().unwrap();
+        db.testing_skip_checkpoint();
+    }
+    let tail = dir.path().join("shards").join("0.log");
+    let len = std::fs::metadata(&tail).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tail)
+        .unwrap()
+        .set_len(len - 20)
+        .unwrap();
+    assert!(
+        Database::open_with(
+            dir.path(),
+            OpenOptions {
+                shard_count: 1,
+                ..OpenOptions::default()
+            }
+        )
+        .is_err()
+    );
+}
