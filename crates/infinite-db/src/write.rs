@@ -216,6 +216,14 @@ impl Database {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
             n => n,
         };
+        let spill = crate::index::spill_for(
+            &recovered.root,
+            recovered
+                .options
+                .index_memory_bytes
+                .or(recovered.options.memory_budget.map(|b| b / 8)),
+            partitions,
+        )?;
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),
@@ -228,7 +236,7 @@ impl Database {
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             block_cache,
             branches,
-            indexes: Indexes::new(partitions, recovered.options.reverse_index.clone()),
+            indexes: Indexes::new(partitions, recovered.options.reverse_index.clone(), spill),
             io: recovered.options.io,
             fast_path: recovered.options.fast_path,
             stats: SessionWriteStats::default(),

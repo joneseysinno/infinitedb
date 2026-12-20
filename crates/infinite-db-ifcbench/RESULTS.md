@@ -406,3 +406,20 @@ Loading with `--declare` from the start:
 
 So the scope sets cost about 0.28 GiB here. The 323 MiB disk figure in the
 previous section did not reproduce: disk was 206-214 MiB across these runs.
+
+## Incidence runs (2026-12-20, D-050-58)
+
+`--index-memory SIZE` caps the incidence rows held in memory; older rows go
+to sorted run files. Full HITOS, nothing declared (every kind reverse
+indexed, 2.2M rows), 4 sessions, `--stream`, 4 vCPU:
+
+| `--index-memory` | ingest | peak RSS | runs at the end | `incident` Head p50 |
+| --- | --- | --- | --- | --- |
+| unset (all in memory) | 22.5 s | 3.78 GiB | 0 | 5.2 µs |
+| 64m | 20.4 s | 2.93 GiB | 8 files, 2.15M rows | 10.9 µs |
+| 16m | 20.3 s | 2.84 GiB | 14 files, 2.21M rows | - |
+
+The `disk` column now includes the runs, about 140 MiB (67 bytes a row).
+Spilling frees about 430 bytes per row. The p99 (22 ms, on hubs with
+thousands of rows) is the same either way. What remains in memory is
+mostly the claim revision lists, the tag and scope indexes, and the feed.

@@ -19,6 +19,15 @@ bytes the encoder writes do not change.
 - Golden corpus `tests/fixtures/claims_golden.txt`.
 - New dependency: `unicode-normalization`.
 
+Incidence rows past a memory budget go to sorted run files (D-050-58).
+`OpenOptions::index_memory_bytes` (default: an eighth of `memory_budget`,
+or all in memory) caps the rows each index partition holds; older rows
+are written to immutable sorted runs under `index_runs/` and merged in
+tiers. Reads return the same answers. Runs are scratch, rebuilt at every
+open. On HITOS a 64 MiB budget took peak RSS from 3.78 to 2.93 GiB.
+
+- `Database::index_runs()` returns `IndexRuns { runs, rows, failed_spills }`.
+
 Plan changes build in the background (D-050-57). Committing, changing or
 retiring an `index_recipe` now returns at once; the new indexes build off
 the commit path while reads and writes go on, and reads stay correct

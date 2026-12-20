@@ -1254,6 +1254,42 @@ load returned in about 30 ms; the plan built in about 3.5 s while about
 13,000 one-claim commits ran at a 135 µs median, the worst 0.3 s. See the
 ifcbench RESULTS section "Background plan changes".
 
+### D-050-58 — Incidence rows past a memory budget live in sorted run files
+
+Phase 6, third slice. Each incidence partition keeps its newest rows in
+memory. Once they pass a row budget, it sorts them by
+`(node, kind, claim, revision)`, writes them to an immutable run file
+under `index_runs/`, and forgets them.
+
+- **Reads.** `incident` and `incident_sealed` read the rows in memory and
+  in every run. A run keeps only a sparse fence in memory, the first node
+  of every 64 rows, so finding a node's rows is a binary search plus one
+  positioned read. Liveness still comes from the revision list each
+  partition keeps in memory, so the answers are the same as when every row
+  is held in memory, live and at a cut.
+- **Merges.** After each spill, the newest two runs merge while the older
+  one is at most twice the size of the newer. So a partition keeps about
+  log2(rows / budget) runs. Merging keeps every row, because past cuts
+  still read older revisions (D-050-36).
+- **Crash safety.** Runs are derived data, rebuilt from the ledger at
+  every open like the rest of the indexes. Open clears `index_runs/`, so a
+  crash leaves nothing to trust or repair, and no run is fsynced. A run
+  file is deleted when the last snapshot that can read it drops, after its
+  handle closes, so Windows can delete it too.
+- **Failure.** A spill that fails to write keeps its rows in memory and is
+  counted in `Database::index_runs().failed_spills`. Reads are unaffected.
+- **Budget.** `OpenOptions::index_memory_bytes`, split across the
+  partitions at about 400 bytes a row held in memory. `None` uses an eighth
+  of `memory_budget`, and keeps every row in memory when that is unset too,
+  as before.
+- **Not yet on disk:** each partition's per-claim revision list, and the
+  global worker's feed, chart and judgments.
+
+Measured on HITOS (1.1M claims, 2.2M rows, 4 writers, nothing declared):
+peak RSS 3.78 to 2.93 GiB with a 64 MiB budget. Ingest got slightly
+faster, and `incident` p50 went from 5 to 11 µs. See the ifcbench RESULTS
+section "Incidence runs".
+
 ### D-050-59 — Claim format guards: one claim per key, no wrapping, one spelling
 
 Phase 0 of the claim format audit (Dec 2026, findings CF1, CF2, CF4, CF6,

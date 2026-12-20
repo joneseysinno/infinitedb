@@ -31,6 +31,10 @@ pub struct IncidenceIndex {
     by_claim: OrdMap<NodeId, SharedVec<NodeId>>,
     /// Every admitted revision, oldest first. Live queries keep the latest.
     revisions: OrdMap<NodeId, SharedVec<(RevisionId, crate::hlc::SessionId, bool)>>,
+    /// Older rows, spilled to sorted run files (D-050-58).
+    runs: super::runs::Runs,
+    /// Rows held in `by_node` now.
+    memory_rows: usize,
 }
 
 impl IncidenceIndex {
@@ -45,6 +49,7 @@ impl IncidenceIndex {
     }
 
     pub fn record(&mut self, row: IncidenceRow) {
+        self.memory_rows += 1;
         self.by_node
             .entry(row.node)
             .or_default()
@@ -62,13 +67,71 @@ impl IncidenceIndex {
         policy: &crate::options::ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
     ) -> Self {
+        Self::from_claims_spilling(claims, policy, keep, None)
+    }
+
+    /// [`Self::from_claims_with`], writing rows to runs under `spill` as
+    /// they pass its row budget, so a rebuild never holds them all.
+    pub(crate) fn from_claims_spilling(
+        claims: &[Claim],
+        policy: &crate::options::ReverseIndex,
+        keep: impl Fn(NodeId) -> bool,
+        spill: Option<std::sync::Arc<super::runs::Spill>>,
+    ) -> Self {
         let mut index = Self::default();
+        index.runs.spill = spill;
         let mut ordered: Vec<&Claim> = claims.iter().collect();
         ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
         for claim in ordered {
             index.admit_one_with(claim, policy, &keep);
+            index.maybe_spill();
         }
         index
+    }
+
+    /// Spill to `spill` from now on (`None` keeps every row in memory).
+    pub(crate) fn set_spill(&mut self, spill: Option<std::sync::Arc<super::runs::Spill>>) {
+        self.runs.spill = spill;
+    }
+
+    /// Runs this index reads, and spills that failed and kept their rows
+    /// in memory.
+    pub(crate) fn run_stats(&self) -> (usize, u64, u64) {
+        let rows = self.runs.runs.iter().map(|run| run.rows()).sum();
+        (self.runs.runs.len(), rows, self.runs.failures)
+    }
+
+    /// Write the rows held in memory to a sorted run once they pass the
+    /// spill budget. A failed write keeps them in memory: reads stay
+    /// correct, only memory is not capped.
+    pub(crate) fn maybe_spill(&mut self) {
+        let Some(spill) = self.runs.spill.clone() else {
+            return;
+        };
+        if self.memory_rows < spill.rows {
+            return;
+        }
+        let mut rows: Vec<IncidenceRow> = self
+            .by_node
+            .values()
+            .flat_map(|rows| rows.iter().cloned())
+            .collect();
+        super::runs::sort_rows(&mut rows);
+        let mut next = self.runs.clone();
+        match super::runs::Run::write(&spill, &rows).and_then(|run| next.push(run)) {
+            Ok(()) => {
+                self.runs = next;
+                self.by_node = OrdMap::new();
+                self.by_node_kind = OrdMap::new();
+                self.by_claim = OrdMap::new();
+                self.memory_rows = 0;
+            }
+            Err(_) => {
+                self.runs.failures += 1;
+                // Try again only after as many rows again.
+                self.memory_rows = 0;
+            }
+        }
     }
 
     /// Admit `claim` if its kind is indexed, with rows only for the nodes
@@ -93,7 +156,7 @@ impl IncidenceIndex {
             if !claim.tombstone() {
                 self.insert_claim_where(claim, keep);
             }
-        } else if self.by_claim.contains_key(&claim.id()) {
+        } else if self.revisions.contains_key(&claim.id()) {
             self.revisions.entry(claim.id()).or_default().push((
                 claim.revision(),
                 claim.session(),
@@ -137,10 +200,10 @@ impl IncidenceIndex {
             .filter(|row| chosen.get(&row.claim) == Some(&row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .filter(|row| kind.is_none_or(|want| &row.kind == want))
-            .cloned()
             .collect()
     }
 
+    /// Rows held in memory; rows spilled to runs are not visited.
     pub fn iter(&self) -> impl Iterator<Item = &IncidenceRow> {
         self.by_node.values().flat_map(|rows| rows.iter())
     }
@@ -156,7 +219,6 @@ impl IncidenceIndex {
             .filter(|row| self.latest_live(row.claim).live() == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .filter(|row| kind.is_none_or(|want| &row.kind == want))
-            .cloned()
             .collect()
     }
 
@@ -164,21 +226,28 @@ impl IncidenceIndex {
         self.incident(node, polarity, kind).len()
     }
 
-    fn rows_for(&self, node: NodeId, kind: Option<&Kind>) -> Vec<&IncidenceRow> {
-        match kind {
-            Some(kind) => self
-                .by_node_kind
-                .get(&(node, kind.clone()))
-                .into_iter()
-                .flat_map(|rows| rows.iter())
-                .collect(),
-            None => self
-                .by_node
-                .get(&node)
-                .into_iter()
-                .flat_map(|rows| rows.iter())
-                .collect(),
+    /// Rows naming `node`: those in runs, oldest run first, then those in
+    /// memory.
+    fn rows_for(&self, node: NodeId, kind: Option<&Kind>) -> Vec<IncidenceRow> {
+        let mut rows: Vec<IncidenceRow> = Vec::new();
+        for run in self.runs.runs.iter() {
+            rows.extend(run.rows_for(node, kind));
         }
+        match kind {
+            Some(kind) => rows.extend(
+                self.by_node_kind
+                    .get(&(node, kind.clone()))
+                    .into_iter()
+                    .flat_map(|rows| rows.iter().cloned()),
+            ),
+            None => rows.extend(
+                self.by_node
+                    .get(&node)
+                    .into_iter()
+                    .flat_map(|rows| rows.iter().cloned()),
+            ),
+        }
+        rows
     }
 
     fn insert_claim(&mut self, claim: &Claim) {
@@ -201,6 +270,7 @@ impl IncidenceIndex {
                 kind: claim.kind().clone(),
             };
             self.by_node.entry(node).or_default().push_back(row.clone());
+            self.memory_rows += 1;
             self.by_node_kind
                 .entry((node, row.kind.clone()))
                 .or_default()
@@ -390,5 +460,97 @@ mod tests {
                 .incident(NodeId::from_raw(2), None, Some(&Kind::new("flow")))
                 .is_empty()
         );
+    }
+
+    fn sorted(mut rows: Vec<IncidenceRow>) -> Vec<IncidenceRow> {
+        rows.sort_by(|a, b| {
+            (
+                a.node,
+                a.claim,
+                a.revision,
+                a.kind.as_str(),
+                a.polarity as u8,
+            )
+                .cmp(&(
+                    b.node,
+                    b.claim,
+                    b.revision,
+                    b.kind.as_str(),
+                    b.polarity as u8,
+                ))
+        });
+        rows
+    }
+
+    /// Hubs, kind changes, tombstones and several revisions of one claim,
+    /// spread across many runs, read the same as an index held in memory.
+    #[test]
+    fn spilled_runs_read_the_same_as_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = std::sync::Arc::new(super::super::runs::Spill::create(dir.path(), 64).unwrap());
+        let policy = crate::options::ReverseIndex::All;
+        let mut memory = IncidenceIndex::default();
+        let mut spilled = IncidenceIndex::default();
+        spilled.set_spill(Some(spill));
+        let mut cuts = Vec::new();
+        for round in 0..6u64 {
+            let mut batch = Vec::new();
+            for id in 0..400u128 {
+                if (id + round as u128) % 3 != 0 {
+                    continue;
+                }
+                let hub = 9_000 + (id % 4);
+                let kind = if (id + round as u128) % 2 == 0 {
+                    "flow"
+                } else {
+                    "wire"
+                };
+                let claim = Claim::new(
+                    NodeId::from_raw(id),
+                    RevisionId::legacy(round + 1),
+                    SpaceId(1),
+                    Kind::new(kind),
+                )
+                .with_directionality(Directionality::Directed)
+                .with_endpoints(vec![
+                    Endpoint::new(Role::new("n"), NodeId::from_raw(hub))
+                        .with_polarity(Polarity::Tail),
+                    Endpoint::new(Role::new("n"), NodeId::from_raw(10_000 + id * 7 % 97))
+                        .with_polarity(Polarity::Head),
+                ])
+                .with_tombstone(id % 11 == 0 && round == 4);
+                batch.push(claim);
+            }
+            for claim in &batch {
+                memory.admit_one_with(claim, &policy, |_| true);
+                spilled.admit_one_with(claim, &policy, |_| true);
+            }
+            spilled.maybe_spill();
+            cuts.push(round + 1);
+        }
+        let (runs, rows, failures) = spilled.run_stats();
+        assert!(
+            runs >= 2 && rows > 0 && failures == 0,
+            "{runs} runs, {rows} rows"
+        );
+        let nodes: Vec<u128> = (9_000..9_004).chain(10_000..10_097).collect();
+        for node in nodes {
+            let node = NodeId::from_raw(node);
+            for kind in [None, Some(Kind::new("flow")), Some(Kind::new("wire"))] {
+                for polarity in [None, Some(Polarity::Tail), Some(Polarity::Head)] {
+                    assert_eq!(
+                        sorted(spilled.incident(node, polarity, kind.as_ref())),
+                        sorted(memory.incident(node, polarity, kind.as_ref())),
+                    );
+                    for &cut in &cuts {
+                        let admits = |_s, revision: RevisionId| revision <= RevisionId::legacy(cut);
+                        assert_eq!(
+                            sorted(spilled.incident_at(node, polarity, kind.as_ref(), admits)),
+                            sorted(memory.incident_at(node, polarity, kind.as_ref(), admits)),
+                        );
+                    }
+                }
+            }
+        }
     }
 }

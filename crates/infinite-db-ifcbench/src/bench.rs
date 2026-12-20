@@ -36,6 +36,8 @@ pub struct Options {
     pub ingest_target_ms: u64,
     /// `OpenOptions::memory_budget` (`--memory-budget`).
     pub memory_budget: Option<u64>,
+    /// `OpenOptions::index_memory_bytes` (`--index-memory`, D-050-58).
+    pub index_memory: Option<u64>,
     /// Shard I/O threads; 0 = the engine's default.
     pub io_threads: usize,
     pub reverse_index: ReverseIndex,
@@ -58,6 +60,7 @@ impl Options {
             durability_window: self.durability_window_ms.map(Duration::from_millis),
             io_threads: self.io_threads,
             memory_budget: self.memory_budget,
+            index_memory_bytes: self.index_memory,
             ..OpenOptions::default()
         }
     }
@@ -216,6 +219,13 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
     db.wait_indexes()
         .map_err(|e| format!("wait_indexes: {e:?}"))?;
     let index_catch_up = t.elapsed();
+    let runs = db.inner().index_runs();
+    if runs.runs > 0 || runs.failed_spills > 0 {
+        println!(
+            "  incidence runs: {} files, {} rows on disk, {} failed spills",
+            runs.runs, runs.rows, runs.failed_spills
+        );
+    }
     let (rss_after, peak_rss) = rss();
     if opts.stream {
         // Reads and verification need the list; build it after measuring.
