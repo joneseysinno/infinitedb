@@ -84,7 +84,7 @@ impl FeedStream {
         for claim in &more {
             let seen = self.cursor.get(claim.session()).unwrap_or(RevisionId::ZERO);
             if claim.revision() > seen {
-                self.cursor.0.insert(claim.session(), claim.revision());
+                self.cursor.insert(claim.session(), claim.revision());
             }
         }
         self.pending.extend(more);

@@ -2,12 +2,12 @@
 //! The watermark is the predecessor of the lowest outstanding revision.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::hlc::{GLOBAL_SESSION, SessionId};
 use crate::ids::RevisionId;
 use crate::lock_audit::unwrap_lock;
-use crate::session::VersionVector;
 
 const MAX_FAILED_RECORDS: usize = 64;
 
@@ -54,16 +54,19 @@ impl DerivationWatermark {
         }
     }
 
-    pub(crate) fn register(&self, revision: RevisionId) {
+    /// True when `revision` was not already outstanding.
+    pub(crate) fn register(&self, revision: RevisionId) -> bool {
         let mut state = unwrap_lock(&self.state);
-        state.outstanding.insert(revision);
+        let inserted = state.outstanding.insert(revision);
         if revision > state.registered_high {
             state.registered_high = revision;
         }
+        inserted
     }
 
-    pub(crate) fn retire(&self, revision: RevisionId) {
-        unwrap_lock(&self.state).outstanding.remove(&revision);
+    /// True when `revision` was outstanding.
+    pub(crate) fn retire(&self, revision: RevisionId) -> bool {
+        unwrap_lock(&self.state).outstanding.remove(&revision)
     }
 
     pub(crate) fn record_failure(&self, revision: RevisionId, error: impl Into<String>) {
@@ -93,6 +96,10 @@ impl DerivationWatermark {
 #[derive(Debug)]
 pub(crate) struct DerivationSessionWatermark {
     sessions: Mutex<BTreeMap<u32, Arc<DerivationWatermark>>>,
+    /// Outstanding revisions across every session, kept in step with
+    /// register and retire. Backpressure reads it once per claim; summing
+    /// the sessions made that cost grow with every session ever opened.
+    outstanding: AtomicUsize,
 }
 
 impl DerivationSessionWatermark {
@@ -101,6 +108,7 @@ impl DerivationSessionWatermark {
         map.insert(GLOBAL_SESSION, Arc::new(DerivationWatermark::new(initial)));
         Self {
             sessions: Mutex::new(map),
+            outstanding: AtomicUsize::new(0),
         }
     }
 
@@ -112,11 +120,15 @@ impl DerivationSessionWatermark {
     }
 
     pub(crate) fn register(&self, session: SessionId, revision: RevisionId) {
-        self.ensure(session).register(revision);
+        if self.ensure(session).register(revision) {
+            self.outstanding.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn retire(&self, session: SessionId, revision: RevisionId) {
-        self.ensure(session).retire(revision);
+        if self.ensure(session).retire(revision) {
+            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_failure(&self, session: SessionId, revision: RevisionId, error: &str) {
@@ -132,20 +144,8 @@ impl DerivationSessionWatermark {
             .unwrap_or(RevisionId::ZERO)
     }
 
-    pub(crate) fn capture_vector(&self) -> VersionVector {
-        VersionVector(
-            unwrap_lock(&self.sessions)
-                .iter()
-                .map(|(&sid, wm)| (SessionId(sid), wm.get()))
-                .collect(),
-        )
-    }
-
     pub(crate) fn total_outstanding(&self) -> usize {
-        unwrap_lock(&self.sessions)
-            .values()
-            .map(|wm| wm.outstanding_count())
-            .sum()
+        self.outstanding.load(Ordering::Relaxed)
     }
 
     pub(crate) fn lag_for_session(&self, session: SessionId, head: RevisionId) -> u64 {
@@ -208,19 +208,6 @@ impl WatermarkRegistry {
         for sub in unwrap_lock(&self.subscribers).iter() {
             sub.watermark.record_failure(session, revision, error);
         }
-    }
-
-    pub(crate) fn min_vector(&self) -> VersionVector {
-        let mut merged = BTreeMap::new();
-        for sub in unwrap_lock(&self.subscribers).iter() {
-            for (session, rev) in sub.watermark.capture_vector().0 {
-                merged
-                    .entry(session)
-                    .and_modify(|current: &mut RevisionId| *current = (*current).min(rev))
-                    .or_insert(rev);
-            }
-        }
-        VersionVector(merged)
     }
 
     pub(crate) fn lag_for_session(&self, session: SessionId, head: RevisionId) -> u64 {

@@ -169,6 +169,11 @@ impl RevisionWatermark {
     pub fn stable_revision(&self) -> RevisionId {
         compute_stable(&unwrap_lock(&self.state))
     }
+
+    /// True while any allocated revision is neither retired nor failed.
+    pub fn has_outstanding(&self) -> bool {
+        !unwrap_lock(&self.state).outstanding.is_empty()
+    }
 }
 
 #[cfg(test)]

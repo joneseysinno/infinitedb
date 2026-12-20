@@ -93,33 +93,246 @@ impl PendingIntentState {
 }
 
 /// One stable ceiling per admitted session.
+///
+/// A session that has finished (closed, nothing outstanding, nothing
+/// pending) is *folded*: it leaves the map, and every session id below
+/// `folded_below` that the map does not name is admitted in full. A vector
+/// then names only the sessions open when it was captured, so capturing,
+/// storing and comparing vectors costs the open sessions, not every session
+/// the database has ever had (D-050-45). `folded_ceiling` is the highest
+/// revision among the folded sessions, so [`Self::fetch_ceiling`] still sees
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VersionVector(pub BTreeMap<SessionId, RevisionId>);
+pub struct VersionVector {
+    sessions: BTreeMap<SessionId, RevisionId>,
+    folded_below: u32,
+    folded_ceiling: RevisionId,
+}
+
+/// Set in a vector's count word when the folded fields follow it.
+const FOLDED_FLAG: u32 = 0x8000_0000;
 
 impl VersionVector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A vector of exactly these sessions, with nothing folded.
+    pub fn from_sessions(sessions: BTreeMap<SessionId, RevisionId>) -> Self {
+        Self {
+            sessions,
+            ..Self::default()
+        }
+    }
+
+    /// Every session id below `below` that this vector does not name is
+    /// admitted in full; `ceiling` is the highest revision among them.
+    pub fn with_folded(mut self, below: u32, ceiling: RevisionId) -> Self {
+        self.folded_below = below;
+        self.folded_ceiling = ceiling;
+        self
+    }
+
+    pub fn folded_below(&self) -> u32 {
+        self.folded_below
+    }
+
+    pub fn folded_ceiling(&self) -> RevisionId {
+        self.folded_ceiling
+    }
+
+    /// True when `session` is folded here: admitted in full.
+    pub fn is_folded(&self, session: SessionId) -> bool {
+        session.0 != GLOBAL_SESSION
+            && session.0 < self.folded_below
+            && !self.sessions.contains_key(&session)
+    }
+
+    /// The lowest ceiling of a named session, or the folded ceiling when no
+    /// session is named.
     pub fn scalar_meet(&self) -> RevisionId {
-        self.0.values().min().copied().unwrap_or(RevisionId::ZERO)
+        self.sessions
+            .values()
+            .min()
+            .copied()
+            .unwrap_or(self.folded_ceiling)
     }
 
     pub fn fetch_ceiling(&self) -> RevisionId {
-        self.0.values().max().copied().unwrap_or(RevisionId::ZERO)
+        self.sessions
+            .values()
+            .max()
+            .copied()
+            .unwrap_or(RevisionId::ZERO)
+            .max(self.folded_ceiling)
     }
 
+    /// The ceiling for `session`: its entry, [`RevisionId::MAX`] when it is
+    /// folded, or `None` when this vector admits none of it.
     pub fn get(&self, session: SessionId) -> Option<RevisionId> {
-        self.0.get(&session).copied()
+        match self.sessions.get(&session) {
+            Some(revision) => Some(*revision),
+            None if self.is_folded(session) => Some(RevisionId::MAX),
+            None => None,
+        }
     }
 
+    /// True when this vector admits `revision` of `session`.
+    pub fn admits(&self, session: SessionId, revision: RevisionId) -> bool {
+        self.get(session).is_some_and(|ceiling| revision <= ceiling)
+    }
+
+    /// The named sessions. Folded sessions are not listed.
     pub fn iter(&self) -> impl Iterator<Item = (&SessionId, &RevisionId)> {
-        self.0.iter()
+        self.sessions.iter()
+    }
+
+    pub fn sessions(&self) -> &BTreeMap<SessionId, RevisionId> {
+        &self.sessions
+    }
+
+    /// Number of named sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.folded_below == 0
+    }
+
+    /// Set `session`'s ceiling.
+    pub fn insert(&mut self, session: SessionId, revision: RevisionId) {
+        self.sessions.insert(session, revision);
+    }
+
+    /// Drop `session`'s entry. A folded session stays folded.
+    pub fn remove(&mut self, session: SessionId) -> Option<RevisionId> {
+        self.sessions.remove(&session)
+    }
+
+    /// Raise `session`'s ceiling to at least `revision`. A folded session
+    /// is already admitted in full and stays folded.
+    pub fn raise(&mut self, session: SessionId, revision: RevisionId) {
+        if self.is_folded(session) {
+            return;
+        }
+        let entry = self.sessions.entry(session).or_insert(revision);
+        if revision > *entry {
+            *entry = revision;
+        }
+    }
+
+    /// This vector with its folded part spelled out against `present`: each
+    /// folded session in `present` gets a named entry at its highest
+    /// revision there, and nothing stays folded. A retention floor keeps
+    /// this form, so a cut can be checked against each session it pruned.
+    pub fn materialize(
+        &self,
+        present: impl IntoIterator<Item = (SessionId, RevisionId)>,
+    ) -> VersionVector {
+        let mut out = VersionVector::from_sessions(self.sessions.clone());
+        for (session, revision) in present {
+            if self.is_folded(session) {
+                let entry = out.sessions.entry(session).or_insert(revision);
+                if revision > *entry {
+                    *entry = revision;
+                }
+            }
+        }
+        out
+    }
+
+    /// Append the vector's bytes. A vector with nothing folded writes the
+    /// original layout (count, then session and packed stamp per entry), so
+    /// those bytes are unchanged. A folded vector sets the count's high bit
+    /// and writes `folded_below` and `folded_ceiling` after it.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = u32::try_from(self.sessions.len()).expect("fewer than 2^31 open sessions");
+        assert!(count & FOLDED_FLAG == 0, "fewer than 2^31 open sessions");
+        if self.folded_below == 0 && self.folded_ceiling == RevisionId::ZERO {
+            out.extend_from_slice(&count.to_le_bytes());
+        } else {
+            out.extend_from_slice(&(count | FOLDED_FLAG).to_le_bytes());
+            out.extend_from_slice(&self.folded_below.to_le_bytes());
+            out.extend_from_slice(&self.folded_ceiling.stamp().pack().to_le_bytes());
+        }
+        for (session, revision) in &self.sessions {
+            out.extend_from_slice(&session.0.to_le_bytes());
+            out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Read a vector written by [`Self::encode_into`] at `*at`, and move
+    /// `*at` past it. Every length is checked against the bytes left.
+    pub fn decode_from(bytes: &[u8], at: &mut usize) -> Result<Self, String> {
+        fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], String> {
+            let end = at
+                .checked_add(n)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| "truncated version vector".to_string())?;
+            let slice = &bytes[*at..end];
+            *at = end;
+            Ok(slice)
+        }
+        let word = u32::from_le_bytes(take(bytes, at, 4)?.try_into().expect("4 bytes"));
+        let mut vector = Self::default();
+        if word & FOLDED_FLAG != 0 {
+            vector.folded_below = u32::from_le_bytes(take(bytes, at, 4)?.try_into().expect("4"));
+            let packed = u128::from_le_bytes(take(bytes, at, 16)?.try_into().expect("16"));
+            vector.folded_ceiling = RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(packed));
+        }
+        let count = (word & !FOLDED_FLAG) as usize;
+        if count > (bytes.len() - *at) / 20 {
+            return Err("version vector count past its bytes".into());
+        }
+        for _ in 0..count {
+            let session = u32::from_le_bytes(take(bytes, at, 4)?.try_into().expect("4"));
+            let packed = u128::from_le_bytes(take(bytes, at, 16)?.try_into().expect("16"));
+            vector.sessions.insert(
+                SessionId(session),
+                RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(packed)),
+            );
+        }
+        Ok(vector)
     }
 }
 
 /// Per-session outstanding and stable tracking.
+///
+/// Only open sessions keep a watermark. A finished session is folded
+/// (D-050-45): its watermark is dropped, and every captured vector admits it
+/// in full through `folded_below`. So the per-commit work here, and the
+/// memory, follow the open sessions rather than every session ever opened.
 pub struct SessionWatermarks {
-    sessions: RwLock<BTreeMap<u32, Arc<RevisionWatermark>>>,
+    registry: RwLock<Registry>,
     counters: Mutex<PersistedCounters>,
     counters_root: PathBuf,
 }
+
+/// Open sessions and the folded boundary, under one lock so a captured
+/// vector never sees a minted session as folded.
+struct Registry {
+    sessions: BTreeMap<u32, Arc<RevisionWatermark>>,
+    /// Every non-global id below this was minted. One the map does not name
+    /// has finished and is folded.
+    folded_below: u32,
+    /// Highest revision among folded sessions.
+    folded_ceiling: RevisionId,
+    /// Failures kept from folded sessions, newest last.
+    folded_failures: std::collections::VecDeque<FailedRevision>,
+    /// Closed sessions that still had a revision outstanding when they
+    /// closed. They fold on a later sweep.
+    closing: std::collections::BTreeSet<u32>,
+}
+
+/// Failures kept from sessions that have folded.
+const MAX_FOLDED_FAILURES: usize = 64;
 
 impl SessionWatermarks {
     pub fn open(root: &Path) -> std::io::Result<Arc<Self>> {
@@ -127,13 +340,19 @@ impl SessionWatermarks {
         if counters.next_session == 0 {
             counters.next_session = 1;
         }
-        let mut map = BTreeMap::new();
-        map.insert(
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
             GLOBAL_SESSION,
             Arc::new(RevisionWatermark::new(counters.revision)),
         );
         Ok(Arc::new(Self {
-            sessions: RwLock::new(map),
+            registry: RwLock::new(Registry {
+                sessions,
+                folded_below: counters.next_session,
+                folded_ceiling: RevisionId::ZERO,
+                folded_failures: std::collections::VecDeque::new(),
+                closing: std::collections::BTreeSet::new(),
+            }),
             counters: Mutex::new(counters),
             counters_root: root.to_path_buf(),
         }))
@@ -143,11 +362,23 @@ impl SessionWatermarks {
         *unwrap_lock(&self.counters)
     }
 
+    /// The watermark of an open session, or of session 0. A session that
+    /// is not open gets a detached watermark: retiring into it does nothing,
+    /// and nothing reads it back.
     fn ensure(&self, session: SessionId) -> Arc<RevisionWatermark> {
-        if let Some(wm) = unwrap_read(&self.sessions).get(&session.0).cloned() {
+        if let Some(wm) = unwrap_read(&self.registry)
+            .sessions
+            .get(&session.0)
+            .cloned()
+        {
             return wm;
         }
-        unwrap_write(&self.sessions)
+        let mut registry = unwrap_write(&self.registry);
+        if session.0 != GLOBAL_SESSION && session.0 < registry.folded_below {
+            return Arc::new(RevisionWatermark::new(0));
+        }
+        registry
+            .sessions
             .entry(session.0)
             .or_insert_with(|| Arc::new(RevisionWatermark::new(0)))
             .clone()
@@ -175,8 +406,9 @@ impl SessionWatermarks {
     }
 
     pub fn failed_revisions(&self) -> Vec<FailedRevision> {
-        let mut out = Vec::new();
-        for wm in unwrap_read(&self.sessions).values() {
+        let registry = unwrap_read(&self.registry);
+        let mut out: Vec<FailedRevision> = registry.folded_failures.iter().cloned().collect();
+        for wm in registry.sessions.values() {
             out.extend(wm.failed_revisions());
         }
         out.sort_by_key(|failed| failed.revision);
@@ -184,38 +416,132 @@ impl SessionWatermarks {
     }
 
     pub fn head_revision(&self) -> RevisionId {
-        unwrap_read(&self.sessions)
+        let registry = unwrap_read(&self.registry);
+        registry
+            .sessions
             .values()
             .map(|wm| wm.allocated())
             .max()
             .unwrap_or(RevisionId::ZERO)
+            .max(registry.folded_ceiling)
     }
 
+    /// The lowest stable revision of an open session. Folded sessions are
+    /// stable through all of their revisions.
     pub fn stable_revision(&self) -> RevisionId {
-        unwrap_read(&self.sessions)
+        unwrap_read(&self.registry)
+            .sessions
             .values()
             .map(|wm| wm.stable_revision())
             .min()
             .unwrap_or(RevisionId::ZERO)
     }
 
+    /// `session`'s stable revision; [`RevisionId::MAX`] once it has folded.
     pub fn stable_for(&self, session: SessionId) -> RevisionId {
+        {
+            let registry = unwrap_read(&self.registry);
+            if let Some(wm) = registry.sessions.get(&session.0) {
+                return wm.stable_revision();
+            }
+            if session.0 != GLOBAL_SESSION && session.0 < registry.folded_below {
+                return RevisionId::MAX;
+            }
+        }
         self.watermark_for(session).stable_revision()
     }
 
+    /// The open sessions' stable revisions plus the folded boundary. Costs
+    /// the open sessions.
     pub fn capture_version_vector(&self) -> VersionVector {
-        let map = unwrap_read(&self.sessions);
-        VersionVector(
-            map.iter()
+        let registry = unwrap_read(&self.registry);
+        VersionVector::from_sessions(
+            registry
+                .sessions
+                .iter()
                 .map(|(&sid, wm)| (SessionId(sid), wm.stable_revision()))
                 .collect(),
         )
+        .with_folded(registry.folded_below, registry.folded_ceiling)
     }
 
-    /// Mint a session id and persist the next counter before returning.
+    /// Number of sessions with a live watermark, session 0 included.
+    pub fn open_sessions(&self) -> usize {
+        unwrap_read(&self.registry).sessions.len()
+    }
+
+    /// Fold `session` if it has nothing outstanding. Called when its last
+    /// handle finishes with every revision published or failed. Returns
+    /// whether it folded.
+    pub fn fold(&self, session: SessionId) -> bool {
+        if session.0 == GLOBAL_SESSION {
+            return false;
+        }
+        let mut registry = unwrap_write(&self.registry);
+        Self::fold_locked(&mut registry, session.0)
+    }
+
+    /// Fold `session` under the registry lock, or queue it in `closing`
+    /// while a revision is still outstanding.
+    fn fold_locked(registry: &mut Registry, session: u32) -> bool {
+        let Some(wm) = registry.sessions.get(&session).cloned() else {
+            registry.closing.remove(&session);
+            return false;
+        };
+        if wm.has_outstanding() {
+            registry.closing.insert(session);
+            return false;
+        }
+        registry.closing.remove(&session);
+        registry.sessions.remove(&session);
+        let stable = wm.stable_revision();
+        if stable > registry.folded_ceiling {
+            registry.folded_ceiling = stable;
+        }
+        for failed in wm.take_failed() {
+            if registry.folded_failures.len() >= MAX_FOLDED_FAILURES {
+                registry.folded_failures.pop_front();
+            }
+            registry.folded_failures.push_back(failed);
+        }
+        true
+    }
+
+    /// Fold every closed session whose last revision has since been retired.
+    /// Cheap when nothing is waiting: `closing` is usually empty.
+    pub fn sweep_closing(&self) {
+        if unwrap_read(&self.registry).closing.is_empty() {
+            return;
+        }
+        let mut registry = unwrap_write(&self.registry);
+        let waiting: Vec<u32> = registry.closing.iter().copied().collect();
+        for session in waiting {
+            Self::fold_locked(&mut registry, session);
+        }
+    }
+
+    /// After recovery: every session found on disk is finished. Fold them
+    /// all below the mint cursor, with `ceiling` the highest revision seen.
+    pub fn fold_recovered(&self, ceiling: RevisionId) {
+        let next = unwrap_lock(&self.counters).next_session;
+        let mut registry = unwrap_write(&self.registry);
+        registry
+            .sessions
+            .retain(|&sid, _| sid == GLOBAL_SESSION || sid >= next);
+        registry.closing.clear();
+        registry.folded_below = registry.folded_below.max(next);
+        if ceiling > registry.folded_ceiling {
+            registry.folded_ceiling = ceiling;
+        }
+    }
+
+    /// Mint a session id, open its watermark, and persist the next counter
+    /// before returning.
     ///
     /// The counter mutex is held only here. Claim append does not take it.
-    pub fn mint_session_id(&self) -> std::io::Result<SessionId> {
+    /// The watermark is inserted before the folded boundary moves past the
+    /// id, so no captured vector treats the new session as folded.
+    pub fn mint_session(&self) -> std::io::Result<(SessionId, Arc<RevisionWatermark>)> {
         let mut counters = unwrap_lock(&self.counters);
         let id = loop {
             let id = counters.next_session;
@@ -228,9 +554,24 @@ impl SessionWatermarks {
             }
         };
         persisted_counters::save_counters(&self.counters_root, &counters)?;
+        let watermark = Arc::new(RevisionWatermark::new(0));
+        let mut registry = unwrap_write(&self.registry);
+        let waiting: Vec<u32> = registry.closing.iter().copied().collect();
+        for session in waiting {
+            Self::fold_locked(&mut registry, session);
+        }
+        registry.sessions.insert(id, Arc::clone(&watermark));
+        if counters.next_session > registry.folded_below {
+            registry.folded_below = counters.next_session;
+        }
+        drop(registry);
         drop(counters);
-        self.ensure(SessionId(id));
-        Ok(SessionId(id))
+        Ok((SessionId(id), watermark))
+    }
+
+    /// [`Self::mint_session`] without the watermark.
+    pub fn mint_session_id(&self) -> std::io::Result<SessionId> {
+        Ok(self.mint_session()?.0)
     }
 
     pub fn note_legacy_revision(&self, rev: RevisionId) -> std::io::Result<()> {
@@ -258,6 +599,8 @@ impl SessionWatermarks {
 struct SessionInner {
     id: SessionId,
     watermark: Arc<RevisionWatermark>,
+    /// To fold this session once it finishes (D-050-45).
+    watermarks: Arc<SessionWatermarks>,
     clock: Option<Mutex<HlcClock>>,
     writer: Arc<Mutex<Option<SessionWalWriter>>>,
     retirement: Arc<Mutex<SessionWalRetirement>>,
@@ -306,6 +649,9 @@ impl SessionInner {
         if self.has_pending() {
             self.drop_writer();
             self.store.mark_idle(self.id);
+            // Pending revisions stay outstanding, so this only queues the
+            // fold; it happens if they are ever retired.
+            self.watermarks.fold(self.id);
             return Ok(());
         }
         let wal = self
@@ -314,9 +660,13 @@ impl SessionInner {
             .join("sessions")
             .join(format!("{}.wal", self.id.0));
         if wal.exists() && wal.metadata().map(|meta| meta.len()).unwrap_or(0) > HEADER_LEN {
-            // A checkpointed intent that did not finish publishing stays for recovery.
+            // A checkpointed intent that did not finish publishing stays for
+            // recovery. The log file staying does not stop the fold: once no
+            // revision is outstanding, nothing more of this session can be
+            // admitted in this process, and reopen folds it again.
             self.drop_writer();
             self.store.mark_idle(self.id);
+            self.watermarks.fold(self.id);
             return Ok(());
         }
         self.drop_writer();
@@ -331,6 +681,9 @@ impl SessionInner {
             }
         }
         self.finished.store(true, Ordering::SeqCst);
+        // Every revision is published or failed and the log is retired:
+        // nothing more can be admitted for this session, so it folds.
+        self.watermarks.fold(self.id);
         Ok(())
     }
 }
@@ -345,15 +698,16 @@ pub struct WriteSession {
 
 impl WriteSession {
     pub fn open(
-        watermarks: &SessionWatermarks,
+        watermarks: &Arc<SessionWatermarks>,
         store: Arc<SessionWalStore>,
     ) -> std::io::Result<Self> {
-        let id = watermarks.mint_session_id()?;
+        let (id, watermark) = watermarks.mint_session()?;
         let writer = SessionWalWriter::open(store.root(), id)?;
         store.mark_live(id);
         let inner = Arc::new(SessionInner {
             id,
-            watermark: watermarks.watermark_for(id),
+            watermark,
+            watermarks: Arc::clone(watermarks),
             clock: Some(Mutex::new(HlcClock::new(id))),
             writer: Arc::new(Mutex::new(Some(writer))),
             retirement: store.retirement_handle(id),
@@ -600,5 +954,52 @@ impl Drop for WriteSession {
         if self.inner.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _ = self.inner.finish_idle();
         }
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_closed_with_a_revision_outstanding_folds_once_it_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        let watermarks = SessionWatermarks::open(dir.path()).unwrap();
+        let (session, watermark) = watermarks.mint_session().unwrap();
+        let rev = RevisionId::legacy(5);
+        watermark.register_outstanding(rev);
+        assert!(
+            !watermarks.fold(session),
+            "outstanding revisions block the fold"
+        );
+        assert!(!watermarks.capture_version_vector().is_folded(session));
+        watermark.retire_failed(rev, "test");
+        watermarks.sweep_closing();
+        let vector = watermarks.capture_version_vector();
+        assert!(vector.is_folded(session));
+        assert_eq!(watermarks.stable_for(session), RevisionId::MAX);
+        assert!(
+            watermarks
+                .failed_revisions()
+                .iter()
+                .any(|failed| failed.revision == rev),
+            "a folded session's failures are kept"
+        );
+    }
+
+    #[test]
+    fn a_minted_session_is_named_in_every_vector_until_it_folds() {
+        let dir = tempfile::tempdir().unwrap();
+        let watermarks = SessionWatermarks::open(dir.path()).unwrap();
+        let (a, _) = watermarks.mint_session().unwrap();
+        let (b, _) = watermarks.mint_session().unwrap();
+        let vector = watermarks.capture_version_vector();
+        assert!(vector.get(a).is_some() && !vector.is_folded(a));
+        assert!(vector.get(b).is_some() && !vector.is_folded(b));
+        assert!(watermarks.fold(a));
+        let vector = watermarks.capture_version_vector();
+        assert!(vector.is_folded(a));
+        assert!(!vector.is_folded(b));
+        assert_eq!(vector.len(), 2, "global and b");
     }
 }

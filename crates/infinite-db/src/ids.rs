@@ -72,8 +72,22 @@ impl FromStr for NodeId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RevisionId(HlcStamp);
 
+impl Default for RevisionId {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 impl RevisionId {
     pub const ZERO: Self = Self(HlcStamp::ZERO);
+    /// Above every revision a clock can mint. A folded session's ceiling in
+    /// a [`crate::session::VersionVector`]: every revision of it is admitted.
+    pub const MAX: Self = Self(HlcStamp {
+        physical_ms: 0x0000_FFFF_FFFF_FFFF,
+        logical: u16::MAX,
+        session: u32::MAX,
+        sequence: u32::MAX,
+    });
 
     pub const fn legacy(sequence: u64) -> Self {
         Self(HlcStamp::legacy(sequence))

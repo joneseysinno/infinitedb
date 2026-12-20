@@ -8,8 +8,7 @@ use std::path::Path;
 
 use crate::claim::Claim;
 use crate::feed::{FeedError, FeedStream};
-use crate::hlc::SessionId;
-use crate::ids::{NodeId, RevisionId};
+use crate::ids::NodeId;
 use crate::kind::{Directionality, Polarity};
 use crate::sealed_cut::SealedCut;
 use crate::session::VersionVector;
@@ -90,12 +89,7 @@ impl FeedConsumer {
     }
 
     pub fn save_cursor(&self, path: &Path) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(self.cursor.0.len() as u32).to_le_bytes());
-        for (session, revision) in &self.cursor.0 {
-            bytes.extend_from_slice(&session.0.to_le_bytes());
-            bytes.extend_from_slice(&revision.stamp().pack().to_le_bytes());
-        }
+        let bytes = self.cursor.encode();
         crate::fsio::write_atomic(path, &bytes)
     }
 
@@ -104,22 +98,9 @@ impl FeedConsumer {
         if bytes.len() < 4 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short cursor"));
         }
-        let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let mut at = 4;
-        let mut cursor = VersionVector::default();
-        for _ in 0..count {
-            if bytes.len() < at + 4 + 16 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "short cursor"));
-            }
-            let session = SessionId(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
-            at += 4;
-            let packed = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
-            at += 16;
-            cursor.0.insert(
-                session,
-                RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(packed)),
-            );
-        }
+        let mut at = 0;
+        let cursor = VersionVector::decode_from(&bytes, &mut at)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "short cursor"))?;
         Ok(Self { cursor })
     }
 

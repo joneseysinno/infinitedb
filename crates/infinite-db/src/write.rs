@@ -157,7 +157,7 @@ impl Database {
             commit_stage_hook: Mutex::new(None),
         };
         db.rebuild_indexes()?;
-        if !floor.0.is_empty() {
+        if !floor.is_empty() {
             db.set_feed_floor(floor)?;
         }
         Ok(db)
@@ -640,6 +640,7 @@ impl Database {
             return Ok(());
         }
         let _gate = unwrap_write(&self.commit_gate);
+        self.watermarks.sweep_closing();
         if self.fail_checkpoint.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -705,9 +706,9 @@ impl Database {
         let mut vector = records
             .last()
             .map(|record| record.vector.clone())
-            .unwrap_or_else(|| crate::session::VersionVector(BTreeMap::new()));
+            .unwrap_or_default();
         for (session, checkpoint) in missing {
-            vector.0.insert(session, checkpoint.last_revision);
+            vector.insert(session, checkpoint.last_revision);
             records.push(CommitRecord {
                 session,
                 first: checkpoint.first_revision,

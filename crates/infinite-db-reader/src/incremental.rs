@@ -98,7 +98,7 @@ impl IncrementalGraph {
                 .get(claim.session())
                 .unwrap_or(infinite_db::RevisionId::ZERO);
             if claim.revision() > seen {
-                self.cursor.0.insert(claim.session(), claim.revision());
+                self.cursor.insert(claim.session(), claim.revision());
             }
             let replaces = self
                 .by_id
@@ -239,13 +239,7 @@ unsafe extern "system" {
 }
 
 pub(crate) fn encode_cursor(cursor: &VersionVector) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(cursor.0.len() as u32).to_le_bytes());
-    for (session, revision) in &cursor.0 {
-        bytes.extend_from_slice(&session.0.to_le_bytes());
-        bytes.extend_from_slice(&revision.stamp().pack().to_le_bytes());
-    }
-    bytes
+    cursor.encode()
 }
 
 pub(crate) fn encode_lattice<'a>(claims: impl Iterator<Item = &'a Claim>) -> Vec<u8> {
@@ -299,25 +293,9 @@ pub(crate) fn decode_combined_magic(
 }
 
 fn decode_cursor(bytes: &[u8]) -> Result<VersionVector, ReaderError> {
-    if bytes.len() < 4 {
-        return Err(ReaderError::BadEncoding("truncated cursor".into()));
-    }
-    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    let mut at = 4;
-    let mut cursor = VersionVector::default();
-    for _ in 0..count {
-        if bytes.len() < at + 20 {
-            return Err(ReaderError::BadEncoding("truncated cursor".into()));
-        }
-        let session = SessionId(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
-        at += 4;
-        let packed = u128::from_le_bytes(bytes[at..at + 16].try_into().unwrap());
-        at += 16;
-        cursor.0.insert(
-            session,
-            RevisionId::from_stamp(infinite_db::hlc::HlcStamp::unpack(packed)),
-        );
-    }
+    let mut at = 0;
+    let cursor = VersionVector::decode_from(bytes, &mut at)
+        .map_err(|_| ReaderError::BadEncoding("truncated cursor".into()))?;
     if at != bytes.len() {
         return Err(ReaderError::BadEncoding("truncated cursor".into()));
     }
@@ -336,14 +314,17 @@ fn rewind_cursor(cursor: &VersionVector, claims: &[Claim]) -> VersionVector {
             })
             .or_insert(claim.revision());
     }
-    let mut out = cursor.clone();
-    for (session, revision) in &cursor.0 {
+    // A folded session is spelled out against the lattice first, so one the
+    // lattice never stored is pulled again rather than skipped.
+    let named = cursor.materialize(high.iter().map(|(session, revision)| (*session, *revision)));
+    let mut out = named.clone();
+    for (session, revision) in named.iter() {
         let have = high.get(session).copied().unwrap_or(RevisionId::ZERO);
         if *revision > have {
             if have == RevisionId::ZERO {
-                out.0.remove(session);
+                out.remove(*session);
             } else {
-                out.0.insert(*session, have);
+                out.insert(*session, have);
             }
         }
     }

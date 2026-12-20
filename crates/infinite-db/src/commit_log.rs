@@ -8,13 +8,20 @@
 //! Embedded commits append without fsync; a checkpoint fsyncs the file, and
 //! recovery rebuilds a lagging log from session WALs (D-050-23).
 //!
-//! v2 records are `len: u32`, body, `blake3[..8]`. The reader still accepts
-//! v1 (`IDB_CMT2`) files and open converts them to v2.
+//! v2 and v3 records are `len: u32`, body, `blake3[..8]`. The reader still
+//! accepts v1 (`IDB_CMT2`) and v2 (`IDB_CMT3`) files, and open converts them
+//! to v3 (`IDB_CMT4`).
+//!
+//! v3 adds folded sessions (D-050-45): a delta entry whose revision is
+//! [`RevisionId::MAX`] removes that session, because it folded. A body may
+//! end with `folded_below: u32` and `folded_ceiling` when those moved since
+//! the previous record; a body without them leaves them unchanged. The new
+//! magic keeps a build from before folding from misreading a removal as a
+//! ceiling of `MAX`: it refuses the file instead.
 //!
 //! One I/O thread owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +35,7 @@ use crate::session::VersionVector;
 
 const MAGIC_V1: &[u8; 8] = b"IDB_CMT2";
 const MAGIC_V2: &[u8; 8] = b"IDB_CMT3";
+const MAGIC_V3: &[u8; 8] = b"IDB_CMT4";
 
 /// `sync_all` calls on the commit log. Test-only.
 #[doc(hidden)]
@@ -50,6 +58,8 @@ struct Stored {
     first: RevisionId,
     last: RevisionId,
     delta: Vec<(SessionId, RevisionId)>,
+    /// New `(folded_below, folded_ceiling)`, when they moved.
+    folded: Option<(u32, RevisionId)>,
 }
 
 enum Cmd {
@@ -145,19 +155,14 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
         match cmd {
             Cmd::Shutdown => break,
             Cmd::Append(record, sync, done) => {
-                let delta = delta_from(&current, &record.vector);
+                let stored = stored_after(&current, &record);
                 let result = match file.as_mut() {
-                    Some(file) => append_record(file, &record, &delta, sync),
+                    Some(file) => append_record(file, &stored, sync),
                     None => Err(broken()),
                 };
                 if result.is_ok() {
-                    apply_delta(&mut current, &delta);
-                    records.push(Stored {
-                        session: record.session,
-                        first: record.first,
-                        last: record.last,
-                        delta,
-                    });
+                    apply_stored(&mut current, &stored);
+                    records.push(stored);
                 }
                 let _ = done.send(result);
             }
@@ -215,7 +220,7 @@ fn open_log(path: &Path) -> io::Result<File> {
         .read(true)
         .open(path)?;
     if file.metadata()?.len() == 0 {
-        file.write_all(MAGIC_V2)?;
+        file.write_all(MAGIC_V3)?;
         file.sync_all()?;
         crate::fsio::sync_parent(path)?;
     }
@@ -273,15 +278,17 @@ pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<C
     Ok(records_to_public(&stored))
 }
 
-/// If `commits.bin` is a v1 file, rewrite it as v2. Returns true when a
-/// conversion ran, so the caller can ignore a stale checkpoint length.
-pub fn convert_v1_if_needed(root: &Path) -> io::Result<bool> {
+/// If `commits.bin` is a v1 or v2 file, rewrite it as v3. Returns true when
+/// a conversion ran, so the caller can ignore a stale checkpoint length.
+pub fn convert_old_if_needed(root: &Path) -> io::Result<bool> {
     let path = root.join("meta").join("commits.bin");
     if !path.exists() {
         return Ok(false);
     }
     let bytes = fs::read(&path)?;
-    if bytes.len() >= MAGIC_V1.len() && &bytes[..MAGIC_V1.len()] == MAGIC_V1 {
+    let old = bytes.len() >= MAGIC_V1.len()
+        && (&bytes[..MAGIC_V1.len()] == MAGIC_V1 || &bytes[..MAGIC_V2.len()] == MAGIC_V2);
+    if old {
         let records = load(root)?;
         rewrite(root, &records)?;
         return Ok(true);
@@ -289,38 +296,36 @@ pub fn convert_v1_if_needed(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Every record with its full vector, replaying the deltas once.
 fn records_to_public(records: &[Stored]) -> Vec<CommitRecord> {
-    (0..records.len())
-        .map(|index| {
-            let record = &records[index];
+    let mut current = VersionVector::default();
+    records
+        .iter()
+        .map(|record| {
+            apply_stored(&mut current, record);
             CommitRecord {
                 session: record.session,
                 first: record.first,
                 last: record.last,
-                vector: VersionVector(replay(records, index + 1)),
+                vector: current.clone(),
             }
         })
         .collect()
 }
 
 fn stored_from_records(records: &[CommitRecord]) -> Vec<Stored> {
-    let mut current = BTreeMap::new();
+    let mut current = VersionVector::default();
     let mut stored = Vec::with_capacity(records.len());
     for record in records {
-        let delta = delta_from(&current, &record.vector);
-        apply_delta(&mut current, &delta);
-        stored.push(Stored {
-            session: record.session,
-            first: record.first,
-            last: record.last,
-            delta,
-        });
+        let next = stored_after(&current, record);
+        apply_stored(&mut current, &next);
+        stored.push(next);
     }
     stored
 }
 
 fn encode_v2(records: &[CommitRecord]) -> Vec<u8> {
-    let mut bytes = Vec::from(MAGIC_V2.as_slice());
+    let mut bytes = Vec::from(MAGIC_V3.as_slice());
     let stored = stored_from_records(records);
     for record in &stored {
         write_record_v2(&mut bytes, record);
@@ -341,53 +346,69 @@ fn find_record(
         session: stored.session,
         first: stored.first,
         last: stored.last,
-        vector: VersionVector(replay(records, index + 1)),
+        vector: replay(records, index + 1),
     })
 }
 
-fn replay(records: &[Stored], through: usize) -> BTreeMap<SessionId, RevisionId> {
-    let mut current = BTreeMap::new();
+fn replay(records: &[Stored], through: usize) -> VersionVector {
+    let mut current = VersionVector::default();
     for record in records.iter().take(through) {
-        apply_delta(&mut current, &record.delta);
+        apply_stored(&mut current, record);
     }
     current
 }
 
-fn apply_delta(current: &mut BTreeMap<SessionId, RevisionId>, delta: &[(SessionId, RevisionId)]) {
-    for (session, revision) in delta {
-        current.insert(*session, *revision);
+/// Apply one record's delta: set each named ceiling, drop each session
+/// marked folded, and move the folded boundary when the record says so.
+fn apply_stored(current: &mut VersionVector, record: &Stored) {
+    let mut sessions = current.sessions().clone();
+    for (session, revision) in &record.delta {
+        if *revision == RevisionId::MAX {
+            sessions.remove(session);
+        } else {
+            sessions.insert(*session, *revision);
+        }
+    }
+    let (below, ceiling) = record
+        .folded
+        .unwrap_or((current.folded_below(), current.folded_ceiling()));
+    *current = VersionVector::from_sessions(sessions).with_folded(below, ceiling);
+}
+
+/// The stored form of `record` after `previous`: the ceilings that moved,
+/// the sessions that folded (as [`RevisionId::MAX`]), and the folded
+/// boundary if it moved. Costs the open sessions of both vectors.
+fn stored_after(previous: &VersionVector, record: &CommitRecord) -> Stored {
+    let next = &record.vector;
+    let mut delta: Vec<(SessionId, RevisionId)> = next
+        .iter()
+        .filter(|(session, revision)| previous.sessions().get(*session) != Some(*revision))
+        .map(|(session, revision)| (*session, *revision))
+        .collect();
+    delta.extend(
+        previous
+            .iter()
+            .filter(|(session, _)| !next.sessions().contains_key(*session))
+            .map(|(session, _)| (*session, RevisionId::MAX)),
+    );
+    let folded = (next.folded_below() != previous.folded_below()
+        || next.folded_ceiling() != previous.folded_ceiling())
+    .then(|| (next.folded_below(), next.folded_ceiling()));
+    Stored {
+        session: record.session,
+        first: record.first,
+        last: record.last,
+        delta,
+        folded,
     }
 }
 
-fn delta_from(
-    previous: &BTreeMap<SessionId, RevisionId>,
-    next: &VersionVector,
-) -> Vec<(SessionId, RevisionId)> {
-    next.iter()
-        .filter(|(session, revision)| previous.get(*session) != Some(*revision))
-        .map(|(session, revision)| (*session, *revision))
-        .collect()
-}
-
-fn append_record(
-    file: &mut File,
-    record: &CommitRecord,
-    delta: &[(SessionId, RevisionId)],
-    sync: bool,
-) -> io::Result<()> {
+fn append_record(file: &mut File, record: &Stored, sync: bool) -> io::Result<()> {
     let mut bytes = Vec::new();
     if file.metadata()?.len() == 0 {
-        bytes.extend_from_slice(MAGIC_V2);
+        bytes.extend_from_slice(MAGIC_V3);
     }
-    write_record_v2(
-        &mut bytes,
-        &Stored {
-            session: record.session,
-            first: record.first,
-            last: record.last,
-            delta: delta.to_vec(),
-        },
-    );
+    write_record_v2(&mut bytes, record);
     file.write_all(&bytes)?;
     if sync {
         note_commit_fsync();
@@ -405,8 +426,11 @@ fn read_records(path: &Path, synced_len: Option<u64>) -> io::Result<Vec<Stored>>
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
+    if bytes.len() >= MAGIC_V3.len() && &bytes[..MAGIC_V3.len()] == MAGIC_V3 {
+        return read_records_framed(&bytes, synced_len, true);
+    }
     if bytes.len() >= MAGIC_V2.len() && &bytes[..MAGIC_V2.len()] == MAGIC_V2 {
-        return read_records_v2(&bytes, synced_len);
+        return read_records_framed(&bytes, synced_len, false);
     }
     if bytes.len() >= MAGIC_V1.len() && &bytes[..MAGIC_V1.len()] == MAGIC_V1 {
         return read_records_v1(&bytes);
@@ -424,7 +448,7 @@ fn read_records_v1(bytes: &[u8]) -> io::Result<Vec<Stored>> {
     let mut pos = MAGIC_V1.len();
     let mut records = Vec::new();
     while pos < bytes.len() {
-        match read_record_body(bytes, &mut pos) {
+        match read_record_body(bytes, &mut pos, false) {
             Ok(Some(record)) => records.push(record),
             Ok(None) => break,
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -434,7 +458,12 @@ fn read_records_v1(bytes: &[u8]) -> io::Result<Vec<Stored>> {
     Ok(records)
 }
 
-fn read_records_v2(bytes: &[u8], synced_len: Option<u64>) -> io::Result<Vec<Stored>> {
+/// v2 and v3 records. Only v3 bodies may carry the folded trailer.
+fn read_records_framed(
+    bytes: &[u8],
+    synced_len: Option<u64>,
+    folded: bool,
+) -> io::Result<Vec<Stored>> {
     let mut pos = MAGIC_V2.len();
     let mut records = Vec::new();
     while pos < bytes.len() {
@@ -456,7 +485,7 @@ fn read_records_v2(bytes: &[u8], synced_len: Option<u64>) -> io::Result<Vec<Stor
             return finish_commit_load(synced_len, records, record_start as u64);
         }
         let mut body_pos = 0usize;
-        match read_record_body(body, &mut body_pos) {
+        match read_record_body(body, &mut body_pos, folded) {
             Ok(Some(record)) if body_pos == body.len() => {
                 records.push(record);
                 pos += len + 8;
@@ -500,9 +529,17 @@ fn write_record_body(out: &mut Vec<u8>, record: &Stored) {
         out.extend_from_slice(&session.0.to_le_bytes());
         out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
     }
+    if let Some((below, ceiling)) = record.folded {
+        out.extend_from_slice(&below.to_le_bytes());
+        out.extend_from_slice(&ceiling.stamp().pack().to_le_bytes());
+    }
 }
 
-fn read_record_body(bytes: &[u8], pos: &mut usize) -> io::Result<Option<Stored>> {
+/// Reads one record body. `framed` bodies (v2) are length-delimited, so
+/// bytes left after the delta are the optional folded trailer
+/// (`folded_below: u32`, `folded_ceiling: u128`). v1 bodies are
+/// concatenated and never carry one.
+fn read_record_body(bytes: &[u8], pos: &mut usize, framed: bool) -> io::Result<Option<Stored>> {
     if *pos == bytes.len() {
         return Ok(None);
     }
@@ -510,17 +547,25 @@ fn read_record_body(bytes: &[u8], pos: &mut usize) -> io::Result<Option<Stored>>
     let first = read_revision(bytes, pos)?;
     let last = read_revision(bytes, pos)?;
     let count = read_u32(bytes, pos)? as usize;
-    let mut delta = Vec::with_capacity(count);
+    let mut delta = Vec::with_capacity(count.min((bytes.len() - *pos) / 20));
     for _ in 0..count {
         let sid = SessionId(read_u32(bytes, pos)?);
         let revision = read_revision(bytes, pos)?;
         delta.push((sid, revision));
     }
+    let folded = if framed && *pos < bytes.len() {
+        let below = read_u32(bytes, pos)?;
+        let ceiling = read_revision(bytes, pos)?;
+        Some((below, ceiling))
+    } else {
+        None
+    };
     Ok(Some(Stored {
         session,
         first,
         last,
         delta,
+        folded,
     }))
 }
 
@@ -549,4 +594,117 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> 
     let slice = &bytes[*pos..end];
     *pos = end;
     Ok(slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn rev(n: u64) -> RevisionId {
+        RevisionId::legacy(n)
+    }
+
+    fn record(session: u32, last: u64, vector: VersionVector) -> CommitRecord {
+        CommitRecord {
+            session: SessionId(session),
+            first: rev(last),
+            last: rev(last),
+            vector,
+        }
+    }
+
+    /// Sessions open, commit, finish and fold; the boundary moves.
+    fn folding_history() -> Vec<CommitRecord> {
+        let mut open = BTreeMap::new();
+        open.insert(SessionId(0), rev(1));
+        open.insert(SessionId(1), rev(2));
+        open.insert(SessionId(2), rev(3));
+        let a = VersionVector::from_sessions(open.clone()).with_folded(3, RevisionId::ZERO);
+        open.remove(&SessionId(1));
+        open.insert(SessionId(2), rev(4));
+        let b = VersionVector::from_sessions(open.clone()).with_folded(3, rev(2));
+        open.remove(&SessionId(2));
+        open.insert(SessionId(5), rev(6));
+        let c = VersionVector::from_sessions(open.clone()).with_folded(6, rev(4));
+        vec![record(1, 2, a), record(2, 4, b), record(5, 6, c)]
+    }
+
+    #[test]
+    fn folded_records_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = folding_history();
+        rewrite(dir.path(), &records).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), records);
+        let log = CommitLog::open(dir.path()).unwrap();
+        assert_eq!(log.records(), records);
+        assert_eq!(log.find(SessionId(2), rev(4)).unwrap(), records[1]);
+        let mut more = records[2].vector.clone();
+        more.remove(SessionId(5));
+        let more = more.with_folded(7, rev(6));
+        let next = record(0, 7, more);
+        log.append(next.clone()).unwrap();
+        drop(log);
+        let mut expected = records;
+        expected.push(next);
+        assert_eq!(load(dir.path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_v2_log_converts_to_v3_and_reads_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("meta");
+        fs::create_dir_all(&meta).unwrap();
+        let mut full = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut bytes = Vec::from(MAGIC_V2.as_slice());
+        let mut previous: BTreeMap<SessionId, RevisionId> = BTreeMap::new();
+        for session in 1..=4u32 {
+            full.insert(SessionId(session), rev(u64::from(session)));
+            let vector = VersionVector::from_sessions(full.clone());
+            let delta: Vec<(SessionId, RevisionId)> = full
+                .iter()
+                .filter(|(s, r)| previous.get(*s) != Some(*r))
+                .map(|(s, r)| (*s, *r))
+                .collect();
+            previous = full.clone();
+            let stored = Stored {
+                session: SessionId(session),
+                first: rev(u64::from(session)),
+                last: rev(u64::from(session)),
+                delta,
+                folded: None,
+            };
+            write_record_v2(&mut bytes, &stored);
+            records.push(record(session, u64::from(session), vector));
+        }
+        fs::write(meta.join("commits.bin"), &bytes).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), records, "v2 reads as before");
+        assert!(convert_old_if_needed(dir.path()).unwrap());
+        let converted = fs::read(meta.join("commits.bin")).unwrap();
+        assert_eq!(&converted[..8], MAGIC_V3);
+        assert_eq!(load(dir.path()).unwrap(), records);
+        assert!(!convert_old_if_needed(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_v2_body_with_trailing_bytes_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("meta");
+        fs::create_dir_all(&meta).unwrap();
+        let stored = Stored {
+            session: SessionId(1),
+            first: rev(1),
+            last: rev(1),
+            delta: vec![(SessionId(1), rev(1))],
+            folded: Some((2, rev(1))),
+        };
+        let mut bytes = Vec::from(MAGIC_V2.as_slice());
+        write_record_v2(&mut bytes, &stored);
+        fs::write(meta.join("commits.bin"), &bytes).unwrap();
+        assert!(
+            load(dir.path()).unwrap().is_empty(),
+            "v2 never has a trailer"
+        );
+    }
 }

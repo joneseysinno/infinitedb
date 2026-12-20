@@ -14,7 +14,6 @@ pub(crate) use event::ClaimEvent;
 pub(crate) use watermark::WatermarkRegistry;
 
 use crate::ids::RevisionId;
-use crate::session::VersionVector;
 
 /// Names a bus may install. There is no public registration function.
 pub(crate) const CLOSED_SUBSCRIBERS: [&str; 4] = ["incidence", "chart", "judgment", "feed"];
@@ -62,7 +61,6 @@ impl DerivationBus {
     pub(crate) fn begin(&self, event: &ClaimEvent) {
         self.watermarks
             .register_for_session(event.session, event.revision);
-        let _ = delta::claim_in_delta(&event.claim, &self.min_vector(), event.revision, None);
         self.stats_note_pending();
     }
 
@@ -76,10 +74,6 @@ impl DerivationBus {
     pub(crate) fn retire(&self, event: &ClaimEvent) {
         self.watermarks
             .retire_for_session(event.session, event.revision);
-    }
-
-    pub(crate) fn min_vector(&self) -> VersionVector {
-        self.watermarks.min_vector()
     }
 }
 

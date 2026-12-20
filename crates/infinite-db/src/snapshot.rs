@@ -5,8 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::hlc::{HlcStamp, SessionId};
-use crate::ids::{RevisionId, SpaceId};
+use crate::ids::SpaceId;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +24,7 @@ impl Snapshot {
 pub fn encode_snapshot(snapshot: &Snapshot) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&snapshot.id.to_le_bytes());
-    out.extend_from_slice(&(snapshot.vector.0.len() as u32).to_le_bytes());
-    for (session, revision) in &snapshot.vector.0 {
-        out.extend_from_slice(&session.0.to_le_bytes());
-        out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
-    }
+    snapshot.vector.encode_into(&mut out);
     out.extend_from_slice(&(snapshot.scopes.len() as u32).to_le_bytes());
     for scope in &snapshot.scopes {
         out.extend_from_slice(&scope.0.to_le_bytes());
@@ -40,17 +35,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Vec<u8> {
 pub fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     let mut at = 0;
     let id = u64::from_le_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
-    let sessions = u32::from_le_bytes(take(bytes, &mut at, 4)?.try_into().ok()?) as usize;
-    let mut vector = VersionVector::default();
-    for _ in 0..sessions {
-        let session = SessionId(u32::from_le_bytes(
-            take(bytes, &mut at, 4)?.try_into().ok()?,
-        ));
-        let packed = u128::from_le_bytes(take(bytes, &mut at, 16)?.try_into().ok()?);
-        vector
-            .0
-            .insert(session, RevisionId::from_stamp(HlcStamp::unpack(packed)));
-    }
+    let vector = VersionVector::decode_from(bytes, &mut at).ok()?;
     let scope_count = u32::from_le_bytes(take(bytes, &mut at, 4)?.try_into().ok()?) as usize;
     let mut scopes = BTreeSet::new();
     for _ in 0..scope_count {
@@ -81,7 +66,7 @@ mod tests {
     #[test]
     fn snapshot_roundtrip() {
         let mut vector = VersionVector::default();
-        vector.0.insert(SessionId(1), RevisionId::legacy(4));
+        vector.insert(crate::hlc::SessionId(1), crate::ids::RevisionId::legacy(4));
         let snapshot = Snapshot {
             id: 3,
             vector,

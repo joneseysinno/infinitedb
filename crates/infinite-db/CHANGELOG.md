@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+Commits no longer slow down as sessions pile up (D-050-45). Committing
+10,000 claims, each in its own session, takes 17 s instead of 59 s, and
+the per-commit cost stays flat at about 2 ms (30,000 take 59 s) instead of
+growing with every session ever opened.
+
+- Finished sessions fold out of the version vector. A vector names only
+  the sessions open when it was captured, and every finished session below
+  `folded_below` is admitted in full. Session watermark memory follows the
+  open sessions too.
+- **Breaking:** `VersionVector` is no longer a tuple struct. Use `new`,
+  `from_sessions`, `insert`, `raise`, `remove`, `get`, `admits`, `iter`,
+  `sessions`, `encode_into` and `decode_from`. `FrameVersionPin` is now
+  `VersionVector`, so a pin admits folded sessions.
+- The commit log is v3 (`IDB_CMT4`); open converts v1 and v2 logs. A build
+  from before this change refuses a v3 log. Vector bytes with nothing
+  folded are unchanged, so snapshots, the index floor, the wire format and
+  reader cursors written before still read.
+- Two per-claim costs are gone from the derivation bus: a discarded
+  `claim_in_delta` check against a freshly built minimum vector, and the
+  outstanding-revision count, which walked every session and is now one
+  atomic.
+
 Memory per claim falls from 7.4 KB to 3.1 KB (`memory_gate`, Linux).
 
 - `Claim` is one `Arc` around its body, with endpoints and payload as

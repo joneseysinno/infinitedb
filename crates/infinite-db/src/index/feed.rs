@@ -52,8 +52,12 @@ impl FeedIndex {
     }
 
     pub fn set_floor(&mut self, floor: &VersionVector) {
+        let present = self.by_session.iter().filter_map(|(session, revisions)| {
+            let (revision, _) = revisions.get_max()?;
+            Some((SessionId(*session), *revision))
+        });
         self.floor = floor
-            .0
+            .materialize(present)
             .iter()
             .map(|(session, rev)| (session.0, *rev))
             .collect();
@@ -77,7 +81,7 @@ impl FeedIndex {
     }
 
     pub fn floor_vector(&self) -> VersionVector {
-        VersionVector(
+        VersionVector::from_sessions(
             self.floor
                 .iter()
                 .map(|(&session, revision)| (SessionId(session), *revision))
@@ -87,7 +91,7 @@ impl FeedIndex {
 
     /// `Err` when `cursor` is older than the retention floor. No partial list.
     pub fn after(&self, cursor: &VersionVector) -> Result<Vec<Claim>, VersionVector> {
-        for (session, revision) in &cursor.0 {
+        for (session, revision) in cursor.iter() {
             if let Some(floor) = self.floor.get(&session.0) {
                 if revision < floor {
                     return Err(self.floor_vector());

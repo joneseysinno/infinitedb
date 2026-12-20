@@ -175,10 +175,10 @@ fn a_cursor_behind_the_floor_yields_no_claims() {
     commit(&db, vec![place(10, 110, &[true])]);
     let claim = db.export_claims().pop().unwrap();
     let mut floor = VersionVector::default();
-    floor.0.insert(claim.session(), claim.revision());
+    floor.insert(claim.session(), claim.revision());
     db.set_feed_floor(floor.clone()).unwrap();
     let mut cursor = VersionVector::default();
-    cursor.0.insert(claim.session(), RevisionId::ZERO);
+    cursor.insert(claim.session(), RevisionId::ZERO);
     match db.subscribe(&cursor) {
         Err(FeedError::BehindRetention { oldest_available }) => {
             assert_eq!(
@@ -278,12 +278,12 @@ fn the_feed_floor_is_what_open_reads_back() {
     commit(&db, vec![place(10, 110, &[true])]);
     let claim = db.export_claims().pop().unwrap();
     let mut floor = VersionVector::default();
-    floor.0.insert(claim.session(), claim.revision());
+    floor.insert(claim.session(), claim.revision());
     db.set_feed_floor(floor).unwrap();
     drop(db);
     let again = Database::open(dir.path()).unwrap();
     let mut cursor = VersionVector::default();
-    cursor.0.insert(claim.session(), RevisionId::ZERO);
+    cursor.insert(claim.session(), RevisionId::ZERO);
     assert!(matches!(
         again.subscribe(&cursor),
         Err(FeedError::BehindRetention { .. })
@@ -326,8 +326,8 @@ fn a_floor_below_every_place_keeps_the_old_cut() {
     let before = db.read().seal(Duration::from_secs(2)).unwrap();
     commit(&db, vec![place(10, 110, &[false, true])]);
     let mut floor = VersionVector::default();
-    floor.0.insert(
-        before.vector().0.keys().next().copied().unwrap(),
+    floor.insert(
+        before.vector().sessions().keys().next().copied().unwrap(),
         RevisionId::ZERO,
     );
     db.set_feed_floor(floor).unwrap();
@@ -348,7 +348,7 @@ fn a_floor_between_place_and_replace_rejects_the_old_cut() {
     let before = db.read().seal(Duration::from_secs(2)).unwrap();
     commit(&db, vec![place(10, 110, &[false, true])]);
     let mut floor = VersionVector::default();
-    floor.0.insert(first.session(), first.revision());
+    floor.insert(first.session(), first.revision());
     db.set_feed_floor(floor).unwrap();
     let old_cell = key(&[true, false]);
     let new_cell = key(&[false, true]);
@@ -378,7 +378,7 @@ fn a_floor_at_the_only_revision_empties_live_and_rejects_older_cuts() {
     let claim = db.export_claims().pop().unwrap();
     let before = db.read().seal(Duration::from_secs(2)).unwrap();
     let mut floor = VersionVector::default();
-    floor.0.insert(claim.session(), claim.revision());
+    floor.insert(claim.session(), claim.revision());
     db.set_feed_floor(floor).unwrap();
     assert!(db.chart_cell(NodeId::from_raw(1), &key(&[true])).is_empty());
     assert!(matches!(
@@ -395,7 +395,7 @@ fn reopen_after_a_floor_does_not_restore_a_pruned_key() {
     commit(&db, vec![place(10, 110, &[true])]);
     let claim = db.export_claims().pop().unwrap();
     let mut floor = VersionVector::default();
-    floor.0.insert(claim.session(), claim.revision());
+    floor.insert(claim.session(), claim.revision());
     db.set_feed_floor(floor).unwrap();
     drop(db);
     let again = Database::open(dir.path()).unwrap();

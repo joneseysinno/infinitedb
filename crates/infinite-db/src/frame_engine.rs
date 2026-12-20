@@ -194,9 +194,7 @@ fn visible_latest(
 
 fn under_ceiling(claim: &Claim, as_of: Option<RevisionId>, pin: &FrameVersionPin) -> bool {
     if !pin.is_empty() {
-        return pin
-            .get(&claim.session())
-            .is_some_and(|ceiling| claim.revision() <= *ceiling);
+        return pin.admits(claim.session(), claim.revision());
     }
     as_of.is_none_or(|ceiling| claim.revision() <= ceiling)
 }
@@ -310,10 +308,7 @@ fn condemns(verdict: &JudgmentVerdict) -> bool {
 
 impl SealedCut {
     pub fn version_pin(&self) -> FrameVersionPin {
-        self.vector()
-            .iter()
-            .map(|(session, revision)| (*session, *revision))
-            .collect()
+        self.vector().clone()
     }
 }
 

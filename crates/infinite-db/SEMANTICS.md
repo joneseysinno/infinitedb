@@ -747,3 +747,47 @@ the slot for another session. The check runs at assert time against the
 live view, so two sessions that both assert into the same void slot before
 either commits are still both admitted and reported as a collision.
 
+
+### D-050-45 — Finished sessions fold out of the version vector
+
+A version vector names only the sessions that were open when it was
+captured, plus two folded fields: `folded_below`, the mint cursor at
+capture, and `folded_ceiling`, the highest revision among folded sessions.
+A non-global session below `folded_below` that the vector does not name is
+*folded*: it is admitted in full (`get` returns `RevisionId::MAX`).
+
+A session folds when it has finished: its last handle is closed or dropped
+and no revision it allocated is still outstanding. A session that closes
+with a revision outstanding waits in a small queue and folds on the next
+mint or checkpoint after that revision is published or failed. Minting
+inserts the new session's watermark and raises `folded_below` under one
+lock, so no vector can ever see a minted, still-open session as folded.
+Reopen folds every session found on disk. The global session never folds.
+
+Cuts stay exact. A cut taken while a session was open names it with its
+ceiling then, and keeps that entry after the session folds; a session
+minted after the cut sits at or above the cut's `folded_below` and is not
+admitted. So capturing, storing and comparing a vector, and each commit's
+commit-log delta, cost the open sessions, not every session the database
+has had. Memory for session watermarks follows the open sessions too, and
+the failures of folded sessions keep their newest 64.
+
+Encodings: a vector with nothing folded writes the original bytes (count,
+then entries). A folded vector sets the count's high bit and writes
+`folded_below` and `folded_ceiling` before the entries. Snapshots, the
+index floor, the server wire, reader cursors and frame version pins all use
+this one encoding, so old bytes still read. The commit log moves to v3
+(`IDB_CMT4`): a delta entry of `RevisionId::MAX` removes a folded session
+and a record may end with the new folded fields. Open converts v1 and v2
+logs; a build from before folding refuses a v3 log rather than misreading
+it.
+
+A retention floor (`set_feed_floor`) given a folded vector is spelled out
+against the claims it prunes: each folded session present gets a named
+entry at its highest revision, so a cut can still be checked against each
+pruned session.
+
+Caveat: `merge_claims` imports claims under their original session ids. An
+imported claim whose session id is already folded locally is admitted by
+cuts taken before the import. Import into a fresh session id to keep older
+cuts exact.

@@ -6,6 +6,7 @@ use crate::ids::RevisionId;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClaimEvent {
+    #[allow(dead_code)]
     pub claim: Claim,
     pub session: SessionId,
     pub revision: RevisionId,

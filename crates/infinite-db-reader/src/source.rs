@@ -350,7 +350,7 @@ impl FeedSource {
                 .get(claim.session())
                 .unwrap_or(infinite_db::RevisionId::ZERO);
             if claim.revision() > seen {
-                self.cursor.0.insert(claim.session(), claim.revision());
+                self.cursor.insert(claim.session(), claim.revision());
             }
             let replaces = self
                 .by_id

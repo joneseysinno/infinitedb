@@ -8,7 +8,7 @@ use infinite_db_vkey::codec::{decode as decode_key, encode as encode_key};
 use crate::branch::BranchId;
 use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
-use crate::hlc::{HlcStamp, SessionId};
+use crate::hlc::HlcStamp;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::MergeStrategy;
@@ -531,9 +531,24 @@ fn take_claims(input: &mut Reader<'_>) -> io::Result<Vec<Claim>> {
     Ok(claims)
 }
 
+/// Same layout as [`VersionVector::encode_into`]: a vector with nothing
+/// folded is the original count-then-entries form; a folded one sets the
+/// count's high bit and carries `folded_below` and `folded_ceiling`.
+const VECTOR_FOLDED: u32 = 0x8000_0000;
+
 fn put_vector(out: &mut Writer, vector: &VersionVector) -> io::Result<()> {
-    out.u32(vector.0.len() as u32);
-    for (session, revision) in &vector.0 {
+    let count = u32::try_from(vector.len())
+        .ok()
+        .filter(|count| count & VECTOR_FOLDED == 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "version vector too large"))?;
+    if vector.folded_below() == 0 && vector.folded_ceiling() == RevisionId::ZERO {
+        out.u32(count);
+    } else {
+        out.u32(count | VECTOR_FOLDED);
+        out.u32(vector.folded_below());
+        out.u128(vector.folded_ceiling().stamp().pack());
+    }
+    for (session, revision) in vector.iter() {
         out.u32(session.0);
         out.u128(revision.stamp().pack());
     }
@@ -541,14 +556,8 @@ fn put_vector(out: &mut Writer, vector: &VersionVector) -> io::Result<()> {
 }
 
 fn take_vector(input: &mut Reader<'_>) -> io::Result<VersionVector> {
-    // session u32 + revision u128.
-    let count = input.count(20)?;
-    let mut vector = VersionVector::default();
-    for _ in 0..count {
-        let session = SessionId(input.u32()?);
-        vector.0.insert(session, revision(input.u128()?));
-    }
-    Ok(vector)
+    // decode_from checks every count against the bytes left.
+    VersionVector::decode_from(input.buf, &mut input.at).map_err(codec_err)
 }
 
 fn put_error(out: &mut Writer, err: &ApiError) -> io::Result<()> {
