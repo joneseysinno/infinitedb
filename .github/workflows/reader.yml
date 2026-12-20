@@ -10,10 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The last toolchain installed becomes the default, so the MSRV goes
+      # first and stable (with rustfmt and clippy) stays the default.
+      - uses: dtolnay/rust-toolchain@1.85.0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: dtolnay/rust-toolchain@1.85.0
       - uses: taiki-e/install-action@cargo-hack
       - name: reader gate
         run: bash scripts/check-reader.sh
