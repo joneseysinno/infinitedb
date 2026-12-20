@@ -19,5 +19,5 @@ note: function defined here
 help: remove the extra argument
    |
 10 -     let _ = infinite_db_reader::combinator::project(&forest, &links, 0, &cut);
-10 +     let _ = infinite_db_reader::combinator::project(&forest, /* &infinite_db_reader::Sealed<ClaimGraph> */, 0);
+10 +     let _ = infinite_db_reader::combinator::project(&forest, /* &Sealed<ClaimGraph> */, 0);
    |
