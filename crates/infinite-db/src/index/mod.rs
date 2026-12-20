@@ -716,10 +716,11 @@ impl Database {
         self.indexes
             .wait_caught_up()
             .map_err(|_| FeedError::NotCaughtUp)?;
+        let resolver = self.feed_resolver();
         let claims = {
             let state = self.indexes.load();
             match state.feed.after(cursor) {
-                Ok(claims) => claims,
+                Ok(keys) => resolver.resolve(&keys),
                 Err(oldest) => {
                     return Err(FeedError::BehindRetention {
                         oldest_available: oldest,
@@ -734,7 +735,8 @@ impl Database {
             if let Ok(cut) = inner.cut(deadline_at) {
                 let _ = wait_applied(&inner.global.progress, cut.at, deadline_at);
             }
-            inner.global.newest().feed.after(cursor).unwrap_or_default()
+            let keys = inner.global.newest().feed.after(cursor).unwrap_or_default();
+            resolver.resolve(&keys)
         });
         Ok(FeedStream::following(claims, cursor, pull))
     }
@@ -743,7 +745,12 @@ impl Database {
         self.indexes
             .wait_caught_up()
             .map_err(|_| FeedError::NotCaughtUp)?;
-        let mut snapshot = self.indexes.load().feed.admitted(|claim| cut.admits(claim));
+        let keys = self
+            .indexes
+            .load()
+            .feed
+            .admitted(|session, revision| cut.admits_revision(session, revision));
+        let mut snapshot = self.feed_resolver().resolve(&keys);
         snapshot.sort_by_key(|claim| (claim.session().0, claim.revision(), claim.id()));
         let stream = self.subscribe(cut.vector())?;
         Ok((snapshot, stream))

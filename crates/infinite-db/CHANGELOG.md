@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+Sealed blocks leave memory once they are durable (D-050-49). A heap
+profile of the full HITOS IFC model showed where memory went; this
+release removes the duplicates it found and lets the rest be evicted.
+RESULTS_PLACEHOLDER
+
+- `OpenOptions::block_cache_bytes` bounds the decoded sealed claims kept in
+  memory, across all shards. `None` (the default) keeps every block
+  decoded, as before. Past the budget, least recently used pages leave
+  memory and are read back from the block file, one page of about 64 KiB
+  at a time, checked against a checksum taken when the block was written
+  or opened. `Database::block_cache_stats` reports budget, resident bytes,
+  hits, misses and evictions.
+- A read that holds decoded claims keeps them, so eviction never changes
+  what a reader sees. Compaction pins the blocks it replaces before
+  deleting their files, so a view loaded before it keeps reading them.
+  If an evicted block's file is gone or changed, the read panics and names
+  the block instead of reporting durable claims as absent.
+- Sealed point reads binary search the block instead of scanning it
+  (ifcbench finding 1). Each revision row in the shard view now names its
+  block, so the `NodeId → blocks` id index, the in-memory per-block id
+  lists and the `id_index` module are gone. The block file format is
+  unchanged.
+- No claim body is held twice. `ShardView::latest` is gone (the latest is
+  the last revision row), the feed index keeps `(session, revision, id)`
+  keys and resolves them through the shard views, and revision rows carry
+  their tags, so tag reads need no body. `ShardView::since_tombstone` and
+  `revision_total` are gone; `ShardView::revision_counts` derives both.
+- A tag key that names one id holds it inline, and a few ids are a sorted
+  slice (`shard_view::IdSet`). The persistent set allocated about 1.2 KB
+  for one id, which made the tag map a quarter of the heap on HITOS.
+- Seal publishes in time proportional to the sealed claims: it moves the
+  tail's revision rows to the new block instead of deriving every shard
+  map from every claim again.
+- Compaction cuts its output at the seal limit, so a compacted shard is
+  many blocks covering id ranges instead of one block.
+- Reads of many claims (`query`, `query_cut`, the feed and `bootstrap`)
+  collect keys first and decode each page once.
+
 Indexes derive lazily, per shard, and only for the kinds you choose
 (D-050-46). The full HITOS IFC model (1.1M claims) loads in 45.6 s with one
 writer instead of 134.6 s, and in 28.7 s with four writers and a reverse

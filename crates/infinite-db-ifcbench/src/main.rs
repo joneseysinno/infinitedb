@@ -26,6 +26,9 @@ USAGE:
   ifcbench bench   <file.ifc> [options]
   ifcbench convert <file.ifc> <db-dir> [--cut CUT] [--batch N] [--shards N] [--ids MODE]
   ifcbench export  <db-dir> <out.ifc> [--shards N]
+  ifcbench open    <db-dir> [<file.ifc>] [--shards N] [--samples N] [--block-cache SIZE]
+                  open a converted database, report open time and RSS, and
+                  (given the IFC file it came from) time cold and warm fetches
 
 CUTS (comma-separated for --cuts):
   all             every instance
@@ -50,6 +53,8 @@ BENCH OPTIONS:
                       or sequential (file-hash prefix + #n, keeps locality)
   --reverse-index R   all (default) or rooted: node -> claim rows only for
                       types with a GlobalId, not geometry
+  --block-cache SIZE  keep at most SIZE of decoded sealed blocks in memory
+                      (bytes, or with k/m/g, e.g. 256m); default: all
   --json PATH         also write the results as JSON
 ";
 
@@ -60,6 +65,7 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         Some("convert") => convert(&args[1..]),
         Some("export") => export(&args[1..]),
+        Some("open") => open_db(&args[1..]),
         _ => {
             print!("{USAGE}");
             return ExitCode::from(2);
@@ -139,6 +145,10 @@ impl Flags {
             workdir: self.get("workdir").map(PathBuf::from),
             skip_reads: self.has("no-reads"),
             reverse_index: infinite_db::ReverseIndex::All,
+            block_cache: match self.get("block-cache") {
+                Some(v) => Some(parse_bytes(v)?),
+                None => None,
+            },
         })
     }
 
@@ -406,4 +416,110 @@ fn export(args: &[String]) -> Result<(), String> {
         fmt_d(t.elapsed())
     );
     Ok(())
+}
+
+fn open_db(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args);
+    let db_dir = flags.positional.first().ok_or("open needs <db-dir>")?;
+    let opts = flags.options()?;
+    let open = opts.open_options();
+    let (rss_before, _) = stats::rss();
+    stats::reset_peak_rss();
+    let t = Instant::now();
+    let db = InfiniteDb::open_with(db_dir, open).map_err(|e| format!("{e:?}"))?;
+    let opened = t.elapsed();
+    db.wait_indexes().map_err(|e| format!("{e:?}"))?;
+    let indexed = t.elapsed();
+    let (rss_after, peak) = stats::rss();
+    println!(
+        "opened {db_dir} in {} (indexes ready at {}); rss {} (growth {}), peak {}",
+        fmt_d(opened),
+        fmt_d(indexed),
+        fmt_bytes(rss_after),
+        fmt_bytes(rss_after.saturating_sub(rss_before)),
+        fmt_bytes(peak)
+    );
+    // Open decodes every block once to derive the indexes; glibc keeps
+    // those pages. Hand them back so the rss below is what stays live.
+    if release_free_memory() {
+        println!(
+            "rss after malloc_trim {} (what open keeps live)",
+            fmt_bytes(stats::rss().0)
+        );
+    }
+    let cache = db.inner().block_cache_stats();
+    println!(
+        "block cache: {} of {} resident, {} hits, {} misses, {} evictions",
+        fmt_bytes(cache.resident_bytes),
+        cache
+            .budget_bytes
+            .map_or("unbounded".to_string(), fmt_bytes),
+        cache.hits,
+        cache.misses,
+        cache.evictions
+    );
+    let Some(path) = flags.positional.get(1) else {
+        return Ok(());
+    };
+    let model = load(path, flags.ids()?)?;
+    let n = model.entities().len();
+    let samples: usize = flags.num("samples", 20_000)?;
+    let mut rng = stats::Rng::new(7);
+    let ids: Vec<_> = (0..samples)
+        .map(|_| model.id_of_step(model.entities()[rng.below(n)].step))
+        .collect();
+    for pass in ["cold", "warm"] {
+        let mut times = Vec::with_capacity(ids.len());
+        let mut found = 0usize;
+        for id in &ids {
+            let t = Instant::now();
+            let got = db.fetch(*id, infinite_db::ReadView::Live);
+            times.push(t.elapsed());
+            found += usize::from(!got.is_empty());
+        }
+        let s = stats::Summary::of(times);
+        let cache = db.inner().block_cache_stats();
+        let (rss_now, _) = stats::rss();
+        println!(
+            "  fetch {pass}: p50 {} p99 {} ({found}/{} found); cache {} resident, {} misses; rss {}",
+            fmt_d(s.p50),
+            fmt_d(s.p99),
+            ids.len(),
+            fmt_bytes(cache.resident_bytes),
+            cache.misses,
+            fmt_bytes(rss_now)
+        );
+    }
+    Ok(())
+}
+
+/// `123`, `64k`, `256m`, `2g` (powers of 1024).
+fn parse_bytes(text: &str) -> Result<u64, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (digits, scale) = match lower.chars().last() {
+        Some('k') => (&lower[..lower.len() - 1], 1u64 << 10),
+        Some('m') => (&lower[..lower.len() - 1], 1u64 << 20),
+        Some('g') => (&lower[..lower.len() - 1], 1u64 << 30),
+        _ => (lower.as_str(), 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or_else(|| format!("bad size: {text}"))
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_free_memory() -> bool {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc's malloc_trim only returns free heap pages to the OS.
+    unsafe { malloc_trim(0) };
+    true
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn release_free_memory() -> bool {
+    false
 }

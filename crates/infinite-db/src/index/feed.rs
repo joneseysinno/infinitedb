@@ -3,6 +3,10 @@
 //! Session logs are truncated at a checkpoint, so a resume cannot
 //! replay retained log segments. The ordered index is the shape that still
 //! answers "claims after this version vector".
+//!
+//! An entry is the claim's key, not its body (D-050-49): holding every body
+//! here kept every sealed block's claims in memory however small the block
+//! cache. Readers resolve keys through the shard views.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -11,14 +15,14 @@ use imbl::OrdMap;
 
 use crate::claim::Claim;
 use crate::hlc::SessionId;
-use crate::ids::RevisionId;
+use crate::ids::{NodeId, RevisionId};
 use crate::session::VersionVector;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedEntry {
     pub session: SessionId,
     pub revision: RevisionId,
-    pub claim: Claim,
+    pub id: NodeId,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,7 +47,7 @@ impl FeedIndex {
         let entry = FeedEntry {
             session: claim.session(),
             revision: claim.revision(),
-            claim: claim.clone(),
+            id: claim.id(),
         };
         self.by_session
             .entry(entry.session.0)
@@ -89,8 +93,9 @@ impl FeedIndex {
         )
     }
 
-    /// `Err` when `cursor` is older than the retention floor. No partial list.
-    pub fn after(&self, cursor: &VersionVector) -> Result<Vec<Claim>, VersionVector> {
+    /// Keys after `cursor`, in feed order. `Err` when `cursor` is older
+    /// than the retention floor. No partial list.
+    pub fn after(&self, cursor: &VersionVector) -> Result<Vec<FeedEntry>, VersionVector> {
         for (session, revision) in cursor.iter() {
             if let Some(floor) = self.floor.get(&session.0) {
                 if revision < floor {
@@ -102,20 +107,20 @@ impl FeedIndex {
         for (session, revisions) in &self.by_session {
             let seen = cursor.get(SessionId(*session)).unwrap_or(RevisionId::ZERO);
             for (_, entry) in revisions.range((Bound::Excluded(seen), Bound::Unbounded)) {
-                out.push(entry.claim.clone());
+                out.push(*entry);
             }
         }
         Ok(out)
     }
 
-    /// Claims the cut admits, in feed order. This is the stored feed, not a
+    /// Keys the cut admits, in feed order. This is the stored feed, not a
     /// second copy rebuilt from every shard.
-    pub fn admitted(&self, admits: impl Fn(&Claim) -> bool) -> Vec<Claim> {
+    pub fn admitted(&self, admits: impl Fn(SessionId, RevisionId) -> bool) -> Vec<FeedEntry> {
         self.by_session
             .values()
             .flat_map(|revisions| revisions.values())
-            .map(|entry| entry.claim.clone())
-            .filter(|claim| admits(claim))
+            .filter(|entry| admits(entry.session, entry.revision))
+            .copied()
             .collect()
     }
 }

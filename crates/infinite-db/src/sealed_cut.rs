@@ -110,18 +110,28 @@ fn lagging_sessions(db: &Database, wanted: &VersionVector) -> Vec<SessionId> {
 
 impl Database {
     /// Latest live revision of each id admitted by `cut`. Tombstones stay hidden.
+    ///
+    /// Works from revision rows, then reads the chosen claims a block at a
+    /// time, so it decodes each sealed block once (D-050-49).
     pub fn query_cut(&self, cut: &SealedCut) -> Vec<Claim> {
         let mut claims = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for claim in self.export_claims() {
-            seen.insert((claim.scope(), claim.id()));
-        }
-        for (scope, id) in seen {
-            if let Some(latest) = self.fetch_latest(id, crate::sealed_cut::ReadView::Sealed(cut)) {
-                if latest.scope() == scope {
-                    claims.push(latest);
+        for view in self.shard_views() {
+            let mut keys = Vec::new();
+            for (scope, ids) in view.ids_by_scope.iter() {
+                for id in ids {
+                    let Some(meta) = crate::shard_view::latest_admitted_meta(
+                        &view,
+                        *id,
+                        |session, revision| cut.admits_revision(session, revision),
+                    ) else {
+                        continue;
+                    };
+                    if !meta.tombstone && meta.scope == *scope {
+                        keys.push((*id, meta.revision));
+                    }
                 }
             }
+            claims.extend(crate::shard_view::claims_at(&view, &keys));
         }
         claims.sort_by_key(|claim| (claim.scope().0, claim.id(), claim.revision()));
         claims

@@ -12,12 +12,17 @@ pub struct Rewritten {
     pub dropped: Vec<crate::block::BlockId>,
 }
 
-/// Rewrite `blocks` into fresh block ids starting at `next_local`.
+/// Rewrite `blocks` into fresh block ids starting at `next_local`, at most
+/// `max_claims` claims each. The output is cut from one `(id, revision)`
+/// order, so each new block covers one id range: a block is the unit the
+/// block cache evicts, and one block per shard would make the whole shard
+/// one unit (D-050-49).
 pub fn rewrite(
     blocks: &[SealedBlock],
     policy: CompactionPolicy,
     shard: u16,
     next_local: &mut u64,
+    max_claims: usize,
 ) -> Rewritten {
     if blocks.is_empty() {
         return Rewritten {
@@ -28,18 +33,20 @@ pub fn rewrite(
     let kept: Vec<&SealedBlock> = match policy {
         CompactionPolicy::KeepAll => blocks.iter().collect(),
     };
-    let dropped = blocks.iter().map(|block| block.id).collect();
+    let dropped = blocks.iter().map(SealedBlock::id).collect();
     let mut claims = Vec::new();
     for block in &kept {
-        claims.extend(block.claims.iter().cloned());
+        claims.extend(block.decoded().claims().iter().cloned());
     }
-    let local = *next_local;
-    *next_local = next_local.saturating_add(1);
-    let sealed = if claims.is_empty() {
-        Vec::new()
-    } else {
-        vec![SealedBlock::seal(shard, local, claims)]
-    };
+    claims.sort_by_key(Claim::residence_key);
+    let mut sealed = Vec::new();
+    let mut rest = claims;
+    while !rest.is_empty() {
+        let tail = rest.split_off(rest.len().min(max_claims.max(1)));
+        let local = *next_local;
+        *next_local = next_local.saturating_add(1);
+        sealed.push(SealedBlock::seal(shard, local, std::mem::replace(&mut rest, tail)));
+    }
     Rewritten {
         blocks: sealed,
         dropped,
@@ -52,7 +59,7 @@ pub fn same_claims(before: &[Claim], after: &[SealedBlock]) -> bool {
     left.sort_by_key(|claim| claim.residence_key());
     let mut right = Vec::new();
     for block in after {
-        right.extend(block.claims.iter().cloned());
+        right.extend(block.decoded().claims().iter().cloned());
     }
     right.sort_by_key(|claim| claim.residence_key());
     left == right
@@ -79,15 +86,18 @@ mod tests {
         let older = SealedBlock::seal(0, 1, vec![claim(1, 1)]);
         let newer = SealedBlock::seal(0, 2, vec![claim(1, 2), claim(2, 1)]);
         let original: Vec<_> = older
-            .claims
+            .decoded()
+            .claims()
             .iter()
-            .chain(newer.claims.iter())
+            .chain(newer.decoded().claims().iter())
             .cloned()
             .collect();
         let mut next = 3;
-        let rewritten = rewrite(&[older, newer], CompactionPolicy::KeepAll, 0, &mut next);
+        let rewritten = rewrite(&[older, newer], CompactionPolicy::KeepAll, 0, &mut next, 2);
         assert!(same_claims(&original, &rewritten.blocks));
         assert_eq!(rewritten.dropped.len(), 2);
+        assert_eq!(rewritten.blocks.len(), 2, "cut at two claims a block");
+        assert_eq!(next, 5);
     }
 
     #[test]
@@ -95,11 +105,24 @@ mod tests {
         let older = SealedBlock::seal(0, 1, vec![claim(1, 1)]);
         let newer = SealedBlock::seal(0, 2, vec![claim(1, 2)]);
         let mut next = 3;
-        let rewritten = rewrite(&[older, newer], CompactionPolicy::KeepAll, 0, &mut next);
+        let rewritten = rewrite(
+            &[older, newer],
+            CompactionPolicy::KeepAll,
+            0,
+            &mut next,
+            usize::MAX,
+        );
         let revisions: Vec<_> = rewritten
             .blocks
             .iter()
-            .flat_map(|block| block.claims.iter().map(Claim::revision))
+            .flat_map(|block| {
+                block
+                    .decoded()
+                    .claims()
+                    .iter()
+                    .map(Claim::revision)
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert!(revisions.contains(&RevisionId::legacy(1)));
         assert!(revisions.contains(&RevisionId::legacy(2)));

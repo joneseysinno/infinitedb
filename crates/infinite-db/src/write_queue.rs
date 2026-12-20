@@ -175,6 +175,7 @@ impl ShardQueue {
         interval: Duration,
         seal_claims: usize,
         seal_bytes: usize,
+        cache: Arc<crate::block_cache::BlockCache>,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
@@ -194,6 +195,7 @@ impl ShardQueue {
             Arc::clone(&view),
             seal_claims,
             seal_bytes,
+            cache,
         )?;
         let (tx, rx) = sync_channel(capacity.max(1));
         let join = std::thread::Builder::new()
@@ -476,6 +478,7 @@ mod tests {
             Duration::from_millis(200),
             usize::MAX,
             usize::MAX,
+            Arc::new(crate::block_cache::BlockCache::new(None)),
         )
         .unwrap();
         let claim = |id: u128| {
@@ -528,7 +531,16 @@ mod tests {
         };
         {
             let queue =
-                ShardQueue::spawn(dir.path(), 0, Vec::new(), 16, Duration::ZERO, 2, usize::MAX)
+                ShardQueue::spawn(
+                    dir.path(),
+                    0,
+                    Vec::new(),
+                    16,
+                    Duration::ZERO,
+                    2,
+                    usize::MAX,
+                    Arc::new(crate::block_cache::BlockCache::new(Some(0))),
+                )
                     .unwrap();
             // Session A: flushed, not yet published.
             queue.hold_batch(7, vec![claim(100)]).unwrap();
@@ -553,6 +565,7 @@ mod tests {
             Duration::ZERO,
             usize::MAX,
             usize::MAX,
+            Arc::new(crate::block_cache::BlockCache::new(None)),
         )
         .unwrap();
         let mut ids: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();

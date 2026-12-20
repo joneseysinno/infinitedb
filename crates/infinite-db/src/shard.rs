@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::block::SealedBlock;
+use crate::block_cache::BlockCache;
 use crate::block_codec::{self, load_shard_blocks};
 use crate::catalog::CompactionPolicy;
 use crate::claim::Claim;
@@ -32,6 +33,7 @@ pub struct ShardState {
     seal_claims: usize,
     seal_bytes: usize,
     held: std::collections::BTreeMap<u64, HeldBatch>,
+    cache: Arc<BlockCache>,
 }
 
 struct HeldBatch {
@@ -47,13 +49,21 @@ impl ShardState {
         view: Arc<ShardViewHandle>,
         seal_claims: usize,
         seal_bytes: usize,
+        cache: Arc<BlockCache>,
     ) -> io::Result<Self> {
         let loaded = load_shard_blocks(root, shard)?;
         let newest_local = loaded.newest_local;
         let blocks = loaded.blocks;
         let present: std::collections::HashSet<_> = blocks
             .iter()
-            .flat_map(|block| block.claims.iter().map(Claim::residence_key))
+            .flat_map(|block| {
+                block
+                    .decoded()
+                    .claims()
+                    .iter()
+                    .map(Claim::residence_key)
+                    .collect::<Vec<_>>()
+            })
             .collect();
         let tail = LiveTail::from_claims(
             tail.into_iter()
@@ -72,8 +82,14 @@ impl ShardState {
             seal_claims: seal_claims.max(1),
             seal_bytes: seal_bytes.max(1),
             held: std::collections::BTreeMap::new(),
+            cache,
         };
         state.publish();
+        // Every block came from its file, so each is durable: from here its
+        // claims may leave memory (D-050-49).
+        for (block, (path, layout)) in state.blocks.iter().zip(loaded.files) {
+            block.make_evictable(path, layout, &state.cache);
+        }
         Ok(state)
     }
 
@@ -140,10 +156,14 @@ impl ShardState {
         let claims = self.tail.take();
         let block = SealedBlock::seal(self.shard, self.next_local, claims);
         self.next_local = self.next_local.saturating_add(1);
-        block_codec::write_block(&block_codec::block_path(&self.root, block.id), &block)?;
+        let path = block_codec::block_path(&self.root, block.id());
+        let layout = block_codec::write_block(&path, &block)?;
         truncate_tail(tail_file)?;
-        self.blocks.push(block);
-        self.publish();
+        self.blocks.push(block.clone());
+        self.view.publish_sealed(&self.blocks, &block);
+        // Synced, renamed and the directory synced: the block is durable,
+        // so its decoded claims may now leave memory (D-050-49).
+        block.make_evictable(path, layout, &self.cache);
         // A batch another commit has flushed but not yet published lived on
         // the bytes just truncated, and it is not in the block: the block
         // holds published claims only. Write it back, or a checkpoint after
@@ -161,14 +181,31 @@ impl ShardState {
 
     pub fn compact(&mut self, policy: CompactionPolicy, tail_file: &mut File) -> io::Result<()> {
         self.seal(tail_file)?;
-        let rewritten =
-            crate::compaction::rewrite(&self.blocks, policy, self.shard, &mut self.next_local);
+        let rewritten = crate::compaction::rewrite(
+            &self.blocks,
+            policy,
+            self.shard,
+            &mut self.next_local,
+            self.seal_claims,
+        );
+        let mut paths = Vec::with_capacity(rewritten.blocks.len());
         for block in &rewritten.blocks {
-            block_codec::write_block(&block_codec::block_path(&self.root, block.id), block)?;
+            let path = block_codec::block_path(&self.root, block.id());
+            let layout = block_codec::write_block(&path, block)?;
+            paths.push((path, layout));
+        }
+        // A view loaded before this compaction still names the old blocks.
+        // Pin them before their files go, so it keeps reading them; the
+        // memory is freed when the last such view is dropped (D-050-49).
+        for old in &self.blocks {
+            old.pin();
         }
         gc::remove_blocks(&self.root, &rewritten.dropped)?;
         self.blocks = rewritten.blocks;
         self.publish();
+        for (block, (path, layout)) in self.blocks.iter().zip(paths) {
+            block.make_evictable(path, layout, &self.cache);
+        }
         Ok(())
     }
 
