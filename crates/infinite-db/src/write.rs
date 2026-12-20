@@ -858,6 +858,10 @@ impl Database {
         if claim.tombstone() { None } else { Some(claim) }
     }
 
+    pub fn presence_in(&self, id: NodeId, view: ReadView<'_>) -> crate::presence::Presence {
+        crate::presence::latest_presence(self.latest_admitted(id, view))
+    }
+
     pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
         match view {
             ReadView::Live => {
@@ -1153,13 +1157,19 @@ impl LiveView {
         &self.shards[shard_index(id, self.shards.len())]
     }
 
-    /// Latest revision of `id`. A tombstone is absent.
+    /// Latest live revision of `id`. `None` merges silent and buried; use
+    /// [`Self::presence`] to tell them apart.
     pub fn fetch_latest(&self, id: NodeId) -> Option<Claim> {
         self.shard(id)
             .latest
             .get(&id)
             .filter(|claim| !claim.tombstone())
             .cloned()
+    }
+
+    /// Silent, buried or present for `id` in this picture.
+    pub fn presence(&self, id: NodeId) -> crate::presence::Presence {
+        crate::presence::latest_presence(self.shard(id).latest.get(&id).cloned())
     }
 
     /// Every stored revision of `id`, revision order.

@@ -116,9 +116,18 @@ impl InfiniteDb {
         self.inner.live_view()
     }
 
-    /// Latest revision of `id` admitted by `view`. A tombstone is absent.
+    /// Latest live revision of `id` admitted by `view`.
+    ///
+    /// `None` merges two states: the id is silent (never written) or buried
+    /// (its latest revision is a tombstone). Use [`Self::presence_in`] to
+    /// tell them apart (D-050-39).
     pub fn fetch_latest(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
         self.inner.fetch_latest(id, view)
+    }
+
+    /// Silent, buried or present for `id` under `view`, live or sealed.
+    pub fn presence_in(&self, id: NodeId, view: ReadView<'_>) -> Presence {
+        self.inner.presence_in(id, view)
     }
 
     /// How many revisions of `id` `view` admits.

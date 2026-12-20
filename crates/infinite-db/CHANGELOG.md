@@ -10,6 +10,9 @@ Absence vocabulary (D-050-36 to D-050-38).
   `VoidState::is_void` is `SilentState::is_silent`. `void` and `VoidOr`
   remain as deprecated names. `Presence` is `#[non_exhaustive]` and gains
   `is_silent`, `is_buried`, `is_present` and `claim`.
+- `Database::presence_in` and `LiveView::presence` give silent, buried or
+  present under a `ReadView`. New `Standing` is presence without the claim;
+  the incidence index uses it instead of `Option<RevisionId>` (D-050-39).
 
 - `CompactionPolicy::LatestOnly` is removed and the enum is
   `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).

@@ -10,7 +10,9 @@ use infinite_db::judgment_codec::encode_record;
 use infinite_db::kind::{Directionality, KIND_JUDGMENT, KIND_PLACE, Kind, Polarity, Role};
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{Claim, Database, EngineError, FeedError, NodeId, Presence, RevisionId, SpaceId};
+use infinite_db::{
+    Claim, Database, EngineError, FeedError, NodeId, Presence, ReadView, RevisionId, SpaceId,
+};
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
 use infinite_db_vkey::order::Order;
@@ -402,4 +404,32 @@ fn reopen_after_a_floor_does_not_restore_a_pruned_key() {
             .chart_cell(NodeId::from_raw(1), &key(&[true]))
             .is_empty()
     );
+}
+
+// D-050-39: live reads tell buried from silent without a sealed cut.
+#[test]
+fn live_presence_tells_buried_from_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let id = NodeId::from_raw(20);
+    assert!(db.presence_in(id, ReadView::Live).is_silent());
+    let session = db.open_session().unwrap();
+    db.assert_claim(
+        &session,
+        Claim::new(id, RevisionId::ZERO, SpaceId(1), Kind::new("member")).with_payload(vec![1]),
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+    assert!(db.presence_in(id, ReadView::Live).is_present());
+    db.assert_claim(
+        &session,
+        Claim::new(id, RevisionId::ZERO, SpaceId(1), Kind::new("member")).with_tombstone(true),
+    )
+    .unwrap();
+    db.commit(&session).unwrap();
+    let live = db.presence_in(id, ReadView::Live);
+    assert!(live.is_buried(), "{live:?}");
+    assert!(db.fetch_latest(id, ReadView::Live).is_none());
+    assert!(db.live_view().presence(id).is_buried());
+    assert!(db.live_view().presence(NodeId::from_raw(21)).is_silent());
 }

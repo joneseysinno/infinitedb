@@ -657,3 +657,13 @@ the wire tags (0, 1, 2) do not change. `VoidOr` is `SilentOr` and
 `presence`; `void` and `VoidOr` stay as deprecated names for one release.
 `Presence` is `#[non_exhaustive]`, so later states can join it.
 
+### D-050-39 — No answer merges buried and silent without saying so
+
+`Database::presence_in(id, view)` and `LiveView::presence(id)` give the
+three-way answer under any `ReadView`, live or sealed. `fetch_latest` still
+returns `Option<Claim>` and its docs say that `None` merges silent and
+buried. Indexes answer with `Standing` (silent, buried at a revision, or
+live at a revision) rather than an `Option` of a revision. The reader's
+`FeedSource::presence` and `FeedSource::buried` expose the buried ids that
+its join already kept.
+

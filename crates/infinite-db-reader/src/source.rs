@@ -315,6 +315,23 @@ impl FeedSource {
         Ok(source)
     }
 
+    /// Silent, buried or present for `id` in what has been merged so far.
+    ///
+    /// [`Self::claims`] holds only present claims; the join also remembers
+    /// buried ids, so a lens can show a buried item as buried rather than
+    /// as never written (D-050-39).
+    pub fn presence(&self, id: NodeId) -> infinite_db::Presence {
+        infinite_db::presence::latest_presence(self.by_id.get(&id).cloned())
+    }
+
+    /// Ids whose latest merged revision is a tombstone, in id order.
+    pub fn buried(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_id
+            .iter()
+            .filter(|(_, claim)| claim.tombstone())
+            .map(|(id, _)| *id)
+    }
+
     /// Merge one feed chunk. The join keeps tombstones, so a later older revision cannot return.
     ///
     /// Only ids whose winning claim changes are touched in [`Self::claims`].
@@ -436,6 +453,19 @@ mod tests {
         )
         .with_payload(vec![seq as u8]);
         claim.with_tombstone(tombstone)
+    }
+
+    // D-050-39: the feed tells buried from silent.
+    #[test]
+    fn feed_presence_tells_buried_from_silent() {
+        let mut feed = empty_feed();
+        feed.apply_chunk(&[revision(1, 1, false), revision(2, 2, false)]);
+        feed.apply_chunk(&[revision(2, 3, true)]);
+        assert!(feed.presence(NodeId::from_raw(1)).is_present());
+        assert!(feed.presence(NodeId::from_raw(2)).is_buried());
+        assert!(feed.presence(NodeId::from_raw(3)).is_silent());
+        assert_eq!(feed.buried().collect::<Vec<_>>(), vec![NodeId::from_raw(2)]);
+        assert_eq!(feed.claims.len(), 1);
     }
 
     // H6: whatever the chunk sizes, the incremental Vec matches a full join.

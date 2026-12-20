@@ -48,6 +48,48 @@ impl Presence {
     }
 }
 
+/// [`Presence`] without the claim: which state an id is in, and at which
+/// revision. Indexes answer with this so they never merge buried and silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Standing {
+    Silent,
+    Buried { last: RevisionId },
+    Live { revision: RevisionId },
+}
+
+impl Standing {
+    /// From the newest admitted `(revision, tombstone)`, if any.
+    pub fn of(latest: Option<(RevisionId, bool)>) -> Self {
+        match latest {
+            None => Standing::Silent,
+            Some((last, true)) => Standing::Buried { last },
+            Some((revision, false)) => Standing::Live { revision },
+        }
+    }
+
+    /// The live revision, when the id is live.
+    pub fn live(self) -> Option<RevisionId> {
+        match self {
+            Standing::Live { revision } => Some(revision),
+            _ => None,
+        }
+    }
+}
+
+impl Presence {
+    /// The same state without the claim.
+    pub fn standing(&self) -> Standing {
+        match self {
+            Presence::Silent => Standing::Silent,
+            Presence::Buried { last } => Standing::Buried { last: *last },
+            Presence::Present(claim) => Standing::Live {
+                revision: claim.revision(),
+            },
+        }
+    }
+}
+
 /// A computed value, or silence because an input was silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SilentOr<T> {
@@ -104,13 +146,17 @@ impl SilentState for HistoryView<'_> {
 
 /// `history` is one subject's revisions, already limited to the sealed cut.
 pub fn classify_presence(history: &[Claim]) -> Presence {
-    let latest = history.iter().max_by_key(|claim| claim.revision());
+    latest_presence(history.iter().max_by_key(|claim| claim.revision()).cloned())
+}
+
+/// Presence from the newest admitted claim, tombstone included.
+pub fn latest_presence(latest: Option<Claim>) -> Presence {
     match latest {
         None => Presence::Silent,
         Some(claim) if claim.tombstone() => Presence::Buried {
             last: claim.revision(),
         },
-        Some(claim) => Presence::Present(Box::new(claim.clone())),
+        Some(claim) => Presence::Present(Box::new(claim)),
     }
 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `FeedSource::presence` and `FeedSource::buried` tell buried ids from
+  silent ones (infinite-db D-050-39).
 - Graph walks are iterative: `dfs`, strongly connected components, union
   find, place depths, and cycle finding no longer overflow the stack on
   deep chains (audit M1). A 200k-deep place chain builds and answers depths.
