@@ -29,6 +29,8 @@ pub struct Options {
     pub block_cache: Option<u64>,
     /// Incidence partitions; 0 = one per CPU.
     pub index_partitions: usize,
+    /// Durability window in ms (D-050-52); `None` syncs every commit.
+    pub durability_window_ms: Option<u64>,
 }
 
 impl Options {
@@ -39,6 +41,7 @@ impl Options {
             reverse_index: self.reverse_index.clone(),
             block_cache_bytes: self.block_cache,
             index_partitions: self.index_partitions,
+            durability_window: self.durability_window_ms.map(Duration::from_millis),
             ..OpenOptions::default()
         }
     }

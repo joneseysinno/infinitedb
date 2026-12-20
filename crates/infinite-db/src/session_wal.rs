@@ -85,6 +85,9 @@ pub struct SessionWalWriter {
     pending_bytes: u64,
     pending: Vec<u8>,
     poisoned: bool,
+    /// Bytes known to be on disk. Below `committed_len` only while a
+    /// durability window (D-050-52) has written a group it has not synced.
+    synced_len: u64,
 }
 
 impl SessionWalWriter {
@@ -118,6 +121,7 @@ impl SessionWalWriter {
             pending_bytes: 0,
             pending: Vec::new(),
             poisoned: false,
+            synced_len: committed_len,
         })
     }
 
@@ -196,6 +200,7 @@ impl SessionWalWriter {
         match write_result {
             Ok(()) => {
                 self.committed_len = start_len.saturating_add(self.pending_bytes);
+                self.synced_len = self.committed_len;
                 self.pending.clear();
                 self.pending_bytes = 0;
                 self.file.seek(SeekFrom::End(0))?;
@@ -208,6 +213,62 @@ impl SessionWalWriter {
                 Err(err)
             }
         }
+    }
+
+    /// Write the pending batch and header without an fsync (D-050-52).
+    ///
+    /// The group is committed in memory at once; [`Self::sync_written`]
+    /// makes it durable later. Recovery keeps only what a durability cut
+    /// names, so a crash before that sync loses the group whole.
+    pub fn write_group(&mut self) -> io::Result<()> {
+        self.check_poison()?;
+        let start_len = self.committed_len;
+        let result = (|| {
+            self.file.seek(SeekFrom::End(0))?;
+            if !self.pending.is_empty() {
+                self.file.write_all(&self.pending)?;
+            }
+            let new_len = start_len.saturating_add(self.pending_bytes);
+            self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+            self.file.write_all(&new_len.to_le_bytes())?;
+            self.file.seek(SeekFrom::End(0))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.committed_len = start_len.saturating_add(self.pending_bytes);
+                self.pending.clear();
+                self.pending_bytes = 0;
+                Ok(())
+            }
+            Err(err) => {
+                if let Err(_rollback) = self.rollback_failed_sync(start_len) {
+                    self.poisoned = true;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Fsync groups [`Self::write_group`] wrote. A failure poisons the
+    /// writer: the kernel may have dropped those pages, so no later group
+    /// may claim to follow them.
+    pub fn sync_written(&mut self) -> io::Result<()> {
+        if self.synced_len >= self.committed_len {
+            return Ok(());
+        }
+        note_wal_fsync();
+        if let Err(err) = self.file.sync_all() {
+            self.poisoned = true;
+            return Err(err);
+        }
+        self.synced_len = self.committed_len;
+        Ok(())
+    }
+
+    /// Whether a written group still waits for its fsync.
+    pub fn has_unsynced(&self) -> bool {
+        self.synced_len < self.committed_len
     }
 
     fn write_pending_and_header(&mut self, start_len: u64) -> io::Result<()> {
@@ -241,6 +302,7 @@ impl SessionWalWriter {
         self.file.write_all(&start_len.to_le_bytes())?;
         note_wal_fsync();
         self.file.sync_all()?;
+        self.synced_len = start_len;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
     }
@@ -284,6 +346,7 @@ impl SessionWalWriter {
         self.file.write_all(&self.committed_len.to_le_bytes())?;
         note_wal_fsync();
         self.file.sync_all()?;
+        self.synced_len = self.committed_len;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
     }
@@ -337,6 +400,37 @@ impl SessionWalReader {
         let durable_len = read_header(&mut file, &self.path)?;
         read_frames_up_to(&mut file, durable_len)
     }
+}
+
+/// Cut a session log back to `len` bytes, if it is longer (D-050-52).
+///
+/// Recovery uses this to drop groups a durability window wrote after the
+/// last durability cut, before it reads any frame.
+pub fn cut_session_wal(root: &Path, session: SessionId, len: u64) -> io::Result<bool> {
+    let path = root.join("sessions").join(format!("{}.wal", session.0));
+    let Ok(meta) = path.metadata() else {
+        return Ok(false);
+    };
+    let len = len.max(HEADER_LEN);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let header = if meta.len() >= HEADER_LEN {
+        read_header(&mut file, &path).ok()
+    } else {
+        None
+    };
+    if meta.len() <= len && header.is_some_and(|header| header <= len) {
+        return Ok(false);
+    }
+    file.set_len(len.min(meta.len().max(HEADER_LEN)))?;
+    let kept = len.min(meta.len().max(HEADER_LEN));
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(MAGIC)?;
+    file.write_all(&kept.to_le_bytes())?;
+    file.sync_all()?;
+    Ok(true)
 }
 
 pub fn list_session_wal_ids(root: &Path) -> io::Result<Vec<SessionId>> {

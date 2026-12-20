@@ -16,6 +16,11 @@ fn run(lanes: u128, index: bool) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(64),
+        // DW=<ms>: durability window (D-050-52).
+        durability_window: std::env::var("DW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(std::time::Duration::from_millis),
         ..OpenOptions::default()
     };
     let db = Arc::new(Database::open_with(dir.path(), opts).unwrap());

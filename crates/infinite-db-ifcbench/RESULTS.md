@@ -267,6 +267,22 @@ its cost grows with shards and sessions, so with one-claim commits it took
 most of the wall time.
 
 
+<<<<<<< HEAD
+With a durability window (D-050-52), `--batch 1 --durability-window 5`,
+same machine. Raw output: `stream_window.txt`.
+
+| claims per commit | 1 session | 4 sessions | 8 sessions |
+| --- | --- | --- | --- |
+| 1, durable on return | 4.0k/s | 12.1k/s | 14.0k/s |
+| 1, 5 ms window | 8.3k/s | 21.0k/s | 18.9k/s |
+| 1,000, durable on return | 118.6k/s | 160.9k/s | |
+| 1,000, 5 ms window | 130.6k/s | 154.5k/s | |
+
+Commit p50 for one session drops from 211 µs to 92 µs. A probe with the
+session-log fsync removed outright reached about the same rates, so the
+window recovers nearly all of the flush cost. 8 sessions on 4 cores are
+CPU bound either way.
+=======
 ## Evictable sealed blocks (2026-12-20, D-050-51)
 
 Full HITOS file, 8 shards, batch 1000, reverse index all, 1 writer, same
@@ -306,3 +322,4 @@ Notes:
 - A miss decodes one page of about 16 KiB (about 90 claims). Decoding is
   about 2 µs per claim, so a miss costs 150 to 200 µs; with 64 KiB pages
   it was 650 µs. Faster claim decode is the next lever for small budgets.
+>>>>>>> origin/main

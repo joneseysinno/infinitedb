@@ -608,6 +608,9 @@ struct SessionInner {
     store: Arc<SessionWalStore>,
     handles: AtomicUsize,
     finished: AtomicBool,
+    /// Durability window (D-050-52): closing flushes it first, so a closed
+    /// log never holds a group no cut covers.
+    window: std::sync::OnceLock<Arc<crate::durability::DurabilityWindow>>,
 }
 
 impl SessionInner {
@@ -645,6 +648,14 @@ impl SessionInner {
     fn finish_idle(&self) -> std::io::Result<()> {
         if self.finished.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if let Some(window) = self.window.get() {
+            let unsynced = unwrap_lock(self.writer.as_ref())
+                .as_ref()
+                .is_some_and(SessionWalWriter::has_unsynced);
+            if unsynced {
+                window.flush()?;
+            }
         }
         if self.has_pending() {
             self.drop_writer();
@@ -715,6 +726,7 @@ impl WriteSession {
             store: Arc::clone(&store),
             handles: AtomicUsize::new(1),
             finished: AtomicBool::new(false),
+            window: std::sync::OnceLock::new(),
         });
         store.register_writer(id, Arc::downgrade(&inner.writer));
         Ok(Self { inner })
@@ -836,6 +848,19 @@ impl WriteSession {
         };
         writer.append_intent(checkpoint)?;
         Ok(())
+    }
+
+    pub(crate) fn set_window(&self, window: Arc<crate::durability::DurabilityWindow>) {
+        let _ = self.inner.window.set(window);
+    }
+
+    /// Write the log group without an fsync (D-050-52).
+    pub(crate) fn write_wal_group(&self) -> std::io::Result<()> {
+        let mut writer = unwrap_lock(self.inner.writer.as_ref());
+        let Some(writer) = writer.as_mut() else {
+            return Ok(());
+        };
+        writer.write_group()
     }
 
     pub(crate) fn sync_wal(&self) -> std::io::Result<()> {

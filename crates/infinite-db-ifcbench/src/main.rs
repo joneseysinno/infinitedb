@@ -57,6 +57,8 @@ BENCH OPTIONS:
                       (bytes, or with k/m/g, e.g. 256m); default: all
   --index-partitions N  incidence partitions (index threads); default 0 =
                       one per CPU
+  --durability-window MS  commits are visible at once and durable within
+                      MS milliseconds (D-050-52); default: durable on return
   --json PATH         also write the results as JSON
 ";
 
@@ -152,6 +154,10 @@ impl Flags {
                 None => None,
             },
             index_partitions: self.num("index-partitions", 0)?,
+            durability_window_ms: match self.get("durability-window") {
+                Some(_) => Some(self.num("durability-window", 5)?),
+                None => None,
+            },
         })
     }
 
