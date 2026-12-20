@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+Shards can split (D-050-48). Routing is now a suffix trie over the mixed
+id, so splitting a shard looks at one more bit and moves only that shard's
+claims. Existing databases convert on open by writing `meta/routing.bin`;
+no claim moves and an unsplit database stays format 6.
+
+- `Database::split_shard(path, options, shard)` splits a shard of a closed
+  database into two, under new shard ids. The first split writes format 7,
+  which older builds refuse.
+- `Database::routing()` returns the `Router`: the live leaves, their shard
+  ids, the base count and the epoch. `occupancy()[i]` is the shard at
+  `routing().leaves()[i]`.
+- `OpenOptions::shard_count` is the base count. It is still recorded and
+  checked (D-050-29), but the live shard count can be higher after splits.
+
 Indexes derive lazily, per shard, and only for the kinds you choose
 (D-050-46). The full HITOS IFC model (1.1M claims) loads in 45.6 s with one
 writer instead of 134.6 s, and in 28.7 s with four writers and a reverse

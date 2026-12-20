@@ -207,3 +207,21 @@ $B bench $F --cuts pct:10 --batch 100 --no-reads
 $B bench $F --cuts pct:10 --batch 10000 --no-reads
 $B bench $F --cuts all --ids sequential
 ```
+
+## Streams of small commits (2026-12-20)
+
+`bench --cuts pct:1 --sessions 1,4,8 --batch B --no-reads` on the same 4-vCPU
+machine (ext4, fsync about 66 µs). 11,003 claims per run. Raw output:
+`stream.txt` and `stream_b*.json` next to the other runs.
+
+| claims per commit | 1 session | 4 sessions | 8 sessions | commit p50 (1 session) |
+| --- | --- | --- | --- | --- |
+| 1 | 2.2k/s | 3.2k/s | 1.6k/s | 371 µs |
+| 10 | 11.8k/s | 17.2k/s | 9.5k/s | 718 µs |
+| 100 | 40.3k/s | 62.9k/s | 55.9k/s | 2.17 ms |
+| 1,000 | 102.3k/s | 144.5k/s | 123.2k/s | 7.85 ms |
+
+A one-claim commit costs about 370 µs, about five fsyncs' worth, so a
+stream of single claims is roughly 50 times slower than batches of 1,000.
+More sessions help up to 4 (the core count) and then hurt. This is the
+baseline for adaptive stream commits in the splittable-shards design note.
