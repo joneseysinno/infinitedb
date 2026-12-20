@@ -415,12 +415,9 @@ impl Database {
         let (_checkpoint, claims) = session.take_pending().map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
         let hold = self.store.hold_unpublished(session.id());
-        let outcome = self.finish_commit(session, checkpoint, claims);
-        if outcome.is_err() {
-            // The WAL fsync already landed. Keep the log so reopen can
-            // finish the unpublished intent.
-            self.store.retain_wal(session.id());
-        }
+        let outcome = self
+            .finish_commit(session, checkpoint, claims)
+            .map_err(|err| self.committed_with_error(session, err));
         drop(hold);
         drop(gate);
         if self.embedded() {
@@ -454,16 +451,25 @@ impl Database {
             .map_err(EngineError::Intent)?;
         self.note_commit_stage(CommitStage::AfterWalSync);
         let hold = self.store.hold_unpublished(session.id());
-        let outcome = self.finish_commit(session, checkpoint, claims);
-        if outcome.is_err() {
-            self.store.retain_wal(session.id());
-        }
+        let outcome = self
+            .finish_commit(session, checkpoint, claims)
+            .map_err(|err| self.committed_with_error(session, err));
         drop(hold);
         drop(gate);
         if self.embedded() {
             self.maybe_checkpoint();
         }
         outcome
+    }
+
+    /// A failure after the WAL fsync. The intent is durable: keep its log
+    /// so reopen finishes it, and tell the caller not to retry (H3).
+    fn committed_with_error(&self, session: &WriteSession, err: EngineError) -> EngineError {
+        self.store.retain_wal(session.id());
+        match err {
+            already @ EngineError::CommittedWithError(_) => already,
+            other => EngineError::CommittedWithError(Box::new(other)),
+        }
     }
 
     fn finish_commit(
@@ -685,6 +691,9 @@ impl Database {
         let sync_shards = !self.embedded();
         for index in &held {
             if let Err(err) = self.shards[*index].flush_held_sync(token, sync_shards) {
+                // Nothing is visible yet. Release every shard's batch so none
+                // is left held for the life of the process.
+                self.abort_held(token, &held);
                 return Err(err.into());
             }
         }
@@ -695,10 +704,16 @@ impl Database {
             } else {
                 None
             };
+            // Publish only fails when a shard's I/O thread is gone. Keep
+            // going so every shard that can show the intent does.
+            let mut failed = None;
             for index in &held {
                 if let Err(err) = self.shards[*index].publish_held(token) {
-                    return Err(err.into());
+                    failed.get_or_insert(err);
                 }
+            }
+            if let Some(err) = failed {
+                return Err(err.into());
             }
         }
         for index in &held {

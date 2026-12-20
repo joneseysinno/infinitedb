@@ -104,13 +104,25 @@ impl ShardState {
         if batch.flushed {
             return Ok(());
         }
-        for claim in &batch.claims {
-            let bytes = crate::claim_codec::encode_claim(claim);
-            let len = u32::try_from(bytes.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
-            })?;
-            tail_file.write_all(&len.to_le_bytes())?;
-            tail_file.write_all(&bytes)?;
+        let start = tail_file.seek(SeekFrom::End(0))?;
+        let written = (|| {
+            for claim in &batch.claims {
+                let bytes = crate::claim_codec::encode_claim(claim);
+                let len = u32::try_from(bytes.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
+                })?;
+                tail_file.write_all(&len.to_le_bytes())?;
+                tail_file.write_all(&bytes)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = written {
+            // Later appends must not land after a torn record: the tail
+            // loader stops at the first bad record, and a checkpoint past it
+            // would make the shard unopenable (H3).
+            let _ = tail_file.set_len(start);
+            let _ = tail_file.seek(SeekFrom::Start(start));
+            return Err(err);
         }
         if sync {
             TEST_SHARD_FLUSH_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -126,13 +138,10 @@ impl ShardState {
         }
     }
 
+    /// Drop a held batch without publishing it. Flushed bytes stay on the
+    /// tail: the intent is durable through its retained WAL, and reopen
+    /// admits it once (recovery dedups the tail against the WAL replay).
     pub fn abort_held(&mut self, token: u64) {
-        if let Some(batch) = self.held.get(&token) {
-            if batch.flushed {
-                // Bytes are already on the tail. Recovery replays the checkpoint.
-                return;
-            }
-        }
         self.held.remove(&token);
     }
 

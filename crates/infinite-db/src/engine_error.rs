@@ -29,6 +29,19 @@ pub enum EngineError {
     BehindRetention {
         oldest_available: VersionVector,
     },
+    /// The commit's WAL fsync landed, so the intent is committed and reopen
+    /// admits it, but a later step failed (D-050-31). This process may show
+    /// none, some, or all of it until reopen. Do not retry the commit: a
+    /// retry writes the claims again under new revisions.
+    CommittedWithError(Box<EngineError>),
+}
+
+impl EngineError {
+    /// Whether the intent this error came from is durable and will be
+    /// admitted on reopen. Every other `commit` error means not admitted.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, EngineError::CommittedWithError(_))
+    }
 }
 
 impl std::fmt::Display for EngineError {
@@ -55,6 +68,10 @@ impl std::fmt::Display for EngineError {
             EngineError::BehindRetention { .. } => {
                 f.write_str("sealed chart cut is behind retention")
             }
+            EngineError::CommittedWithError(err) => write!(
+                f,
+                "intent is durable and reopen admits it, but publishing it failed: {err}"
+            ),
         }
     }
 }
@@ -70,6 +87,7 @@ impl std::error::Error for EngineError {
             | EngineError::IndexLag
             | EngineError::BehindRetention { .. } => None,
             EngineError::Storage(err) => Some(err),
+            EngineError::CommittedWithError(err) => Some(err.as_ref()),
         }
     }
 }
