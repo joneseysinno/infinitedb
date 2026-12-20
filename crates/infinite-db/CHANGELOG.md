@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+A session per command costs about one commit (D-050-54, feedback F-1 with
+F-11). Before, each `open_session`, its first commit and the checkpoint
+that retired it made about 7.7 fsyncs on Linux; now 2.2, and 1 on Windows.
+On `examples/ses_feedback_bench` a session-per-apply put went from 761 µs
+to about 230 µs p50.
+
+- Session ids are leased 64 at a time, so `counters.bin` is written once
+  per 64 `open_session` calls. A crash skips the unused rest of a lease.
+- A new session log is not fsynced at create; its first commit syncs it
+  and its directory entry. A log shorter than its header reads as empty.
+- Embedded mode writes no `.retire` markers, and a checkpoint's log gc
+  syncs `sessions/` once instead of once per log.
+- New `examples/ses_feedback_bench` runs SES's `ledger_bench` rows in this
+  tree. `docs/feedback.md` has the 0.6.0 review of every entry.
+
 Shards split while the database is open (D-050-53). `Database::split_live(shard)`
 copies the shard's sealed blocks with commits running, pauses commits
 only to move the rest, and swaps the router and shards in one step.

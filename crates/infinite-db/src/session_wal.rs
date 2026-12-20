@@ -17,8 +17,10 @@
 //! no caller saw succeed, is lost. The live strict reader still treats a bad
 //! frame as corruption.
 //!
-//! Creating a new log writes the header without an extra fsync; the first
-//! `sync_group` is the durability barrier. On Windows a write-through
+//! Creating a new log writes the header without an fsync; the first
+//! `sync_group` is the durability barrier and also syncs the `sessions/`
+//! directory entry. A log shorter than its header was never synced and
+//! reads as empty. On Windows a write-through
 //! handle made session open and close pay an extra flush, so the WAL uses
 //! one `sync_all` instead.
 
@@ -88,6 +90,8 @@ pub struct SessionWalWriter {
     /// Bytes known to be on disk. Below `committed_len` only while a
     /// durability window (D-050-52) has written a group it has not synced.
     synced_len: u64,
+    /// The log was created and its directory entry is not durable yet.
+    dir_unsynced: bool,
 }
 
 impl SessionWalWriter {
@@ -100,14 +104,16 @@ impl SessionWalWriter {
 
     fn open_at_path(session: SessionId, path: PathBuf) -> io::Result<Self> {
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
-        let committed_len = if path.metadata()?.len() == 0 {
+        let mut dir_unsynced = false;
+        let committed_len = if path.metadata()?.len() < HEADER_LEN {
+            // No fsync here: the first group's fsync is the barrier, and it
+            // syncs the directory entry too (`dir_unsynced`). A crash before
+            // that leaves a short or empty file, which recovery reads as an
+            // empty log. A session per command used to pay two fsyncs here.
+            file.set_len(0)?;
             file.write_all(MAGIC)?;
             file.write_all(&HEADER_LEN.to_le_bytes())?;
-            file.sync_all()?;
-            if created {
-                // A new session's first commit must not vanish with its file.
-                crate::fsio::sync_parent(&path)?;
-            }
+            dir_unsynced = created;
             HEADER_LEN
         } else {
             read_header(&mut file, &path)?
@@ -121,8 +127,23 @@ impl SessionWalWriter {
             pending_bytes: 0,
             pending: Vec::new(),
             poisoned: false,
+            // A header-only log reads like a missing one, so the unsynced
+            // header holds nothing to wait for.
             synced_len: committed_len,
+            dir_unsynced,
         })
+    }
+
+    /// `sync_all`, then make a new log's directory entry durable once, so
+    /// a commit never outlives the file that holds it.
+    fn sync_file(&mut self) -> io::Result<()> {
+        note_wal_fsync();
+        self.file.sync_all()?;
+        if self.dir_unsynced {
+            crate::fsio::sync_parent(&self.path)?;
+            self.dir_unsynced = false;
+        }
+        Ok(())
     }
 
     fn check_poison(&self) -> io::Result<()> {
@@ -257,8 +278,7 @@ impl SessionWalWriter {
         if self.synced_len >= self.committed_len {
             return Ok(());
         }
-        note_wal_fsync();
-        if let Err(err) = self.file.sync_all() {
+        if let Err(err) = self.sync_file() {
             self.poisoned = true;
             return Err(err);
         }
@@ -286,8 +306,7 @@ impl SessionWalWriter {
                 "injected session wal fsync failure after write",
             ));
         }
-        note_wal_fsync();
-        self.file.sync_all()?;
+        self.sync_file()?;
         Ok(())
     }
 
@@ -300,8 +319,7 @@ impl SessionWalWriter {
         self.file.set_len(start_len)?;
         self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         self.file.write_all(&start_len.to_le_bytes())?;
-        note_wal_fsync();
-        self.file.sync_all()?;
+        self.sync_file()?;
         self.synced_len = start_len;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
@@ -344,8 +362,7 @@ impl SessionWalWriter {
     fn write_committed_len_header(&mut self) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         self.file.write_all(&self.committed_len.to_le_bytes())?;
-        note_wal_fsync();
-        self.file.sync_all()?;
+        self.sync_file()?;
         self.synced_len = self.committed_len;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
@@ -397,6 +414,11 @@ impl SessionWalReader {
             return Ok(RecoveredFrames::default());
         }
         let mut file = File::open(&self.path)?;
+        if file.metadata()?.len() < HEADER_LEN {
+            // Created and never synced (see `open_at_path`): no frame of it
+            // was ever reported durable.
+            return Ok(RecoveredFrames::default());
+        }
         let durable_len = read_header(&mut file, &self.path)?;
         read_frames_up_to(&mut file, durable_len)
     }

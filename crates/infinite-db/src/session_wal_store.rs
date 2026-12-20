@@ -222,6 +222,14 @@ impl SessionWalStore {
     }
 
     pub fn persist_markers(&self) -> io::Result<()> {
+        if self.policy == ReplicationGatePolicy::NotApplicable {
+            // Embedded recovery never reads a marker: `gc_finished_logs`
+            // drops every finished log whatever its marker says. Writing one
+            // per session at each checkpoint cost two fsyncs and a rename,
+            // then a third to delete it, for every session a checkpoint
+            // retired (feedback F-1 and F-11 with a session per command).
+            return Ok(());
+        }
         let handles: Vec<(u32, Arc<Mutex<SessionWalRetirement>>)> = unwrap_read(&self.retirements)
             .iter()
             .map(|(id, handle)| (*id, Arc::clone(handle)))
@@ -337,6 +345,26 @@ impl SessionWalStore {
         self.remove_retire_marker(session)
     }
 
+    /// [`Self::remove_log_files`] without the directory fsync; the caller
+    /// syncs `sessions/` once for the whole sweep. Only for logs whose
+    /// claims a checkpoint already made durable on the shards, so an unlink
+    /// lost to a crash leaves a log recovery replays and drops again.
+    fn remove_log_files_unsynced(&self, session: SessionId) -> io::Result<bool> {
+        let mut removed = false;
+        for path in [
+            wal_path(&self.root, session),
+            retirement_path(&self.root, session),
+        ] {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        unwrap_write(&self.retirements).remove(&session.0);
+        Ok(removed)
+    }
+
     /// Delete the session WAL when every gate covers `highest`.
     ///
     /// A live writer still owns the file, so retirement waits until that
@@ -367,6 +395,7 @@ impl SessionWalStore {
             return Ok(());
         }
         let quarantined = self.quarantined();
+        let mut removed_any = false;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -401,9 +430,12 @@ impl SessionWalStore {
                     frames.last(),
                     Some(crate::session_wal::SessionWalFrame::Intent(_))
                 );
-            if finished {
-                let _ = self.remove_log_files(session);
+            if finished && self.remove_log_files_unsynced(session).unwrap_or(false) {
+                removed_any = true;
             }
+        }
+        if removed_any {
+            crate::fsio::sync_dir(&dir)?;
         }
         Ok(())
     }

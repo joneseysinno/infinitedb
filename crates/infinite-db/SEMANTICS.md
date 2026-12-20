@@ -373,7 +373,8 @@ confirmed through it. Embedded `commit` now records those facts itself.
 
 Embedded `commit` certifies those marks in memory. A checkpoint (every 64
 commits, and on seal, compact, and drop of the database) fsyncs shard tails
-and `commits.bin`, persists the `.retire` markers, then truncates live
+and `commits.bin`, persists the `.retire` markers (`Required` only since
+D-050-54), then truncates live
 session WALs and deletes idle finished logs. Until that checkpoint the WAL
 still holds a second copy of the claims; recovery rebuilds shards and
 `commits.bin` from it (D-050-23). The intent checkpoint stays on the log
@@ -1091,3 +1092,35 @@ one claim at a time: with 125,000 claims in the shard the split took
 0.76 s and the longest commit waited 10.8 ms (p99 1.5 ms); with 25,000,
 0.11 s and 7.2 ms. Loading the children inside the pause cost 420 ms at
 125,000 claims, which is why they start before it.
+
+### D-050-54 — A session per command costs one commit
+
+SES opens one `WriteSession` per command (feedback F-1). F-11 made a
+commit one WAL fsync, but only a long-lived session saw that: each
+session per command also paid about 6.5 more fsyncs (7.7 per apply on
+Linux, measured with strace). Three steps go:
+
+1. **Session ids are leased.** `open_session` writes `counters.bin` once
+   per `SESSION_ID_LEASE` (64) ids, naming the end of the lease, before
+   the first id of the lease is returned. A crash skips the rest of the
+   lease; those ids never held a claim and fold at reopen like any id
+   below the cursor. Every other `counters.bin` write also names the
+   lease end, so the file never falls behind a minted id. Near
+   `u32::MAX` no lease is taken.
+2. **A new WAL is not synced at create.** Its header is written without an
+   fsync. The first group sync (`commit`, or a durability window's flush)
+   fsyncs the file and then, once, `sessions/`, so a commit never outlives
+   the directory entry of its log. A log shorter than its header was never
+   synced, so recovery reads it as empty and gc drops it.
+3. **Embedded mode writes no `.retire` markers.** Embedded recovery never
+   read them (`gc_finished_logs` drops every finished log), yet a
+   checkpoint wrote, synced, renamed and later deleted one per retired
+   session. `Required` keeps them. The checkpoint's gc of finished logs
+   unlinks them all and syncs `sessions/` once: their claims are durable
+   on the shards, so an unlink lost to a crash leaves a log that recovery
+   replays and drops again.
+
+Measured with `examples/ses_feedback_bench` (4 vCPU Linux): a session
+per apply went from 761 µs to 229-267 µs p50 and from 7.69 to 2.17
+fsyncs per apply. The remaining extra fsync is the directory of the new
+log, a no-op on Windows.
