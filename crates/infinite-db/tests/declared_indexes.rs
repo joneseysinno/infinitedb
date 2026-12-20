@@ -1,6 +1,9 @@
-//! D-050-56: indexes are declared by `index_recipe` claims. Only what a
-//! live recipe names is indexed; with none, everything is, as before. An
-//! index makes a read faster, never different.
+//! D-050-56, D-050-57: indexes are declared by `index_recipe` claims. Only
+//! what a live recipe names is indexed; with none, everything is, as
+//! before. A plan change settles in the background. An index makes a read
+//! faster, never different, before and after it is built.
+
+use std::time::Duration;
 
 use infinite_db::claim::Endpoint;
 use infinite_db::index_recipe::{IndexRecipe, KIND_INDEX_RECIPE};
@@ -14,6 +17,8 @@ const SCOPE: SpaceId = SpaceId(1);
 const STOREY: TagId = TagId(2);
 const STEP: TagId = TagId(1);
 const RECIPE: u128 = 0xFEED;
+/// Recipes live in their own scope, out of the element scope's answers.
+const RECIPES: SpaceId = SpaceId(99);
 
 fn element(id: u128, kind: &str, storey: u64, container: u128) -> Claim {
     let mut tags = TagSet::new();
@@ -45,9 +50,16 @@ fn load(db: &InfiniteDb) {
 
 fn declare(db: &InfiniteDb, recipe: &IndexRecipe) {
     let session = db.open_session().unwrap();
-    db.assert_claim(&session, recipe.claim(NodeId::from_raw(RECIPE), SCOPE))
+    db.assert_claim(&session, recipe.claim(NodeId::from_raw(RECIPE), RECIPES))
         .unwrap();
     db.commit(&session).unwrap();
+    settle(db);
+}
+
+fn settle(db: &InfiniteDb) {
+    db.inner().wait_index_plan(Duration::from_secs(30)).unwrap();
+    let status = db.inner().index_status();
+    assert_eq!(status.built, status.declared, "{status:?}");
 }
 
 fn by_tag(db: &InfiniteDb, tag: TagId, value: u64) -> Vec<u128> {
@@ -106,7 +118,7 @@ fn a_recipe_narrows_the_indexes_and_reads_stay_the_same() {
             .with_tags([STOREY])
             .with_reverse_kinds(["contains"]),
     );
-    // In force when the commit returns.
+    // Declared when the commit returns, built once the worker settles.
     let plan = db.inner().index_plan();
     assert_eq!(plan.recipes, 1);
     assert!(db.inner().tag_indexed(STOREY));
@@ -181,11 +193,12 @@ fn removing_the_last_recipe_indexes_everything_again() {
     db.tombstone(
         &session,
         NodeId::from_raw(RECIPE),
-        SCOPE,
+        RECIPES,
         Kind::new(KIND_INDEX_RECIPE),
     )
     .unwrap();
     db.commit(&session).unwrap();
+    settle(&db);
     assert_eq!(db.inner().index_plan().recipes, 0);
     assert!(db.inner().tag_indexed(STEP));
     assert_eq!(by_tag(&db, STEP, 157), vec![157]);
@@ -203,17 +216,18 @@ fn recipes_add_up() {
         &session,
         IndexRecipe::new()
             .with_tags([STEP])
-            .claim(NodeId::from_raw(1), SCOPE),
+            .claim(NodeId::from_raw(1), RECIPES),
     )
     .unwrap();
     db.assert_claim(
         &session,
         IndexRecipe::new()
             .with_reverse_kinds(["geometry"])
-            .claim(NodeId::from_raw(2), SCOPE),
+            .claim(NodeId::from_raw(2), RECIPES),
     )
     .unwrap();
     db.commit(&session).unwrap();
+    settle(&db);
     let plan = db.inner().index_plan();
     assert_eq!(plan.recipes, 2);
     assert!(db.inner().tag_indexed(STEP) && !db.inner().tag_indexed(STOREY));
@@ -234,4 +248,86 @@ fn a_malformed_recipe_is_refused() {
     )
     .with_payload(b"not a recipe".to_vec());
     assert!(db.assert_claim(&session, bad).is_err());
+}
+
+fn live(db: &InfiniteDb, scope: SpaceId) -> Vec<u128> {
+    db.inner()
+        .live_ids(scope, None, ReadView::Live)
+        .into_iter()
+        .map(|id| id.raw())
+        .collect()
+}
+
+#[test]
+fn reads_are_the_same_while_a_plan_change_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    load(&db);
+    let tags = all_tag_reads(&db);
+    let mut ids = live(&db, SCOPE);
+    let session = db.open_session().unwrap();
+    for (round, recipe) in [
+        IndexRecipe::new().with_tags([STOREY]),
+        IndexRecipe::new().with_scopes([SpaceId(5)]),
+        IndexRecipe::everything(),
+        IndexRecipe::new().with_tags([STEP]).with_scopes([SCOPE]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.assert_claim(&session, recipe.claim(NodeId::from_raw(RECIPE), RECIPES))
+            .unwrap();
+        db.commit(&session).unwrap();
+        // No wait: whatever the worker has built so far, the answers match.
+        assert_eq!(all_tag_reads(&db), tags, "round {round}");
+        assert_eq!(live(&db, SCOPE), ids, "round {round}");
+        // A commit during the change is seen at once and kept afterwards.
+        let id = 5_000 + round as u128;
+        db.assert_claim(&session, element(id, "contains", 9, 7))
+            .unwrap();
+        db.commit(&session).unwrap();
+        ids.push(id);
+        assert_eq!(by_tag(&db, STOREY, 9).last(), Some(&id), "round {round}");
+    }
+    settle(&db);
+    assert_eq!(all_tag_reads(&db), tags);
+    assert_eq!(by_tag(&db, STOREY, 9).len(), 4);
+    assert_eq!(live(&db, SCOPE), ids);
+}
+
+#[test]
+fn undeclared_scopes_are_scanned_with_the_same_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    load(&db);
+    let session = db.open_session().unwrap();
+    let mut other = element(42, "geometry", 1, 7);
+    other = Claim::new(
+        other.id(),
+        RevisionId::ZERO,
+        SpaceId(2),
+        Kind::new("geometry"),
+    )
+    .with_tags(other.tags().clone());
+    db.assert_claim(&session, other).unwrap();
+    db.commit(&session).unwrap();
+    let before = (live(&db, SCOPE), live(&db, SpaceId(2)));
+    let cut = db.seal(Duration::from_secs(5)).unwrap();
+    let sealed_before = db
+        .inner()
+        .live_ids(SpaceId(2), None, ReadView::Sealed(&cut));
+
+    declare(
+        &db,
+        &IndexRecipe::new().with_scopes([SCOPE]).with_all_tags(),
+    );
+    assert!(db.inner().scope_indexed(SCOPE));
+    assert!(!db.inner().scope_indexed(SpaceId(2)));
+    assert_eq!((live(&db, SCOPE), live(&db, SpaceId(2))), before);
+    assert_eq!(
+        db.inner()
+            .live_ids(SpaceId(2), None, ReadView::Sealed(&cut)),
+        sealed_before
+    );
+    assert_eq!(db.inner().query_cut(&cut).len(), 301);
 }

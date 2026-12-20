@@ -30,6 +30,8 @@ pub struct Options {
     pub ingest: bool,
     /// Commit an index recipe before loading (`--declare`, D-050-56).
     pub declare: bool,
+    /// Commit it after loading instead (`--declare-after`, D-050-57).
+    pub declare_after: bool,
     /// `IngestOptions::target_commit` in ms (`--ingest-target`).
     pub ingest_target_ms: u64,
     /// `OpenOptions::memory_budget` (`--memory-budget`).
@@ -127,27 +129,7 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
     let db = InfiniteDb::open_with(dir.path(), opts.open_options())
         .map_err(|e| format!("open: {e:?}"))?;
     if opts.declare {
-        // Storey is the tag the reads use; step numbers are only for
-        // round-trip checks, which a scan answers the same.
-        let rooted: std::collections::BTreeSet<String> = model
-            .entities()
-            .iter()
-            .filter(|e| e.guid.is_some())
-            .map(|e| e.kind.clone())
-            .collect();
-        let recipe = infinite_db::index_recipe::IndexRecipe::new()
-            .with_tags([crate::model::TAG_STOREY])
-            .with_reverse_kinds(rooted);
-        let session = db.open_session().map_err(|e| format!("{e:?}"))?;
-        db.assert_claim(
-            &session,
-            recipe.claim(
-                infinite_db::NodeId::from_raw(u128::MAX),
-                infinite_db::SpaceId(9),
-            ),
-        )
-        .map_err(|e| format!("declare: {e:?}"))?;
-        db.commit(&session).map_err(|e| format!("declare: {e:?}"))?;
+        declare(&db, model)?;
     }
 
     // ---- writes ----
@@ -217,6 +199,9 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
         })
     };
     let ingest_wall = wall.elapsed();
+    if opts.declare_after {
+        declare_after(&db, model)?;
+    }
     let mut asserts = Vec::new();
     let mut commits = Vec::new();
     for r in per_thread {
@@ -744,4 +729,76 @@ pub fn convert_into(
     let took = t.elapsed();
     drop(db);
     Ok((claims.len(), took))
+}
+
+/// The recipe `--declare` commits: storey is the tag the reads use (step
+/// numbers are only for round-trip checks, which a scan answers the same),
+/// reverse rows for rooted types, and both scopes. `IFCB_NO_SCOPES` leaves
+/// the scopes out, to measure what their id sets cost.
+fn recipe(model: &Model) -> infinite_db::index_recipe::IndexRecipe {
+    let rooted: std::collections::BTreeSet<String> = model
+        .entities()
+        .iter()
+        .filter(|e| e.guid.is_some())
+        .map(|e| e.kind.clone())
+        .collect();
+    let scopes = match std::env::var_os("IFCB_NO_SCOPES") {
+        Some(_) => Vec::new(),
+        None => vec![SCOPE_ROOTED, SCOPE_RESOURCE],
+    };
+    infinite_db::index_recipe::IndexRecipe::new()
+        .with_tags([crate::model::TAG_STOREY])
+        .with_reverse_kinds(rooted)
+        .with_scopes(scopes)
+}
+
+fn declare(db: &InfiniteDb, model: &Model) -> Result<(), String> {
+    let session = db.open_session().map_err(|e| format!("{e:?}"))?;
+    db.assert_claim(
+        &session,
+        recipe(model).claim(
+            infinite_db::NodeId::from_raw(u128::MAX),
+            infinite_db::SpaceId(9),
+        ),
+    )
+    .map_err(|e| format!("declare: {e:?}"))?;
+    db.commit(&session).map_err(|e| format!("declare: {e:?}"))?;
+    Ok(())
+}
+
+/// `--declare-after`: change the plan on a full database and time what a
+/// writer sees while it builds in the background (D-050-57).
+fn declare_after(db: &InfiniteDb, model: &Model) -> Result<(), String> {
+    let t = Instant::now();
+    declare(db, model)?;
+    let returned = t.elapsed();
+    let session = db.open_session().map_err(|e| format!("{e:?}"))?;
+    let mut waits = Vec::new();
+    let mut n = 0u128;
+    while db.inner().index_status().built < db.inner().index_status().declared {
+        n += 1;
+        let probe = Claim::new(
+            infinite_db::NodeId::from_raw(u128::MAX - n),
+            infinite_db::RevisionId::ZERO,
+            infinite_db::SpaceId(9),
+            infinite_db::Kind::new("probe"),
+        );
+        let c = Instant::now();
+        db.assert_claim(&session, probe)
+            .map_err(|e| format!("{e:?}"))?;
+        db.commit(&session).map_err(|e| format!("{e:?}"))?;
+        waits.push(c.elapsed());
+    }
+    db.inner()
+        .wait_index_plan(Duration::from_secs(600))
+        .map_err(|e| format!("{e:?}"))?;
+    let built = t.elapsed();
+    waits.sort_unstable();
+    let p50 = waits.get(waits.len() / 2).copied().unwrap_or_default();
+    let max = waits.last().copied().unwrap_or_default();
+    println!(
+        "  declare after load: commit returned {returned:.2?}, built {built:.2?}; {} commits meanwhile, p50 {p50:.2?}, max {max:.2?}",
+        waits.len()
+    );
+    Ok(())
 }

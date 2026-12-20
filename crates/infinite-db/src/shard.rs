@@ -195,9 +195,17 @@ impl ShardState {
         Ok(())
     }
 
-    /// Rebuild the published tag index under the current filter (D-050-56).
-    pub fn retag(&mut self) {
-        self.view.retag();
+    /// Rebuild the published tag index and scope sets under the current filters (D-050-56).
+    /// Publish maps built off this thread (D-050-57).
+    pub fn install(
+        &mut self,
+        prepared: crate::shard_view::PreparedIndex,
+    ) -> Vec<Arc<crate::shard_view::ShardView>> {
+        self.view.install(prepared)
+    }
+
+    pub fn reindex(&mut self) {
+        self.view.reindex();
     }
 
     pub fn compact(&mut self, policy: CompactionPolicy, tail_file: &mut File) -> io::Result<()> {

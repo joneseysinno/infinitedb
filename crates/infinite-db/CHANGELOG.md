@@ -2,11 +2,24 @@
 
 ## Unreleased
 
+Plan changes build in the background (D-050-57). Committing, changing or
+retiring an `index_recipe` now returns at once; the new indexes build off
+the commit path while reads and writes go on, and reads stay correct
+meanwhile by scanning what the old maps leave out. Recipes can also declare
+scope sets (`with_scopes`) and place charts (`with_charts`); an undeclared
+scope or chart is scanned or built on the fly with the same answer.
+
+- `Database::index_status()` returns `IndexStatus { declared, built, error }`.
+- `Database::wait_index_plan(timeout)`, `scope_indexed(space)`,
+  `chart_indexed(container)`.
+- Recipe format version 2; version 1 recipes read as all scopes and charts.
+- `meta/index_plan.bin` now caches tags and scopes.
+
 Indexes are declared by claims (D-050-56). A claim of kind `index_recipe`
 (`IndexRecipe::new().with_tags([..]).with_reverse_kinds([..]).claim(id, scope)`)
 names which tags get a tag index and which kinds get reverse rows. With no
 recipe, everything is indexed as before. Once a recipe is live, only what
-recipes name is indexed; the change is in force when its commit returns.
+recipes name is indexed.
 Reads return the same results either way: `find_by_tag` on an undeclared tag
 scans instead. On HITOS, declaring storey plus rooted types took a 4-writer
 load from 21.7 s and 3.77 GiB to 12.9 s and 2.21 GiB.

@@ -131,6 +131,19 @@ pub struct ChartIndex {
     floor: VersionVector,
 }
 
+/// The container a `place` claim files its subject under (its tail), or
+/// `None` for any other claim.
+pub fn container_of(claim: &Claim) -> Option<NodeId> {
+    if claim.kind().as_str() != KIND_PLACE {
+        return None;
+    }
+    claim
+        .endpoints()
+        .iter()
+        .find(|endpoint| endpoint.polarity() == crate::kind::Polarity::Tail)
+        .map(|endpoint| endpoint.node())
+}
+
 impl ChartIndex {
     pub fn from_claims(claims: &[Claim]) -> Self {
         let mut index = Self::default();

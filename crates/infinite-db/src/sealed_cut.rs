@@ -117,18 +117,18 @@ impl Database {
         let mut claims = Vec::new();
         for view in self.shard_views() {
             let mut keys = Vec::new();
-            for (scope, ids) in view.ids_by_scope.iter() {
-                for id in ids {
-                    let Some(meta) =
-                        crate::shard_view::latest_admitted_meta(&view, *id, |session, revision| {
-                            cut.admits_revision(session, revision)
-                        })
-                    else {
-                        continue;
-                    };
-                    if !meta.tombstone && meta.scope == *scope {
-                        keys.push((*id, meta.revision));
-                    }
+            // Every id the shard holds, whatever scope sets it indexes
+            // (D-050-57): its admitted latest revision names its scope.
+            for id in view.revisions.keys() {
+                let Some(meta) =
+                    crate::shard_view::latest_admitted_meta(&view, *id, |session, revision| {
+                        cut.admits_revision(session, revision)
+                    })
+                else {
+                    continue;
+                };
+                if !meta.tombstone {
+                    keys.push((*id, meta.revision));
                 }
             }
             claims.extend(crate::shard_view::claims_at(&view, &keys));
