@@ -33,7 +33,7 @@ use crate::routing::Router;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
-use crate::shard_view::{TagIndexKey, claim_at, latest_admitted_meta};
+use crate::shard_view::{TagIndexKey, claim_at, claims_at, latest_admitted_meta, latest_claim};
 use crate::snapshot::Snapshot;
 use crate::snapshot_store;
 use crate::tags::TagId;
@@ -60,6 +60,7 @@ pub struct Database {
     fail_shard_hold: Arc<AtomicBool>,
     /// Blocks open could not read, left on disk (M6).
     quarantined_blocks: Vec<(crate::block::BlockId, String)>,
+    block_cache: Arc<crate::block_cache::BlockCache>,
     fail_checkpoint: Arc<AtomicBool>,
     fail_next_checkpoint: Arc<AtomicBool>,
     last_checkpoint_error: Mutex<Option<String>>,
@@ -125,6 +126,9 @@ impl Database {
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
         let recovered = open::recover(path.as_ref(), options)?;
+        let block_cache = Arc::new(crate::block_cache::BlockCache::new(
+            recovered.options.block_cache_bytes,
+        ));
         let window = match recovered.options.durability_window {
             Some(window)
                 if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
@@ -151,6 +155,7 @@ impl Database {
                 recovered.options.io.wal_group_commit_interval,
                 recovered.options.io.hot_segment_seal_threshold,
                 recovered.options.io.hot_segment_seal_bytes,
+                Arc::clone(&block_cache),
                 window.clone(),
             )?);
         }
@@ -168,6 +173,7 @@ impl Database {
             store: recovered.store,
             router: Arc::new(recovered.router),
             quarantined_blocks: recovered.quarantined_blocks.clone(),
+            block_cache,
             shards,
             branches,
             indexes: Indexes::new(partitions, recovered.options.reverse_index.clone()),
@@ -1175,12 +1181,8 @@ impl Database {
         match view {
             ReadView::Live => {
                 let index = self.router.route(id);
-                let shard = self.shards[index].view();
-                if since_tombstone {
-                    shard.since_tombstone.get(&id).copied().unwrap_or(0)
-                } else {
-                    shard.revision_total.get(&id).copied().unwrap_or(0)
-                }
+                let (total, since) = self.shards[index].view().revision_counts(id);
+                if since_tombstone { since } else { total }
             }
             ReadView::Sealed(cut) => {
                 let index = self.router.route(id);
@@ -1265,10 +1267,12 @@ impl Database {
                         {
                             continue;
                         }
-                        let Some(claim) = claim_at(&loaded, *id, meta.revision) else {
-                            continue;
-                        };
-                        if claim.tags().get(tag) == Some(value) {
+                        // The row carries the tags: no claim body is read.
+                        let tagged = meta
+                            .tags
+                            .as_deref()
+                            .is_some_and(|tags| tags.contains(&(tag, value)));
+                        if tagged {
                             ids.push(*id);
                         }
                     }
@@ -1306,6 +1310,7 @@ impl Database {
             let Some(set) = loaded.ids_by_scope.get(&scope) else {
                 continue;
             };
+            let mut keys = Vec::new();
             for id in set {
                 let Some(meta) = latest_admitted_meta(&loaded, *id, &admit) else {
                     continue;
@@ -1313,10 +1318,10 @@ impl Database {
                 if meta.tombstone || meta.scope != scope {
                     continue;
                 }
-                if let Some(claim) = claim_at(&loaded, *id, meta.revision) {
-                    out.push(claim);
-                }
+                keys.push((*id, meta.revision));
             }
+            // One decode per page touched, not one per id (D-050-51).
+            out.extend(claims_at(&loaded, &keys));
         }
         out.sort_by_key(|claim| (claim.id(), claim.revision()));
         out
@@ -1326,7 +1331,7 @@ impl Database {
         let index = self.router.route(id);
         let loaded = self.shards[index].view();
         match view {
-            ReadView::Live => loaded.latest.get(&id).cloned(),
+            ReadView::Live => latest_claim(&loaded, id),
             ReadView::Sealed(cut) => {
                 let meta = latest_admitted_meta(&loaded, id, |session, revision| {
                     cut.admits_revision(session, revision)
@@ -1398,6 +1403,12 @@ impl Database {
         &self.quarantined_blocks
     }
 
+    /// What the sealed-block cache holds and how often reads missed it
+    /// (D-050-51).
+    pub fn block_cache_stats(&self) -> crate::block_cache::BlockCacheStats {
+        self.block_cache.stats()
+    }
+
     /// Session WALs that recovery replayed only up to a torn frame, with
     /// the reason. The commit in flight at the crash is the one lost; a
     /// copy of each log as found is kept as `sessions/{id}.wal.torn`.
@@ -1445,11 +1456,54 @@ impl Database {
         Ok(session.stamp_n(count)?)
     }
 
+    /// Turns feed keys into claims through the shard views, for the feed
+    /// index, which keeps keys only (D-050-51).
+    pub(crate) fn feed_resolver(&self) -> FeedResolver {
+        FeedResolver {
+            shards: self.shards.clone(),
+            router: Arc::clone(&self.router),
+        }
+    }
+
+    /// Every shard's published view, loaded one after another.
+    pub(crate) fn shard_views(&self) -> Vec<Arc<crate::shard_view::ShardView>> {
+        self.shards.iter().map(|shard| shard.view()).collect()
+    }
+
     fn all_claims(&self) -> Vec<Claim> {
         self.shards
             .iter()
             .flat_map(|shard| shard.snapshot())
             .collect()
+    }
+}
+
+/// Resolves feed keys to claims. Cheap to clone; a feed stream keeps one.
+#[derive(Clone)]
+pub(crate) struct FeedResolver {
+    shards: Vec<Arc<ShardQueue>>,
+    router: Arc<Router>,
+}
+
+impl FeedResolver {
+    /// The claims `keys` name, in `(session, revision)` order, which is
+    /// feed order. Each shard's keys are read in one pass, so a block is
+    /// decoded once however many of its claims the keys name.
+    pub(crate) fn resolve(&self, keys: &[crate::index::feed::FeedEntry]) -> Vec<Claim> {
+        let count = self.shards.len();
+        let mut by_shard: Vec<Vec<(NodeId, RevisionId)>> = vec![Vec::new(); count];
+        for key in keys {
+            by_shard[self.router.route(key.id)].push((key.id, key.revision));
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (shard, keys) in self.shards.iter().zip(by_shard) {
+            if !keys.is_empty() {
+                out.extend(claims_at(&shard.view(), &keys));
+            }
+        }
+        debug_assert_eq!(out.len(), keys.len(), "every feed key names a stored claim");
+        out.sort_by_key(|claim| (claim.session().0, claim.revision()));
+        out
     }
 }
 
@@ -1470,16 +1524,16 @@ impl LiveView {
     /// Latest live revision of `id`. `None` merges silent and buried; use
     /// [`Self::presence`] to tell them apart.
     pub fn fetch_latest(&self, id: NodeId) -> Option<Claim> {
-        self.shard(id)
-            .latest
-            .get(&id)
-            .filter(|claim| !claim.tombstone())
-            .cloned()
+        let shard = self.shard(id);
+        if shard.latest_meta(id)?.tombstone {
+            return None;
+        }
+        latest_claim(shard, id)
     }
 
     /// Silent, buried or present for `id` in this picture.
     pub fn presence(&self, id: NodeId) -> crate::presence::Presence {
-        crate::presence::latest_presence(self.shard(id).latest.get(&id).cloned())
+        crate::presence::latest_presence(latest_claim(self.shard(id), id))
     }
 
     /// Every stored revision of `id`, revision order.
@@ -1509,9 +1563,8 @@ impl LiveView {
             for id in set {
                 if kind.is_none_or(|wanted| {
                     loaded
-                        .latest
-                        .get(id)
-                        .is_some_and(|claim| claim.kind() == wanted)
+                        .latest_meta(*id)
+                        .is_some_and(|meta| &meta.kind == wanted)
                 }) {
                     ids.push(*id);
                 }
@@ -1539,9 +1592,8 @@ impl LiveView {
             for id in set {
                 if kind.is_none_or(|wanted| {
                     loaded
-                        .latest
-                        .get(id)
-                        .is_some_and(|claim| claim.kind() == wanted)
+                        .latest_meta(*id)
+                        .is_some_and(|meta| &meta.kind == wanted)
                 }) {
                     ids.push(*id);
                 }
@@ -1554,10 +1606,24 @@ impl LiveView {
 
     /// Latest live revision of each id in `scope`, id order.
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
-        self.live_ids(scope, None)
-            .into_iter()
-            .filter_map(|id| self.fetch_latest(id))
-            .collect()
+        let mut out = Vec::new();
+        for loaded in &self.shards {
+            let Some(set) = loaded.live_by_scope.get(&scope) else {
+                continue;
+            };
+            let keys: Vec<(NodeId, RevisionId)> = set
+                .iter()
+                .filter_map(|id| {
+                    let meta = loaded.latest_meta(*id)?;
+                    (!meta.tombstone).then_some((*id, meta.revision))
+                })
+                .collect();
+            // One decode per page touched, not one per id (D-050-51).
+            out.extend(claims_at(loaded, &keys));
+        }
+        out.sort_by_key(Claim::id);
+        out.dedup_by_key(|claim| claim.id());
+        out
     }
 }
 

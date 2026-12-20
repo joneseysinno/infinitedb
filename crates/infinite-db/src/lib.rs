@@ -17,6 +17,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
 pub mod block;
+pub mod block_cache;
 pub mod block_codec;
 pub mod branch;
 pub mod branch_overlay;
@@ -45,7 +46,6 @@ pub mod gc;
 pub mod group_commit;
 pub mod hlc;
 pub mod hlc_clock;
-pub mod id_index;
 pub mod ids;
 pub mod import;
 pub mod index;

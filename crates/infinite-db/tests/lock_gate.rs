@@ -55,9 +55,13 @@ fn eight_sessions_writing_unrelated_ids_take_no_shared_lock() {
 /// Indexes publish through `ArcSwap`. The wait condvar wakes a commit when
 /// the derivation thread finishes a batch. `write.rs` holds the D-050-25
 /// commit gate: embedded commits share it, a checkpoint takes it exclusive.
+/// `block_cache.rs` guards the database's decoded-block cache: a read of an
+/// evicted block, a seal, and a compaction take it, never a commit's
+/// publish (D-050-51).
 /// `durability.rs` exists only under an opt-in durability window
 /// (D-050-52): commits share its write hold so a cut is one instant.
 const ALLOWED_LOCK_FILES: &[&str] = &[
+    "block_cache.rs",
     "durability.rs",
     "lock_audit.rs",
     "session.rs",

@@ -169,6 +169,7 @@ pub struct ShardQueue {
 }
 
 impl ShardQueue {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         root: &Path,
         index: usize,
@@ -177,6 +178,7 @@ impl ShardQueue {
         interval: Duration,
         seal_claims: usize,
         seal_bytes: usize,
+        cache: Arc<crate::block_cache::BlockCache>,
     ) -> io::Result<Arc<Self>> {
         Self::spawn_with(
             root,
@@ -186,6 +188,7 @@ impl ShardQueue {
             interval,
             seal_claims,
             seal_bytes,
+            cache,
             None,
         )
     }
@@ -200,6 +203,7 @@ impl ShardQueue {
         interval: Duration,
         seal_claims: usize,
         seal_bytes: usize,
+        cache: Arc<crate::block_cache::BlockCache>,
         window: Option<Arc<crate::durability::DurabilityWindow>>,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
@@ -220,6 +224,7 @@ impl ShardQueue {
             Arc::clone(&view),
             seal_claims,
             seal_bytes,
+            cache,
         )?;
         state.set_window(window);
         let (tx, rx) = sync_channel(capacity.max(1));
@@ -555,6 +560,7 @@ mod tests {
             Duration::from_millis(200),
             usize::MAX,
             usize::MAX,
+            Arc::new(crate::block_cache::BlockCache::new(None)),
         )
         .unwrap();
         let claim = |id: u128| {
@@ -606,9 +612,17 @@ mod tests {
             )
         };
         {
-            let queue =
-                ShardQueue::spawn(dir.path(), 0, Vec::new(), 16, Duration::ZERO, 2, usize::MAX)
-                    .unwrap();
+            let queue = ShardQueue::spawn(
+                dir.path(),
+                0,
+                Vec::new(),
+                16,
+                Duration::ZERO,
+                2,
+                usize::MAX,
+                Arc::new(crate::block_cache::BlockCache::new(Some(0))),
+            )
+            .unwrap();
             // Session A: flushed, not yet published.
             queue.hold_batch(7, vec![claim(100)]).unwrap();
             queue.flush_held(7).unwrap();
@@ -632,6 +646,7 @@ mod tests {
             Duration::ZERO,
             usize::MAX,
             usize::MAX,
+            Arc::new(crate::block_cache::BlockCache::new(None)),
         )
         .unwrap();
         let mut ids: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();

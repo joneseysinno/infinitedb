@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::block::{BlockId, SealedBlock};
+use crate::block::{BlockId, DecodedBlock, Layout, PageRef, SealedBlock};
 use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
 use std::collections::HashSet;
@@ -13,27 +13,36 @@ const MAGIC: &[u8; 8] = b"IDB_BLK6";
 const SUM_MAGIC: &[u8; 8] = b"IDB_BSUM";
 const TRAILER_LEN: usize = 8 + 32;
 
-pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<()> {
+/// Write `block` durably at `path` and return its page layout.
+pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<Layout> {
+    write_decoded(path, block.id(), &block.decoded())
+}
+
+fn write_decoded(path: &Path, id: BlockId, block: &DecodedBlock) -> io::Result<Layout> {
     if let Some(parent) = path.parent() {
         crate::fsio::create_dir_all(parent)?;
     }
+    let ids = sorted_ids(block.claims());
     let mut bytes = Vec::new();
     bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&block.id.shard.to_le_bytes());
-    bytes.extend_from_slice(&block.id.local.to_le_bytes());
-    bytes.extend_from_slice(&(block.ids.len() as u32).to_le_bytes());
-    for id in block.ids.iter() {
+    bytes.extend_from_slice(&id.shard.to_le_bytes());
+    bytes.extend_from_slice(&id.local.to_le_bytes());
+    bytes.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for id in &ids {
         bytes.extend_from_slice(&id.raw().to_le_bytes());
     }
-    bytes.extend_from_slice(&(block.claims.len() as u32).to_le_bytes());
-    for claim in block.claims.iter() {
+    bytes.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    let mut spans = Vec::with_capacity(block.len());
+    for claim in block.claims() {
         let encoded = encode_claim(claim);
         let len = u32::try_from(encoded.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
         })?;
+        spans.push((bytes.len() as u64, len + 4));
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&encoded);
     }
+    let layout = Layout::build(block, &spans, &bytes);
     // Trailer (M6): a reader that predates it stops after the last claim
     // and never reads these bytes, so the block format stays 6.
     let sum = blake3::hash(&bytes);
@@ -47,7 +56,35 @@ pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<()> {
     fs::rename(tmp, path)?;
     // The caller truncates the tail next. Without this, a power loss can keep
     // the truncate and lose the rename, and the claims are in neither place.
-    crate::fsio::sync_parent(path)
+    crate::fsio::sync_parent(path)?;
+    Ok(layout)
+}
+
+/// Read one page of a block file back and check it against the sum taken
+/// when the block was written or opened (D-050-51).
+pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Claim>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(page.offset))?;
+    let mut bytes = vec![0u8; page.len as usize];
+    file.read_exact(&mut bytes)?;
+    if blake3::hash(&bytes).as_bytes()[..16] != page.sum {
+        return Err(corrupt("block page checksum mismatch"));
+    }
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        at: 0,
+    };
+    let mut claims = Vec::with_capacity(page.count as usize);
+    for _ in 0..page.count {
+        let len = cursor.u32()? as usize;
+        let encoded = cursor.take(len)?;
+        claims.push(decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?);
+    }
+    if cursor.left() != 0 {
+        return Err(corrupt("block page has trailing bytes"));
+    }
+    Ok(claims)
 }
 
 /// Bounds-checked reads over a block's bytes. Every count and length is
@@ -103,11 +140,44 @@ fn corrupt(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-pub fn read_block(path: &Path) -> io::Result<SealedBlock> {
-    decode_block(&fs::read(path)?)
+/// The sorted, distinct ids of `claims`: the id list a block file stores.
+fn sorted_ids(claims: &[crate::claim::Claim]) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = claims.iter().map(crate::claim::Claim::id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
-fn decode_block(bytes: &[u8]) -> io::Result<SealedBlock> {
+/// Read and check a block file. The block is pinned in memory.
+pub fn read_block(path: &Path) -> io::Result<SealedBlock> {
+    Ok(read_block_with_layout(path)?.0)
+}
+
+/// [`read_block`], with the file's page layout.
+pub fn read_block_with_layout(path: &Path) -> io::Result<(SealedBlock, Layout)> {
+    let bytes = fs::read(path)?;
+    let (id, decoded, spans) = decode_block(&bytes)?;
+    let layout = Layout::build(&decoded, &spans, &bytes);
+    Ok((
+        SealedBlock::from_decoded(id, std::sync::Arc::new(decoded)),
+        layout,
+    ))
+}
+
+/// Read a block file back after eviction. It must still be block `expect`.
+pub fn read_decoded(path: &Path, expect: BlockId) -> io::Result<DecodedBlock> {
+    let (id, decoded, _) = decode_block(&fs::read(path)?)?;
+    if id != expect {
+        return Err(corrupt("block file names a different block"));
+    }
+    Ok(decoded)
+}
+
+/// Where each claim's record sits in a block file: byte offset, length.
+type Spans = Vec<(u64, u32)>;
+
+/// The block, and where each claim's record sits, in decoded order.
+fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
     let mut cursor = Cursor { bytes, at: 0 };
     if cursor.take(8)? != MAGIC {
         return Err(corrupt("block magic mismatch"));
@@ -121,10 +191,13 @@ fn decode_block(bytes: &[u8]) -> io::Result<SealedBlock> {
     }
     let claim_count = cursor.count(4)?;
     let mut claims = Vec::with_capacity(claim_count);
+    let mut spans = Vec::with_capacity(claim_count);
     for _ in 0..claim_count {
+        let at = cursor.at as u64;
         let len = cursor.u32()? as usize;
         let encoded = cursor.take(len)?;
         let claim = decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?;
+        spans.push((at, len as u32 + 4));
         claims.push(claim);
     }
     let body_end = cursor.at;
@@ -141,11 +214,25 @@ fn decode_block(bytes: &[u8]) -> io::Result<SealedBlock> {
         }
         _ => return Err(corrupt("block has trailing bytes")),
     }
-    let block = SealedBlock::seal(shard, local, claims);
-    if block.ids.as_ref() != ids.as_slice() {
+    if sorted_ids(&claims) != ids {
         return Err(corrupt("block id filter does not match its claims"));
     }
-    Ok(block)
+    // Files are written in block order, so this keeps record i at claim i.
+    // A file in another order (none is written) is re-sorted, and its spans
+    // are reordered with it.
+    let decoded = DecodedBlock::new(claims.clone());
+    if decoded.claims() != claims.as_slice() {
+        let mut order: Vec<usize> = (0..claims.len()).collect();
+        let position: std::collections::HashMap<_, _> = decoded
+            .claims()
+            .iter()
+            .enumerate()
+            .map(|(at, claim)| (claim.residence_key(), at))
+            .collect();
+        order.sort_by_key(|at| position[&claims[*at].residence_key()]);
+        spans = order.into_iter().map(|at| spans[at]).collect();
+    }
+    Ok((BlockId { shard, local }, decoded, spans))
 }
 
 pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
@@ -160,6 +247,8 @@ pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
 pub struct ShardBlocks {
     /// Readable blocks in id order, each claim once.
     pub blocks: Vec<SealedBlock>,
+    /// The file and page layout of each block in `blocks`, same order.
+    pub files: Vec<(std::path::PathBuf, Layout)>,
     /// Blocks that failed to read, by the id their file name gives, with
     /// the reason. Their files stay where they are.
     pub corrupt: Vec<(BlockId, String)>,
@@ -199,9 +288,9 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
             continue;
         }
         let named = local_from_name(&text);
-        match read_block(&entry.path()) {
+        match read_block_with_layout(&entry.path()) {
             Ok(block) => {
-                out.newest_local = out.newest_local.max(Some(block.id.local)).max(named);
+                out.newest_local = out.newest_local.max(Some(block.0.id().local)).max(named);
                 blocks.push((entry.path(), block));
             }
             Err(err) => {
@@ -213,35 +302,50 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
         }
     }
     out.corrupt.sort_by_key(|(id, _)| *id);
-    blocks.sort_by_key(|(_, block)| block.id.local);
+    blocks.sort_by_key(|(_, (block, _))| block.id().local);
     let mut seen: HashSet<(NodeId, RevisionId)> = HashSet::new();
     let mut kept = Vec::with_capacity(blocks.len());
-    for (path, block) in blocks.into_iter().rev() {
-        let fresh = block
-            .claims
+    for (path, (block, layout)) in blocks.into_iter().rev() {
+        let decoded = block.decoded();
+        let fresh = decoded
+            .claims()
             .iter()
             .filter(|claim| !seen.contains(&claim.residence_key()))
             .count();
-        if fresh == 0 && !block.claims.is_empty() {
+        if fresh == 0 && !decoded.is_empty() {
             crate::fsio::remove_file(&path)?;
             continue;
         }
-        let block = if fresh == block.claims.len() {
-            block
+        let (block, layout) = if fresh == decoded.len() {
+            (block, layout)
         } else {
-            let claims = block
-                .claims
+            let claims = decoded
+                .claims()
                 .iter()
                 .filter(|claim| !seen.contains(&claim.residence_key()))
                 .cloned()
                 .collect();
-            SealedBlock::seal(block.id.shard, block.id.local, claims)
+            let trimmed = SealedBlock::seal(block.id().shard, block.id().local, claims);
+            // The file must hold what memory holds: an evicted block is
+            // read back from it (D-050-51). The claims dropped here are
+            // durable in a newer block, so rewriting in place loses none.
+            let layout = write_block(&path, &trimmed)?;
+            (trimmed, layout)
         };
-        seen.extend(block.claims.iter().map(|claim| claim.residence_key()));
-        kept.push(block);
+        seen.extend(
+            block
+                .decoded()
+                .claims()
+                .iter()
+                .map(|claim| claim.residence_key()),
+        );
+        kept.push((path, block, layout));
     }
     kept.reverse();
-    out.blocks = kept;
+    for (path, block, layout) in kept {
+        out.files.push((path, layout));
+        out.blocks.push(block);
+    }
     Ok(out)
 }
 
@@ -266,15 +370,32 @@ mod tests {
     fn a_block_roundtrips_and_stays_sorted() {
         let dir = tempfile::tempdir().unwrap();
         let block = SealedBlock::seal(2, 7, vec![claim(9, 2), claim(3, 1), claim(3, 4)]);
-        assert!(block.claims[0].id() <= block.claims[1].id());
-        let path = block_path(dir.path(), block.id);
+        let decoded = block.decoded();
+        assert!(decoded.claims()[0].id() <= decoded.claims()[1].id());
+        let path = block_path(dir.path(), block.id());
         write_block(&path, &block).unwrap();
         let loaded = read_block(&path).unwrap();
-        assert_eq!(loaded.id, block.id);
-        assert_eq!(loaded.claims.as_ref(), block.claims.as_ref());
-        assert_eq!(
-            loaded.ids.as_ref(),
-            &[NodeId::from_raw(3), NodeId::from_raw(9)]
-        );
+        assert_eq!(loaded.id(), block.id());
+        assert_eq!(loaded.decoded().claims(), decoded.claims());
+        let again = read_decoded(&path, block.id()).unwrap();
+        assert_eq!(again.claims(), decoded.claims());
+        assert!(read_decoded(&path, BlockId { shard: 2, local: 8 }).is_err());
+        let ids: Vec<NodeId> = sorted_ids(decoded.claims());
+        assert_eq!(ids, vec![NodeId::from_raw(3), NodeId::from_raw(9)]);
+    }
+
+    #[test]
+    fn a_trimmed_block_is_rewritten_so_the_file_matches_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = SealedBlock::seal(0, 1, vec![claim(1, 1), claim(2, 1)]);
+        let newer = SealedBlock::seal(0, 2, vec![claim(2, 1), claim(3, 1)]);
+        for block in [&older, &newer] {
+            write_block(&block_path(dir.path(), block.id()), block).unwrap();
+        }
+        let loaded = load_shard_blocks(dir.path(), 0).unwrap();
+        assert_eq!(loaded.blocks.len(), 2);
+        let reread = read_block(&block_path(dir.path(), older.id())).unwrap();
+        assert_eq!(reread.decoded().claims(), &[claim(1, 1)]);
+        assert_eq!(loaded.files[0].0, block_path(dir.path(), older.id()));
     }
 }

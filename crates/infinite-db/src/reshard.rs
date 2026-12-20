@@ -60,7 +60,7 @@ pub fn split_shard(
     // Newest block first, so a claim a crashed compaction left twice is
     // taken once (D-050-30).
     for block in loaded.blocks.iter().rev() {
-        for claim in block.claims.iter() {
+        for claim in block.decoded().claims() {
             if seen.insert(claim.residence_key()) {
                 claims.push(claim.clone());
             }
@@ -86,7 +86,7 @@ pub fn split_shard(
         clear_shard_files(root, child)?;
         for (local, chunk) in (1u64..).zip(half.chunks(SPLIT_BLOCK_CLAIMS)) {
             let block = SealedBlock::seal(child, local, chunk.to_vec());
-            write_block(&block_path(root, block.id), &block)?;
+            write_block(&block_path(root, block.id()), &block)?;
         }
     }
     crate::fsio::sync_parent(&shard_path(root, 0))?;
