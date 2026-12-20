@@ -170,11 +170,18 @@ impl BlockCache {
     }
 
     pub(crate) fn note_unpinned(&self, bytes: u64) {
-        let _ = self
-            .pinned
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
-                Some(now.saturating_sub(bytes))
-            });
+        let mut now = self.pinned.load(Ordering::Relaxed);
+        loop {
+            match self.pinned.compare_exchange_weak(
+                now,
+                now.saturating_sub(bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => now = seen,
+            }
+        }
     }
 }
 
