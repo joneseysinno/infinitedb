@@ -1177,3 +1177,41 @@ derive more index work at once.
 
 The same file through four writer sessions at a fixed 1,000 claims per
 commit takes 20.7-23 s and peaks at 3.79 GiB with `--stream`.
+
+### D-050-56 — Indexes are declared by claims in the graph
+
+Phase 6, first slice. The ledger stays neutral: what gets indexed is
+itself testimony, a claim of the reserved kind `index_recipe`, and the
+rows it asks for are a cache derived from the ledger.
+
+- **A recipe** (`IndexRecipe`, payload `IDXR` v1) names which tags get
+  `(scope, tag, value) -> ids` rows and which kinds get reverse rows. Each
+  is a `Select`: nothing, only these, or all. A later revision of the same
+  id changes the recipe; a tombstone removes it. A payload that does not
+  decode is refused at validation.
+- **The plan** (`Database::index_plan()`) is the union of the live
+  recipes. With no live recipe it indexes every tag, and reverse rows
+  follow `OpenOptions::reverse_index`, exactly as before this decision.
+  Once any recipe is live, only what some recipe names is indexed, and
+  `reverse_index` no longer applies.
+- **A commit that changes a recipe** settles the new plan before it
+  returns: it takes the commit gate exclusively, recomputes the plan from
+  every claim, and if it changed, switches every shard's tag filter and
+  rebuilds the tag index from the revision rows (which carry each
+  revision's tags, so no block is decoded), then rebuilds the incidence
+  under the new reverse policy. In replicated (`Required`) mode commits do
+  not take that gate, so the plan is settled at the next open. A failure
+  after the commit is `CommittedWithError`.
+- **Reads never change, only their speed.** Each shard view records the
+  tag filter its rows were built under. `find_by_tag` on a tag that
+  filter leaves out scans the shard's live revision rows and returns the
+  same ids an index would. `incident` on a kind without reverse rows keeps
+  returning `KindNotIndexed` (D-050-46).
+- **Open** loads shards under the tag selection cached in
+  `meta/index_plan.bin` (absent means all tags), then recomputes the plan
+  from the ledger and corrects the cache if it was stale. The file is
+  only a cache; deleting it costs one extra tag build at the next open.
+
+Measured on HITOS (1.1M claims, 4 writers, `--stream`), declaring a tag
+index for storey only and reverse rows for rooted IFC types only: see the
+ifcbench RESULTS section "Declared indexes".

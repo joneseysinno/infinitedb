@@ -195,6 +195,11 @@ impl ShardState {
         Ok(())
     }
 
+    /// Rebuild the published tag index under the current filter (D-050-56).
+    pub fn retag(&mut self) {
+        self.view.retag();
+    }
+
     pub fn compact(&mut self, policy: CompactionPolicy, tail_file: &mut File) -> io::Result<()> {
         self.seal(tail_file)?;
         let rewritten = crate::compaction::rewrite(

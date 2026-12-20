@@ -49,6 +49,7 @@ pub mod hlc_clock;
 pub mod ids;
 pub mod import;
 pub mod index;
+pub mod index_recipe;
 pub mod ingest;
 pub mod intent;
 pub mod io_thread;

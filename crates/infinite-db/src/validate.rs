@@ -29,6 +29,8 @@ pub enum ValidateError {
     },
     ChartShape,
     ChartMalformed,
+    /// An `index_recipe` claim whose payload is not a recipe (D-050-56).
+    IndexRecipeMalformed(crate::index_recipe::RecipeError),
     PlaceShape,
     PlaceKeyWithoutChart {
         container: NodeId,
@@ -103,6 +105,11 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
         KIND_CHART => validate_chart(claim),
         KIND_PLACE => validate_place(claim, catalog),
         KIND_JUDGMENT => validate_judgment(claim),
+        crate::index_recipe::KIND_INDEX_RECIPE if !claim.tombstone() => {
+            crate::index_recipe::IndexRecipe::decode(claim.payload())
+                .map(|_| ())
+                .map_err(ValidateError::IndexRecipeMalformed)
+        }
         _ => validate_generic(claim),
     }
 }

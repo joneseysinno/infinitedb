@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Indexes are declared by claims (D-050-56). A claim of kind `index_recipe`
+(`IndexRecipe::new().with_tags([..]).with_reverse_kinds([..]).claim(id, scope)`)
+names which tags get a tag index and which kinds get reverse rows. With no
+recipe, everything is indexed as before. Once a recipe is live, only what
+recipes name is indexed; the change is in force when its commit returns.
+Reads return the same results either way: `find_by_tag` on an undeclared tag
+scans instead. On HITOS, declaring storey plus rooted types took a 4-writer
+load from 21.7 s and 3.77 GiB to 12.9 s and 2.21 GiB.
+
+- `Database::index_plan()`, `Database::tag_indexed(tag)`.
+- New reserved kind `index_recipe`; a payload that is not a recipe is refused.
+- `meta/index_plan.bin` caches the last tag selection (rebuildable).
+
 Streaming ingest within a memory budget (D-050-55).
 `Database::ingest(claims, IngestOptions::default())` loads any iterator of
 claims on parallel lanes, holds at most a set number of bytes of them in

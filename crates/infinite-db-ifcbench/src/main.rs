@@ -55,6 +55,8 @@ BENCH OPTIONS:
   --ingest            load through Database::ingest (one lane per session,
                       self-sized batches, byte backpressure); implies --stream
   --ingest-target MS  commit time --ingest sizes batches for (default 250)
+  --declare           commit an index recipe first: a tag index for storey
+                      only, reverse rows for rooted types only (D-050-56)
   --memory-budget SIZE  OpenOptions::memory_budget (e.g. 512m)
   --ids MODE          ids for instances without a GlobalId: hashed (default)
                       or sequential (file-hash prefix + #n, keeps locality)
@@ -106,7 +108,7 @@ impl Flags {
             if let Some(name) = a.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
                     named.push((k.to_string(), Some(v.to_string())));
-                } else if matches!(name, "no-reads" | "stream" | "ingest") {
+                } else if matches!(name, "no-reads" | "stream" | "ingest" | "declare") {
                     named.push((name.to_string(), None));
                 } else {
                     named.push((name.to_string(), args.get(i + 1).cloned()));
@@ -157,6 +159,7 @@ impl Flags {
             skip_reads: self.has("no-reads"),
             stream: self.has("stream") || self.has("ingest"),
             ingest: self.has("ingest"),
+            declare: self.has("declare"),
             ingest_target_ms: self.num("ingest-target", 250)?,
             memory_budget: match self.get("memory-budget") {
                 Some(v) => Some(parse_bytes(v)?),
