@@ -71,7 +71,7 @@ pub struct OpenOptions {
     /// `1..=MAX_INDEX_PARTITIONS` (64). Not stored and independent of
     /// `shard_count`: the index is rebuilt at every open (D-050-47).
     pub index_partitions: usize,
-    /// Durability window (D-050-51), embedded mode only. `Some(d)`: a
+    /// Durability window (D-050-52), embedded mode only. `Some(d)`: a
     /// commit is visible when it returns and durable within about `d`; a
     /// crash loses at most the commits of the last window, always as a
     /// prefix in commit order. `Database::flush_durable` waits for it.
@@ -162,7 +162,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         if window_cut.is_some() {
             // A durability window wrote tails before their logs were
             // durable. Past the checkpoint, the cut logs are the truth:
-            // drop the tail there and let replay rebuild it (D-050-51).
+            // drop the tail there and let replay rebuild it (D-050-52).
             let keep = synced.unwrap_or(crate::write_queue::SHARD_MAGIC.len() as u64);
             if fs::metadata(&path).is_ok_and(|meta| meta.len() > keep) {
                 truncate_shard(&path, keep)?;

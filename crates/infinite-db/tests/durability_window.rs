@@ -1,4 +1,4 @@
-//! D-050-51: a durability window makes commits visible at once and durable
+//! D-050-52: a durability window makes commits visible at once and durable
 //! within a bound, and a crash keeps a prefix of them in commit order.
 //!
 //! A crash is simulated by leaking the database and its sessions (nothing

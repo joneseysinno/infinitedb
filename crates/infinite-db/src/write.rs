@@ -71,7 +71,7 @@ pub struct Database {
     /// The newest stamp any commit in this process has published, packed.
     /// A session opened later starts its clock past it (D-050-50).
     newest_committed: Mutex<u128>,
-    /// Durability window (D-050-51); `None` syncs every commit's log.
+    /// Durability window (D-050-52); `None` syncs every commit's log.
     window: Option<Arc<crate::durability::DurabilityWindow>>,
     checkpoint_commits: u64,
     /// Adaptive checkpoint pacing (D-050-49): how long the last checkpoint
@@ -239,7 +239,7 @@ impl Database {
             .or_else(|| self.window.as_ref().and_then(|window| window.last_error()))
     }
 
-    /// Wait until every commit returned so far is durable (D-050-51).
+    /// Wait until every commit returned so far is durable (D-050-52).
     ///
     /// Without a durability window each commit is durable when it returns,
     /// so this does nothing.
@@ -461,7 +461,7 @@ impl Database {
     pub fn open_session(&self) -> Result<WriteSession, EngineError> {
         let session = match &self.window {
             // Minted and registered under one hold, so a durability cut
-            // either lists this session or predates it (D-050-51).
+            // either lists this session or predates it (D-050-52).
             Some(window) => {
                 let _hold = window.write_hold();
                 let session = WriteSession::open(&self.watermarks, Arc::clone(&self.store))?;
@@ -567,7 +567,7 @@ impl Database {
         }
         session.sync_wal()?;
         if let Some(window) = &self.window {
-            // Durable only once a cut names it (D-050-51).
+            // Durable only once a cut names it (D-050-52).
             window.flush()?;
         }
         let medium = select_medium(&self.fast_path, self.fast_path.enabled, &self.stats);

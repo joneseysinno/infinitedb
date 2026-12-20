@@ -53,7 +53,7 @@ BENCH OPTIONS:
   --index-partitions N  incidence partitions (index threads); default 0 =
                       one per CPU
   --durability-window MS  commits are visible at once and durable within
-                      MS milliseconds (D-050-51); default: durable on return
+                      MS milliseconds (D-050-52); default: durable on return
   --json PATH         also write the results as JSON
 ";
 

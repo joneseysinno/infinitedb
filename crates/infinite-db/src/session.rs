@@ -608,7 +608,7 @@ struct SessionInner {
     store: Arc<SessionWalStore>,
     handles: AtomicUsize,
     finished: AtomicBool,
-    /// Durability window (D-050-51): closing flushes it first, so a closed
+    /// Durability window (D-050-52): closing flushes it first, so a closed
     /// log never holds a group no cut covers.
     window: std::sync::OnceLock<Arc<crate::durability::DurabilityWindow>>,
 }
@@ -854,7 +854,7 @@ impl WriteSession {
         let _ = self.inner.window.set(window);
     }
 
-    /// Write the log group without an fsync (D-050-51).
+    /// Write the log group without an fsync (D-050-52).
     pub(crate) fn write_wal_group(&self) -> std::io::Result<()> {
         let mut writer = unwrap_lock(self.inner.writer.as_ref());
         let Some(writer) = writer.as_mut() else {

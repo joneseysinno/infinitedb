@@ -1,5 +1,5 @@
 //! Durability window: commits visible at once, durable within a bound
-//! (D-050-51).
+//! (D-050-52).
 //!
 //! With `OpenOptions::durability_window` set (embedded mode only), a
 //! commit writes its session-log group without an fsync and publishes. A
@@ -278,7 +278,7 @@ fn flusher(window: std::sync::Weak<DurabilityWindow>) {
     }
 }
 
-/// Recovery's half (D-050-51): cut every session log to `cut` before replay.
+/// Recovery's half (D-050-52): cut every session log to `cut` before replay.
 pub fn apply_cut(root: &Path, cut: &DurabilityCut, sessions: &[SessionId]) -> io::Result<()> {
     for session in sessions {
         let len = match cut.lens.get(&session.0) {

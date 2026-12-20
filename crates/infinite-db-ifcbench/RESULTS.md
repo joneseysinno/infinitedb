@@ -267,7 +267,7 @@ its cost grows with shards and sessions, so with one-claim commits it took
 most of the wall time.
 
 
-With a durability window (D-050-51), `--batch 1 --durability-window 5`,
+With a durability window (D-050-52), `--batch 1 --durability-window 5`,
 same machine. Raw output: `stream_window.txt`.
 
 | claims per commit | 1 session | 4 sessions | 8 sessions |

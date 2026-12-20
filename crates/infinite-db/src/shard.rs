@@ -33,7 +33,7 @@ pub struct ShardState {
     seal_bytes: usize,
     held: std::collections::BTreeMap<u64, HeldBatch>,
     /// A block is durable at once, so under a durability window every log
-    /// group it may hold is flushed first (D-050-51).
+    /// group it may hold is flushed first (D-050-52).
     window: Option<Arc<crate::durability::DurabilityWindow>>,
 }
 

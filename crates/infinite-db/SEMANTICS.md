@@ -966,7 +966,7 @@ have no causal order and the stamp decides. The seed is per process; a
 reopen starts from zero, which is safe while the wall clock moves forward
 across the restart.
 
-### D-050-51 — A durability window: visible at once, durable within a bound
+### D-050-52 — A durability window: visible at once, durable within a bound
 
 `OpenOptions::durability_window: Option<Duration>` (default `None`,
 embedded mode only). With `Some(d)`, a commit writes its session-log group

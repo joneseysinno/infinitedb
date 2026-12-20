@@ -16,7 +16,7 @@ fn run(lanes: u128, index: bool) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(64),
-        // DW=<ms>: durability window (D-050-51).
+        // DW=<ms>: durability window (D-050-52).
         durability_window: std::env::var("DW")
             .ok()
             .and_then(|v| v.parse().ok())

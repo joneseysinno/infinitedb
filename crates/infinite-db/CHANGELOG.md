@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Commits can be visible at once and durable within a bound (D-050-51).
+Commits can be visible at once and durable within a bound (D-050-52).
 `OpenOptions::durability_window: Some(d)` (embedded mode, default `None`)
 writes each commit's log without an fsync and flushes all sessions within
 `d`. A crash loses at most the last window, always as a prefix of commits

@@ -86,7 +86,7 @@ pub struct SessionWalWriter {
     pending: Vec<u8>,
     poisoned: bool,
     /// Bytes known to be on disk. Below `committed_len` only while a
-    /// durability window (D-050-51) has written a group it has not synced.
+    /// durability window (D-050-52) has written a group it has not synced.
     synced_len: u64,
 }
 
@@ -215,7 +215,7 @@ impl SessionWalWriter {
         }
     }
 
-    /// Write the pending batch and header without an fsync (D-050-51).
+    /// Write the pending batch and header without an fsync (D-050-52).
     ///
     /// The group is committed in memory at once; [`Self::sync_written`]
     /// makes it durable later. Recovery keeps only what a durability cut
@@ -402,7 +402,7 @@ impl SessionWalReader {
     }
 }
 
-/// Cut a session log back to `len` bytes, if it is longer (D-050-51).
+/// Cut a session log back to `len` bytes, if it is longer (D-050-52).
 ///
 /// Recovery uses this to drop groups a durability window wrote after the
 /// last durability cut, before it reads any frame.

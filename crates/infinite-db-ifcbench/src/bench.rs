@@ -27,7 +27,7 @@ pub struct Options {
     pub reverse_index: ReverseIndex,
     /// Incidence partitions; 0 = one per CPU.
     pub index_partitions: usize,
-    /// Durability window in ms (D-050-51); `None` syncs every commit.
+    /// Durability window in ms (D-050-52); `None` syncs every commit.
     pub durability_window_ms: Option<u64>,
 }
 
