@@ -41,6 +41,9 @@ use crate::write_queue::{
 
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
+    /// Fixed when the database is created and recorded in
+    /// `meta/shard_count.bin`. Opening with a different count fails with
+    /// `StorageError::ShardCountMismatch` (D-050-29). Zero means one.
     pub shard_count: usize,
     pub replication: ReplicationGatePolicy,
     pub io: IoThreadConfig,
@@ -84,13 +87,14 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
             }
         }
     }
-    fs::create_dir_all(root)?;
+    crate::fsio::create_dir_all(root)?;
     format::ensure_v6(root)?;
     crate::checkpoint::discard_tmp(root);
     crate::commit_log::discard_tmp(root);
     let converted_v1 = crate::commit_log::convert_v1_if_needed(root)?;
     let checkpoint = crate::checkpoint::load(root)?;
     let shard_count = options.shard_count.max(1);
+    format::settle_shard_count(root, shard_count)?;
     let mut options = options;
     options.shard_count = shard_count;
     let mut tails = Vec::with_capacity(shard_count);

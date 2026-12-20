@@ -12,7 +12,7 @@ const MAGIC: &[u8; 8] = b"IDB_BLK6";
 
 pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::fsio::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
     let mut file = File::create(&tmp)?;
@@ -37,21 +37,7 @@ pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<()> {
     fs::rename(tmp, path)?;
     // The caller truncates the tail next. Without this, a power loss can keep
     // the truncate and lose the rename, and the claims are in neither place.
-    sync_parent(path)
-}
-
-fn sync_parent(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    crate::fsio::sync_parent(path)
 }
 
 pub fn read_block(path: &Path) -> io::Result<SealedBlock> {

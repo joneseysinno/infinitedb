@@ -2,8 +2,8 @@
 //! until a merge admits them.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -30,7 +30,7 @@ struct State {
 impl BranchStore {
     pub fn open(root: &Path) -> io::Result<Self> {
         let dir = root.join("branches");
-        fs::create_dir_all(&dir)?;
+        crate::fsio::create_dir_all(&dir)?;
         let registry = read_registry(&dir.join("registry.bin"))?;
         let mut overlays = BTreeMap::new();
         for branch in registry.iter() {
@@ -219,9 +219,7 @@ fn write_registry(path: &Path, registry: &BranchRegistry) -> io::Result<()> {
         }
         bytes.extend_from_slice(&branch.forked_at.stamp().pack().to_le_bytes());
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, path)
+    crate::fsio::write_atomic(path, &bytes)
 }
 
 fn read_overlay(path: &Path) -> io::Result<BTreeMap<NodeId, Vec<Claim>>> {
@@ -247,20 +245,18 @@ fn read_overlay(path: &Path) -> io::Result<BTreeMap<NodeId, Vec<Claim>>> {
     Ok(out)
 }
 
+/// Rewritten whole, so it goes through tmp and rename: an in-place
+/// truncate would lose the overlay to a crash mid-write.
 fn write_overlay(path: &Path, overlay: &BTreeMap<NodeId, Vec<Claim>>) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
+    let mut out = Vec::new();
     for claims in overlay.values() {
         for claim in claims {
             let bytes = encode_claim(claim);
-            file.write_all(&(bytes.len() as u32).to_le_bytes())?;
-            file.write_all(&bytes)?;
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
         }
     }
-    file.sync_all()
+    crate::fsio::write_atomic(path, &out)
 }
 
 fn read_u64(bytes: &[u8], at: &mut usize) -> io::Result<u64> {

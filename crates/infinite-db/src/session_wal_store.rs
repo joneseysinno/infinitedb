@@ -292,8 +292,7 @@ impl SessionWalStore {
         session: SessionId,
         record: &SessionWalRetirement,
     ) -> io::Result<()> {
-        fs::create_dir_all(self.root.join("sessions"))?;
-        fs::write(retirement_path(&self.root, session), record.encode())
+        crate::fsio::write_atomic(&retirement_path(&self.root, session), &record.encode())
     }
 
     pub fn defer_persist(&self) -> bool {
@@ -317,19 +316,13 @@ impl SessionWalStore {
     }
 
     pub fn remove_retire_marker(&self, session: SessionId) -> io::Result<()> {
-        let path = retirement_path(&self.root, session);
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
+        crate::fsio::remove_file(&retirement_path(&self.root, session))?;
         unwrap_write(&self.retirements).remove(&session.0);
         Ok(())
     }
 
     pub fn remove_log_files(&self, session: SessionId) -> io::Result<()> {
-        let wal = wal_path(&self.root, session);
-        if wal.exists() {
-            fs::remove_file(wal)?;
-        }
+        crate::fsio::remove_file(&wal_path(&self.root, session))?;
         self.remove_retire_marker(session)
     }
 
@@ -349,15 +342,9 @@ impl SessionWalStore {
             return Ok(false);
         }
         drop(record);
-        let path = wal_path(&self.root, session);
-        if path.exists() {
-            fs::remove_file(&path)?;
-            self.remove_retire_marker(session)?;
-            Ok(true)
-        } else {
-            self.remove_retire_marker(session)?;
-            Ok(false)
-        }
+        let removed = crate::fsio::remove_file(&wal_path(&self.root, session))?;
+        self.remove_retire_marker(session)?;
+        Ok(removed)
     }
 
     /// After a checkpoint, delete idle logs whose last frame is an intent.

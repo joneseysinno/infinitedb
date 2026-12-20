@@ -69,7 +69,7 @@ pub struct CommitLog {
 impl CommitLog {
     pub fn open(root: &Path) -> io::Result<Self> {
         let dir = root.join("meta");
-        fs::create_dir_all(&dir)?;
+        crate::fsio::create_dir_all(&dir)?;
         discard_tmp(root);
         let path = dir.join("commits.bin");
         let records = if path.exists() {
@@ -217,6 +217,7 @@ fn open_log(path: &Path) -> io::Result<File> {
     if file.metadata()?.len() == 0 {
         file.write_all(MAGIC_V2)?;
         file.sync_all()?;
+        crate::fsio::sync_parent(path)?;
     }
     Ok(file)
 }
@@ -234,15 +235,7 @@ pub fn discard_tmp(root: &Path) {
 }
 
 fn fsync_meta_dir(root: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(root.join("meta"))?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-    }
-    Ok(())
+    crate::fsio::sync_dir(&root.join("meta"))
 }
 
 /// Replace `meta/commits.bin` with `records`. Recovery uses this after
@@ -250,7 +243,7 @@ fn fsync_meta_dir(root: &Path) -> io::Result<()> {
 /// tmp, fsync, rename. The `CommitLog` worker is not open yet.
 pub fn rewrite(root: &Path, records: &[CommitRecord]) -> io::Result<()> {
     let dir = root.join("meta");
-    fs::create_dir_all(&dir)?;
+    crate::fsio::create_dir_all(&dir)?;
     let tmp = tmp_path(root);
     let bytes = encode_v2(records);
     {

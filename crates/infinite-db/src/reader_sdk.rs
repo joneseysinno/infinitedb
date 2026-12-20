@@ -96,10 +96,7 @@ impl FeedConsumer {
             bytes.extend_from_slice(&session.0.to_le_bytes());
             bytes.extend_from_slice(&revision.stamp().pack().to_le_bytes());
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, bytes)
+        crate::fsio::write_atomic(path, &bytes)
     }
 
     pub fn load_cursor(path: &Path) -> io::Result<Self> {

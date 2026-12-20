@@ -35,11 +35,80 @@ pub fn ensure_v6(root: &Path) -> io::Result<()> {
     if read_format(root)? == Some(FORMAT_VERSION_V6) {
         return Ok(());
     }
-    let path = marker(root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V6.to_le_bytes())
+}
+
+const SHARD_COUNT_FILE: &str = "shard_count.bin";
+
+fn shard_count_marker(root: &Path) -> std::path::PathBuf {
+    root.join("meta").join(SHARD_COUNT_FILE)
+}
+
+/// The recorded shard count, if the database has one.
+pub fn read_shard_count(root: &Path) -> io::Result<Option<usize>> {
+    let path = shard_count_marker(root);
+    if !path.exists() {
+        return Ok(None);
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, FORMAT_VERSION_V6.to_le_bytes())?;
-    fs::rename(tmp, path)
+    let bytes = fs::read(path)?;
+    let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shard_count.bin must be 4 bytes",
+        ));
+    };
+    match u32::from_le_bytes(raw) {
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shard_count.bin records zero shards",
+        )),
+        count => Ok(Some(count as usize)),
+    }
+}
+
+/// The lowest shard count the files under `shards/` allow: one past the
+/// highest shard index that has a tail log or a block directory.
+fn shard_floor(root: &Path) -> io::Result<usize> {
+    let dir = root.join("shards");
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut floor = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let text = name.to_string_lossy();
+        let stem = text.strip_suffix(".log").unwrap_or(&text);
+        if let Ok(index) = stem.parse::<usize>() {
+            floor = floor.max(index.saturating_add(1));
+        }
+    }
+    Ok(floor)
+}
+
+/// Check `requested` against the database's shard count and record it on
+/// first open (D-050-29). A database from before the record existed is
+/// accepted when its shard files fit in `requested`, and the count is
+/// recorded from then on.
+pub(crate) fn settle_shard_count(
+    root: &Path,
+    requested: usize,
+) -> Result<(), crate::storage_error::StorageError> {
+    use crate::storage_error::StorageError;
+    if let Some(stored) = read_shard_count(root)? {
+        if stored != requested {
+            return Err(StorageError::ShardCountMismatch { stored, requested });
+        }
+        return Ok(());
+    }
+    let floor = shard_floor(root)?;
+    if floor > requested {
+        return Err(StorageError::ShardCountMismatch {
+            stored: floor,
+            requested,
+        });
+    }
+    let count = u32::try_from(requested)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shard_count exceeds u32"))?;
+    crate::fsio::write_atomic(&shard_count_marker(root), &count.to_le_bytes())?;
+    Ok(())
 }

@@ -7,13 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::snapshot::{Snapshot, decode_snapshot, encode_snapshot};
 
 pub fn save_snapshot(root: &Path, snapshot: &Snapshot) -> io::Result<()> {
-    let path = path_for(root, snapshot.id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, encode_snapshot(snapshot))?;
-    fs::rename(tmp, path)
+    crate::fsio::write_atomic(&path_for(root, snapshot.id), &encode_snapshot(snapshot))
 }
 
 pub fn load_snapshot(root: &Path, id: u64) -> io::Result<Snapshot> {

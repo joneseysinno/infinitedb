@@ -14,7 +14,7 @@
 //! handle made session open and close pay an extra flush, so the WAL uses
 //! one `sync_all` instead.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,18 +82,21 @@ pub struct SessionWalWriter {
 impl SessionWalWriter {
     pub fn open(root: &Path, session: SessionId) -> io::Result<Self> {
         let dir = root.join("sessions");
-        fs::create_dir_all(&dir)?;
+        crate::fsio::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.wal", session.0));
         Self::open_at_path(session, path)
     }
 
     fn open_at_path(session: SessionId, path: PathBuf) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        let mut file = options.open(&path)?;
+        let (mut file, created) = crate::fsio::open_or_create(&path)?;
         let committed_len = if path.metadata()?.len() == 0 {
             file.write_all(MAGIC)?;
             file.write_all(&HEADER_LEN.to_le_bytes())?;
+            file.sync_all()?;
+            if created {
+                // A new session's first commit must not vanish with its file.
+                crate::fsio::sync_parent(&path)?;
+            }
             HEADER_LEN
         } else {
             read_header(&mut file, &path)?
