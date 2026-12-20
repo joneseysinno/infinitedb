@@ -50,6 +50,8 @@ BENCH OPTIONS:
                       or sequential (file-hash prefix + #n, keeps locality)
   --reverse-index R   all (default) or rooted: node -> claim rows only for
                       types with a GlobalId, not geometry
+  --index-partitions N  incidence partitions (index threads); default 0 =
+                      one per CPU
   --json PATH         also write the results as JSON
 ";
 
@@ -139,6 +141,7 @@ impl Flags {
             workdir: self.get("workdir").map(PathBuf::from),
             skip_reads: self.has("no-reads"),
             reverse_index: infinite_db::ReverseIndex::All,
+            index_partitions: self.num("index-partitions", 0)?,
         })
     }
 
@@ -268,9 +271,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         }
     );
     println!(
-        "options: batch={} shards={} checkpoint={} samples={} read_threads={} cpus={}",
+        "options: batch={} shards={} index_partitions={} checkpoint={} samples={} read_threads={} cpus={}",
         base.batch,
         base.shards,
+        base.index_partitions,
         base.checkpoint_commits,
         base.samples,
         base.read_threads,

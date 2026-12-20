@@ -55,24 +55,44 @@ impl IncidenceIndex {
             .push_back(row);
     }
 
-    /// [`Self::from_claims`] under a reverse-index policy.
-    pub fn from_claims_with(claims: &[Claim], policy: &crate::options::ReverseIndex) -> Self {
+    /// [`Self::from_claims`] under a reverse-index policy, keeping only the
+    /// rows whose node `keep` accepts.
+    pub fn from_claims_with(
+        claims: &[Claim],
+        policy: &crate::options::ReverseIndex,
+        keep: impl Fn(NodeId) -> bool,
+    ) -> Self {
         let mut index = Self::default();
         let mut ordered: Vec<&Claim> = claims.iter().collect();
         ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
         for claim in ordered {
-            index.admit_one_with(claim, policy);
+            index.admit_one_with(claim, policy, &keep);
         }
         index
     }
 
-    /// Admit `claim` if its kind is indexed. A claim of a kind that is not
-    /// indexed still records its revision when an earlier revision of the
-    /// same id left rows, so those rows stop being live; otherwise it is
+    /// Admit `claim` if its kind is indexed, with rows only for the nodes
+    /// `keep` accepts (a partition keeps the nodes that route to it). Its
+    /// revision is always recorded, so rows an earlier revision left here
+    /// stop being live even when this revision's rows land elsewhere. A
+    /// claim of a kind that is not indexed records its revision only when
+    /// an earlier revision of the same id left rows; otherwise it is
     /// skipped entirely.
-    pub fn admit_one_with(&mut self, claim: &Claim, policy: &crate::options::ReverseIndex) {
+    pub fn admit_one_with(
+        &mut self,
+        claim: &Claim,
+        policy: &crate::options::ReverseIndex,
+        keep: impl Fn(NodeId) -> bool,
+    ) {
         if policy.indexes(claim.kind().as_str()) {
-            self.admit_one(claim);
+            self.revisions.entry(claim.id()).or_default().push((
+                claim.revision(),
+                claim.session(),
+                claim.tombstone(),
+            ));
+            if !claim.tombstone() {
+                self.insert_claim_where(claim, keep);
+            }
         } else if self.by_claim.contains_key(&claim.id()) {
             self.revisions.entry(claim.id()).or_default().push((
                 claim.revision(),
@@ -162,8 +182,15 @@ impl IncidenceIndex {
     }
 
     fn insert_claim(&mut self, claim: &Claim) {
+        self.insert_claim_where(claim, |_| true);
+    }
+
+    fn insert_claim_where(&mut self, claim: &Claim, keep: impl Fn(NodeId) -> bool) {
         for endpoint in claim.endpoints() {
             let node = endpoint.node();
+            if !keep(node) {
+                continue;
+            }
             let row = IncidenceRow {
                 node,
                 claim: claim.id(),

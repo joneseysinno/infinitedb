@@ -22,6 +22,34 @@ Parsing the 64 MB file takes about 0.3 s (3.5 million instances/s). Building
 the 1.1 million claims takes about 0.7 s. All the time after that is
 infinite-db.
 
+## Rows routed by node, partition count per open (D-050-47)
+
+Incidence rows now live in the partition of the node they index, so
+`incident(x)` reads one partition, and `--index-partitions N` picks the
+count. Full file, all kinds reverse-indexed, hashed ids. Every reopen
+verified every claim. Single runs; repeating the 8-partition run moved
+ingest by about 10% (36.3 s, then 40.5 s with 1 writer).
+
+| index partitions | writers | ingest | commit p50 | index catch-up | reopen | incident p50 / p99 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8, routed by claim (PR 10) | 1 | 45.6 s | 29.1 ms | 1.6 ms | 14.9 s | 15.0 µs / 28.0 ms |
+| 8, routed by claim (PR 10) | 4 | 40.7 s | 109.8 ms | 19.8 ms | 14.7 s | 14.8 µs / 27.5 ms |
+| 1 | 1 | 31.2 s | 17.7 ms | 372 ms | 18.1 s | |
+| 1 | 4 | 30.8 s | 76.4 ms | 826 ms | 17.0 s | |
+| 4 (one per CPU) | 1 | 37.5 s | 23.1 ms | 6.7 ms | 12.6 s | |
+| 4 (one per CPU) | 4 | 30.7 s | 72.3 ms | 32.1 ms | 12.0 s | |
+| 8 | 1 | 36.3 s | 22.8 ms | 1.0 µs | 12.6 s | 4.8 µs / 16.8 ms |
+| 8 | 4 | 31.4 s | 75.8 ms | 1.5 µs | 12.2 s | 4.9 µs / 16.4 ms |
+| 16 | 4 | 35.5 s | 87.2 ms | 1.7 ms | 13.9 s | |
+
+- `incident` is back to its single-index speed (p50 4.8 µs) and its p99
+  fell from 28 ms to 17 ms, because a read asks one partition.
+- On this 4 vCPU machine the partition count barely moves ingest. With one
+  partition the index falls behind (0.4 to 0.8 s of catch-up after the last
+  commit), but commits don't wait for it, so ingest is not slower. More
+  partitions shorten that catch-up and reopen (18 s to 12.5 s). The write
+  path, not the index, sets the ingest time now.
+
 ## Lazy, per-shard, selective indexing (D-050-46)
 
 Recorded after indexing moved behind the commit (commits no longer wait),

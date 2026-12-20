@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Incidence rows route by the node they index (D-050-47), so `incident(x)`
+reads and waits on one partition instead of asking every one, and the
+partition count is chosen at each open.
+
+- `OpenOptions::index_partitions`: incidence partitions, each on its own
+  thread. 0 (the default) means one per available CPU; at most
+  `MAX_INDEX_PARTITIONS` (64). It is not stored and is independent of
+  `shard_count`. `Database::index_partitions()` reports it.
+- A revision that points an edge at another node retires the old row in
+  the old node's partition; the global worker keeps one `u64` per claim id
+  to know where a claim's rows went.
+
 Indexes derive lazily, per shard, and only for the kinds you choose
 (D-050-46). The full HITOS IFC model (1.1M claims) loads in 45.6 s with one
 writer instead of 134.6 s, and in 28.7 s with four writers and a reverse
