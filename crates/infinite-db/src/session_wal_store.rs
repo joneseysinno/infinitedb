@@ -110,6 +110,7 @@ pub struct SessionWalStore {
     root: PathBuf,
     retirements: RwLock<BTreeMap<u32, Arc<Mutex<SessionWalRetirement>>>>,
     quarantined: Mutex<BTreeMap<u32, String>>,
+    torn: Mutex<BTreeMap<u32, String>>,
     live: Mutex<BTreeSet<u32>>,
     writers: Mutex<BTreeMap<u32, std::sync::Weak<Mutex<Option<SessionWalWriter>>>>>,
     held: Mutex<BTreeSet<u32>>,
@@ -140,6 +141,7 @@ impl SessionWalStore {
             root,
             retirements: RwLock::new(BTreeMap::new()),
             quarantined: Mutex::new(BTreeMap::new()),
+            torn: Mutex::new(BTreeMap::new()),
             live: Mutex::new(BTreeSet::new()),
             writers: Mutex::new(BTreeMap::new()),
             held: Mutex::new(BTreeSet::new()),
@@ -455,6 +457,15 @@ impl SessionWalStore {
             }
         }
         Ok(())
+    }
+
+    /// Recovery replayed `session` up to a torn frame (H4).
+    pub fn note_torn(&self, session: SessionId, message: impl Into<String>) {
+        unwrap_lock(&self.torn).insert(session.0, message.into());
+    }
+
+    pub fn torn(&self) -> BTreeMap<u32, String> {
+        unwrap_lock(&self.torn).clone()
     }
 
     pub fn quarantine(&self, session: SessionId, message: impl Into<String>) {

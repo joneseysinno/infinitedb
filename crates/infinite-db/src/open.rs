@@ -134,10 +134,19 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
 
     for session in wal_ids {
         match SessionWalReader::open(root, session)
-            .and_then(|reader| reader.read_committed_frames())
+            .and_then(|reader| reader.read_recoverable_frames())
         {
             Err(err) => store.quarantine(session, err.to_string()),
-            Ok(frames) => {
+            Ok(recovered) => {
+                if let Some(torn) = &recovered.torn {
+                    // Keep the log as found before recovery truncates it.
+                    let wal = root.join("sessions").join(format!("{}.wal", session.0));
+                    let kept = wal.with_extension("wal.torn");
+                    fs::copy(&wal, &kept)?;
+                    crate::fsio::sync_parent(&kept)?;
+                    store.note_torn(session, format!("{} at byte {}", torn.reason, torn.offset));
+                }
+                let frames = recovered.frames;
                 let (groups, trailing) = split_frames(frames);
                 for (group, checkpoint) in groups {
                     wal_commits.push(WalCommit {

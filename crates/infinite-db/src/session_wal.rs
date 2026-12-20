@@ -7,7 +7,15 @@
 //! Append encodes into an in-memory batch. `sync_group` writes that batch
 //! once, writes the committed-length header, and fsyncs once. Replay reads
 //! only up to the committed length, so a crash between append and
-//! `sync_group` loses the tail. A checksum mismatch is corruption.
+//! `sync_group` loses the tail.
+//!
+//! `sync_group` writes frames and header and fsyncs once, so after a power
+//! loss the header can name bytes that never reached the disk. Recovery
+//! reads frames in order and stops at the first one that is incomplete, runs
+//! past the committed length, or fails its checksum (D-050-32). Frames
+//! before it were fsynced by earlier groups; only the group in flight, which
+//! no caller saw succeed, is lost. The live strict reader still treats a bad
+//! frame as corruption.
 //!
 //! Creating a new log writes the header without an extra fsync; the first
 //! `sync_group` is the durability barrier. On Windows a write-through
@@ -312,8 +320,18 @@ impl SessionWalReader {
     }
 
     pub fn read_committed_frames(&self) -> io::Result<Vec<SessionWalFrame>> {
+        let recovered = self.read_recoverable_frames()?;
+        match recovered.torn {
+            None => Ok(recovered.frames),
+            Some(torn) => Err(io::Error::new(io::ErrorKind::InvalidData, torn.reason)),
+        }
+    }
+
+    /// The frames up to the first torn one, and where it was (H4). A bad
+    /// magic or an I/O error is still an error.
+    pub fn read_recoverable_frames(&self) -> io::Result<RecoveredFrames> {
         if !self.path.exists() {
-            return Ok(Vec::new());
+            return Ok(RecoveredFrames::default());
         }
         let mut file = File::open(&self.path)?;
         let durable_len = read_header(&mut file, &self.path)?;
@@ -356,33 +374,66 @@ fn read_header(file: &mut File, path: &Path) -> io::Result<u64> {
     Ok(u64::from_le_bytes(len_buf))
 }
 
-fn read_frames_up_to(file: &mut File, end_offset: u64) -> io::Result<Vec<SessionWalFrame>> {
+/// Frames read from a session WAL, up to the first torn one.
+#[derive(Debug, Default)]
+pub struct RecoveredFrames {
+    pub frames: Vec<SessionWalFrame>,
+    pub torn: Option<TornFrame>,
+}
+
+/// Where a session WAL stopped being readable, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TornFrame {
+    pub offset: u64,
+    pub reason: String,
+}
+
+const FRAME_OVERHEAD: u64 = 8 + 32;
+
+fn torn_at(offset: u64, reason: &str) -> Option<TornFrame> {
+    Some(TornFrame {
+        offset,
+        reason: reason.to_string(),
+    })
+}
+
+fn read_frames_up_to(file: &mut File, end_offset: u64) -> io::Result<RecoveredFrames> {
+    let end = end_offset.min(file.metadata()?.len());
     file.seek(SeekFrom::Start(HEADER_LEN))?;
     let mut out = Vec::new();
-    let mut len_buf = [0u8; 8];
-    loop {
-        if file.stream_position()? >= end_offset {
+    let mut pos = HEADER_LEN;
+    let mut stop = None;
+    while pos < end_offset {
+        if pos + FRAME_OVERHEAD > end {
+            stop = torn_at(pos, "session wal frame is incomplete");
             break;
         }
-        match file.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(err),
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)?;
+        let len = u64::from_le_bytes(len_buf);
+        // Bound the length by the bytes left before allocating for it: a
+        // torn header can hold any value.
+        if len > end - pos - FRAME_OVERHEAD {
+            stop = torn_at(pos, "session wal frame runs past the committed length");
+            break;
         }
-        let len = u64::from_le_bytes(len_buf) as usize;
-        let mut payload = vec![0u8; len];
+        let mut payload = vec![0u8; len as usize];
         let mut checksum = [0u8; 32];
         file.read_exact(&mut payload)?;
         file.read_exact(&mut checksum)?;
         if blake3::hash(&payload).as_bytes() != &checksum {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "session wal frame checksum mismatch",
-            ));
+            stop = torn_at(pos, "session wal frame checksum mismatch");
+            break;
         }
+        // A frame whose checksum holds but does not decode is not torn:
+        // it is data this version cannot read.
         out.push(decode_payload(&payload)?);
+        pos += FRAME_OVERHEAD + len;
     }
-    Ok(out)
+    Ok(RecoveredFrames {
+        frames: out,
+        torn: stop,
+    })
 }
 
 fn encode_intent(checkpoint: &IntentCheckpoint) -> Vec<u8> {

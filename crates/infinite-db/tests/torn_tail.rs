@@ -163,3 +163,105 @@ fn directory_without_checkpoint_bin_still_opens() {
     let reopened = Database::open(dir.path()).expect("0.5.1-shaped directory failed to open");
     assert_eq!(payload_of(&reopened, 54), vec![1]);
 }
+
+fn wal_path(root: &std::path::Path, session: u32) -> std::path::PathBuf {
+    root.join("sessions").join(format!("{session}.wal"))
+}
+
+/// Three commits in one session, none checkpointed, then a power loss:
+/// only the session WAL holds them.
+fn three_commits_then_power_loss(root: &std::path::Path) -> u32 {
+    let db = open_db(root);
+    capture_checkpointed(root);
+    let session = db.open_session().unwrap();
+    for (id, payload) in [(61u128, 1u8), (62, 2), (63, 3)] {
+        db.assert_claim(&session, member(id, vec![payload]))
+            .unwrap();
+        db.commit(&session).unwrap();
+    }
+    let sid = session.id().0;
+    db.testing_skip_checkpoint();
+    drop(session);
+    drop(db);
+    lose_unsynced(root);
+    sid
+}
+
+fn set_committed_len(path: &std::path::Path, len: u64) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(8)).unwrap();
+    file.write_all(&len.to_le_bytes()).unwrap();
+}
+
+// H4: the header and the frames share one fsync. A header that names bytes
+// which never reached the disk used to quarantine the whole log, losing
+// every commit since the last checkpoint.
+#[test]
+fn a_header_past_the_written_frames_keeps_every_earlier_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = three_commits_then_power_loss(dir.path());
+    let wal = wal_path(dir.path(), sid);
+    // The next group's header landed; its frames did not (zeroed sector).
+    let len = fs::metadata(&wal).unwrap().len();
+    let mut file = OpenOptions::new().append(true).open(&wal).unwrap();
+    file.write_all(&[0u8; 4096]).unwrap();
+    drop(file);
+    set_committed_len(&wal, len + 4096);
+
+    let db = Database::open(dir.path()).unwrap();
+    assert!(db.quarantined_session_wals().is_empty());
+    assert!(
+        db.torn_session_wals().contains_key(&sid),
+        "torn tail is reported"
+    );
+    assert_eq!(payload_of(&db, 61), vec![1]);
+    assert_eq!(payload_of(&db, 62), vec![2]);
+    assert_eq!(payload_of(&db, 63), vec![3]);
+    assert!(
+        wal.with_extension("wal.torn").exists(),
+        "the log as found is kept"
+    );
+}
+
+#[test]
+fn a_torn_last_frame_loses_only_that_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = three_commits_then_power_loss(dir.path());
+    let wal = wal_path(dir.path(), sid);
+    let mut bytes = fs::read(&wal).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF; // the last frame's checksum
+    fs::write(&wal, &bytes).unwrap();
+
+    let db = Database::open(dir.path()).unwrap();
+    assert!(db.quarantined_session_wals().is_empty());
+    assert!(db.torn_session_wals().contains_key(&sid));
+    assert_eq!(payload_of(&db, 61), vec![1]);
+    assert_eq!(payload_of(&db, 62), vec![2]);
+    assert!(
+        db.fetch_latest(NodeId::from_raw(63), ReadView::Live)
+            .is_none()
+    );
+    drop(db);
+    // Recovery truncated the log; a second open has nothing torn to report.
+    let db = Database::open(dir.path()).unwrap();
+    assert!(db.torn_session_wals().is_empty());
+    assert_eq!(payload_of(&db, 62), vec![2]);
+}
+
+#[test]
+fn a_torn_length_field_does_not_allocate_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = three_commits_then_power_loss(dir.path());
+    let wal = wal_path(dir.path(), sid);
+    let len = fs::metadata(&wal).unwrap().len();
+    let mut file = OpenOptions::new().append(true).open(&wal).unwrap();
+    // A frame header claiming u64::MAX bytes, then nothing.
+    file.write_all(&u64::MAX.to_le_bytes()).unwrap();
+    file.write_all(&[0u8; 64]).unwrap();
+    drop(file);
+    set_committed_len(&wal, len + 72);
+    let db = Database::open(dir.path()).unwrap();
+    assert!(db.torn_session_wals().contains_key(&sid));
+    assert_eq!(payload_of(&db, 63), vec![3]);
+}

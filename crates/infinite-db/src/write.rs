@@ -1043,6 +1043,13 @@ impl Database {
         self.store.quarantined()
     }
 
+    /// Session WALs that recovery replayed only up to a torn frame, with
+    /// the reason. The commit in flight at the crash is the one lost; a
+    /// copy of each log as found is kept as `sessions/{id}.wal.torn`.
+    pub fn torn_session_wals(&self) -> BTreeMap<u32, String> {
+        self.store.torn()
+    }
+
     pub fn mark_session_wal_sealed(
         &self,
         session: SessionId,
