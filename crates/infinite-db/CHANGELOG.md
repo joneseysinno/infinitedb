@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+Low-priority fixes from the audit.
+
+- The `testing_*` fault-injection hooks on `Database` need the new
+  `fault-injection` feature. They could switch durability off from
+  production code (L1).
+- `ShardQueue::enqueue_batch` and `IoCommand::WriteBatch` are removed; they
+  had no callers. A hold or seal command that ends a write group is now
+  handled on the shard worker's next turn instead of stopping the worker
+  (L2).
+- `merge_claims` with an empty batch does nothing (L3).
+- `Database::insert_legacy_many` inserts many legacy payloads with one
+  checkpoint; `insert_legacy` still checkpoints per call (L4).
+- A tail segment holds at most `u32::MAX` claims, so its id map offsets
+  never saturate (L8).
+- `scripts/check.sh --ci` runs in the new `core` workflow (L7).
+
 Absence vocabulary (D-050-36 to D-050-38).
 
 - Renames, wire format unchanged (D-050-38): module `void` is `presence`;

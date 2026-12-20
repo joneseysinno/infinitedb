@@ -289,7 +289,7 @@ impl ShardViewHandle {
     }
 
     /// Replace blocks and the sealed id index. The tail becomes one segment
-    /// (more past [`MAX_SEGMENT_CLAIMS`]).
+    /// (more past `MAX_SEGMENT_CLAIMS`).
     pub fn publish_full(&self, blocks: &[SealedBlock], tail: &[Claim]) {
         let segments = split_segment(tail);
         let mut all = Vec::new();

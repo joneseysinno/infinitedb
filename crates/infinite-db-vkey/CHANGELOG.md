@@ -5,6 +5,13 @@
 Fixes from audit M2 to M5. Breaking for callers on 0.5.0, so the version
 is now 0.6.0; `infinite-db` and `infinite-db-reader` require it.
 
+- `Lane::from_bools` past `Lane::MAX_BITS` (65,535) bits panics instead of
+  wrapping the length through `as u16`, and `Lane::push_bit` on a full lane
+  panics instead of overwriting the last bit. `Lane::try_from_bools` and
+  `Lane::try_push_bit` return `LaneTooLong` instead (audit L5).
+- `structural::concat` builds the joined lane once instead of pushing bit by
+  bit (audit L5).
+
 - Box queries match keys whose lanes are longer than 64 bits (M2). The
   scalar, SoA, x86, and NEON paths all handle them; `LaneBatch` gains a
   `spill` field for the bytes past 64 bits.
