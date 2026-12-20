@@ -6,7 +6,8 @@ use std::path::Path;
 
 use crate::block::{BlockId, SealedBlock};
 use crate::claim_codec::{decode_claim, encode_claim};
-use crate::ids::NodeId;
+use crate::ids::{NodeId, RevisionId};
+use std::collections::HashSet;
 
 const MAGIC: &[u8; 8] = b"IDB_BLK6";
 
@@ -84,6 +85,14 @@ pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
         .join(format!("{:016x}.blk", id.local))
 }
 
+/// Load a shard's blocks in id order, each claim once (D-050-30).
+///
+/// Compaction writes the merged block, then deletes the blocks it
+/// replaced. A crash between the two leaves both on disk, so a claim can
+/// sit in a newer block and an older one. Newer blocks win: an older
+/// block's copy of a claim a newer block holds is dropped, and an older
+/// block left with nothing is deleted, since every claim in it is durable
+/// in a newer block.
 pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<Vec<SealedBlock>> {
     let dir = root.join("shards").join(shard.to_string()).join("blocks");
     if !dir.exists() {
@@ -99,7 +108,34 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<Vec<SealedBlock>
         }
     }
     blocks.sort_by_key(|block| block.id.local);
-    Ok(blocks)
+    let mut seen: HashSet<(NodeId, RevisionId)> = HashSet::new();
+    let mut kept = Vec::with_capacity(blocks.len());
+    for block in blocks.into_iter().rev() {
+        let fresh = block
+            .claims
+            .iter()
+            .filter(|claim| !seen.contains(&claim.residence_key()))
+            .count();
+        if fresh == 0 && !block.claims.is_empty() {
+            crate::fsio::remove_file(&block_path(root, block.id))?;
+            continue;
+        }
+        let block = if fresh == block.claims.len() {
+            block
+        } else {
+            let claims = block
+                .claims
+                .iter()
+                .filter(|claim| !seen.contains(&claim.residence_key()))
+                .cloned()
+                .collect();
+            SealedBlock::seal(block.id.shard, block.id.local, claims)
+        };
+        seen.extend(block.claims.iter().map(|claim| claim.residence_key()));
+        kept.push(block);
+    }
+    kept.reverse();
+    Ok(kept)
 }
 
 fn read_u16(file: &mut File) -> io::Result<u16> {

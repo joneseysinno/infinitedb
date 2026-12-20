@@ -346,3 +346,92 @@ fn a_tail_shorter_than_its_checkpoint_without_a_seal_is_still_corruption() {
         .is_err()
     );
 }
+
+fn block_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "blk") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Seal three revisions of id 7 into blocks, compact, then put the
+/// pre-compaction blocks back: what a crash between writing the merged
+/// block and deleting the old ones leaves on disk.
+fn compaction_crash(path: &std::path::Path, policy: infinite_db::catalog::CompactionPolicy) {
+    let saved = tempfile::tempdir().unwrap();
+    let db = Database::open(path).unwrap();
+    let session = db.open_session().unwrap();
+    for revision in 0..3u8 {
+        db.assert_claim(&session, member(7, vec![revision]))
+            .unwrap();
+        db.commit(&session).unwrap();
+        db.seal().unwrap();
+    }
+    db.assert_claim(&session, member(8, vec![0])).unwrap();
+    db.commit(&session).unwrap();
+    db.seal().unwrap();
+    let old = block_files(path);
+    for file in &old {
+        std::fs::copy(file, saved.path().join(file.file_name().unwrap())).unwrap();
+    }
+    db.compact(policy).unwrap();
+    drop(db);
+    for file in &old {
+        std::fs::copy(saved.path().join(file.file_name().unwrap()), file).unwrap();
+    }
+}
+
+// H2: recovery deduped tail claims but kept duplicate blocks, so history
+// doubled after a crash mid-compaction.
+#[test]
+fn a_crash_mid_compaction_does_not_duplicate_history() {
+    let dir = tempfile::tempdir().unwrap();
+    compaction_crash(dir.path(), infinite_db::catalog::CompactionPolicy::KeepAll);
+    let leftover = block_files(dir.path()).len();
+    let db = Database::open(dir.path()).unwrap();
+    let id = NodeId::from_raw(7);
+    assert_eq!(db.history(id, ReadView::Live).len(), 3);
+    assert_eq!(db.revision_count(id, ReadView::Live, false), 3);
+    assert_eq!(
+        db.fetch_latest(id, ReadView::Live).unwrap().payload(),
+        &[2u8][..]
+    );
+    assert_eq!(db.history(NodeId::from_raw(8), ReadView::Live).len(), 1);
+    drop(db);
+    // The replaced blocks are gone once open has proven them redundant.
+    assert!(block_files(dir.path()).len() < leftover);
+    let db = Database::open(dir.path()).unwrap();
+    assert_eq!(db.history(id, ReadView::Live).len(), 3);
+    db.compact(infinite_db::catalog::CompactionPolicy::KeepAll)
+        .unwrap();
+    assert_eq!(db.history(id, ReadView::Live).len(), 3);
+}
+
+#[test]
+fn a_crash_mid_latest_only_compaction_keeps_one_latest() {
+    let dir = tempfile::tempdir().unwrap();
+    compaction_crash(
+        dir.path(),
+        infinite_db::catalog::CompactionPolicy::LatestOnly,
+    );
+    let db = Database::open(dir.path()).unwrap();
+    let id = NodeId::from_raw(7);
+    let history = db.history(id, ReadView::Live);
+    let mut keys: Vec<_> = history.iter().map(|claim| claim.revision()).collect();
+    keys.dedup();
+    assert_eq!(keys.len(), history.len(), "no revision appears twice");
+    assert_eq!(
+        db.fetch_latest(id, ReadView::Live).unwrap().payload(),
+        &[2u8][..]
+    );
+}
