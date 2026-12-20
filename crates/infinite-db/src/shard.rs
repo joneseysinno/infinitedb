@@ -102,26 +102,7 @@ impl ShardState {
         if batch.flushed {
             return Ok(());
         }
-        let start = tail_file.seek(SeekFrom::End(0))?;
-        let written = (|| {
-            for claim in &batch.claims {
-                let bytes = crate::claim_codec::encode_claim(claim);
-                let len = u32::try_from(bytes.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
-                })?;
-                tail_file.write_all(&len.to_le_bytes())?;
-                tail_file.write_all(&bytes)?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = written {
-            // Later appends must not land after a torn record: the tail
-            // loader stops at the first bad record, and a checkpoint past it
-            // would make the shard unopenable (H3).
-            let _ = tail_file.set_len(start);
-            let _ = tail_file.seek(SeekFrom::Start(start));
-            return Err(err);
-        }
+        append_records(tail_file, &batch.claims)?;
         if sync {
             TEST_SHARD_FLUSH_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
             tail_file.sync_all()?;
@@ -163,6 +144,18 @@ impl ShardState {
         truncate_tail(tail_file)?;
         self.blocks.push(block);
         self.publish();
+        // A batch another commit has flushed but not yet published lived on
+        // the bytes just truncated, and it is not in the block: the block
+        // holds published claims only. Write it back, or a checkpoint after
+        // its publish records it as resident in a file that lost it.
+        let mut rewrote = false;
+        for batch in self.held.values().filter(|batch| batch.flushed) {
+            append_records(tail_file, &batch.claims)?;
+            rewrote = true;
+        }
+        if rewrote {
+            tail_file.sync_all()?;
+        }
         Ok(())
     }
 
@@ -182,6 +175,32 @@ impl ShardState {
     fn publish(&self) {
         self.view.publish_full(&self.blocks, self.tail.claims());
     }
+}
+
+/// Append `claims` as length-prefixed records at the end of the tail file.
+/// On a failed write the file is cut back to where it was: later appends
+/// must not land after a torn record, because the tail loader stops at the
+/// first bad record and a checkpoint past it would make the shard
+/// unopenable (H3).
+fn append_records(tail_file: &mut File, claims: &[Claim]) -> io::Result<()> {
+    let start = tail_file.seek(SeekFrom::End(0))?;
+    let written = (|| {
+        for claim in claims {
+            let bytes = crate::claim_codec::encode_claim(claim);
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
+            })?;
+            tail_file.write_all(&len.to_le_bytes())?;
+            tail_file.write_all(&bytes)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = tail_file.set_len(start);
+        let _ = tail_file.seek(SeekFrom::Start(start));
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn truncate_tail(file: &mut File) -> io::Result<()> {

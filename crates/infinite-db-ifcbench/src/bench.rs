@@ -160,6 +160,14 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
         );
     }
     let disk_before_close = dir_bytes(dir.path());
+    let live_before_close = db.live_ids(SCOPE_ROOTED, None, ReadView::Live).len()
+        + db.live_ids(SCOPE_RESOURCE, None, ReadView::Live).len();
+    if live_before_close != claims.len() {
+        println!(
+            "  LIVE MISMATCH before close: live_ids={live_before_close} expected={}",
+            claims.len()
+        );
+    }
 
     // ---- close and reopen ----
     let t = Instant::now();
@@ -172,11 +180,22 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
     let reopen = t.elapsed();
     let live = db.live_ids(SCOPE_ROOTED, None, ReadView::Live).len()
         + db.live_ids(SCOPE_RESOURCE, None, ReadView::Live).len();
-    let probe = &claims[claims.len() / 2];
-    let reopen_ok = live == claims.len()
-        && db
-            .fetch_latest(probe.id(), ReadView::Live)
-            .is_some_and(|c| c.payload() == probe.payload());
+    let mut missing = 0usize;
+    let mut wrong = 0usize;
+    for claim in &claims {
+        match db.fetch_latest(claim.id(), ReadView::Live) {
+            None => missing += 1,
+            Some(c) if c.payload() != claim.payload() => wrong += 1,
+            Some(_) => {}
+        }
+    }
+    let reopen_ok = live == claims.len() && missing == 0 && wrong == 0;
+    if !reopen_ok {
+        println!(
+            "  REOPEN MISMATCH: live_ids={live} expected={} missing={missing} wrong_payload={wrong}",
+            claims.len()
+        );
+    }
     drop(db);
 
     Ok(CutResult {

@@ -463,4 +463,58 @@ mod tests {
         let ids: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();
         assert!(ids.contains(&2), "{ids:?}");
     }
+
+    /// A batch flushed to the tail file but not yet published must survive
+    /// another commit sealing the tail. Two sessions commit to one shard: the
+    /// first has flushed its batch (its commit is between `flush_held` and
+    /// `publish_held`) when the second publishes and seals. The seal used to
+    /// truncate the tail file, erasing the first batch's bytes, so after the
+    /// checkpoint a reopen lost committed claims (found by ifcbench with four
+    /// writer sessions).
+    #[test]
+    fn seal_keeps_a_flushed_unpublished_batch_on_disk() {
+        use crate::kind::Kind;
+        use crate::{RevisionId, SpaceId};
+        let dir = tempfile::tempdir().unwrap();
+        let claim = |id: u128| {
+            Claim::new(
+                NodeId::from_raw(id),
+                RevisionId::ZERO,
+                SpaceId(1),
+                Kind::new("k"),
+            )
+        };
+        {
+            let queue =
+                ShardQueue::spawn(dir.path(), 0, Vec::new(), 16, Duration::ZERO, 2, usize::MAX)
+                    .unwrap();
+            // Session A: flushed, not yet published.
+            queue.hold_batch(7, vec![claim(100)]).unwrap();
+            queue.flush_held(7).unwrap();
+            // Session B: flushed, published, and the tail is past the limit.
+            queue.hold_batch(8, vec![claim(1), claim(2)]).unwrap();
+            queue.flush_held(8).unwrap();
+            queue.publish_held(8).unwrap();
+            queue.maybe_seal().unwrap();
+            // Session A publishes after the seal.
+            queue.publish_held(7).unwrap();
+            let live: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();
+            assert!(live.contains(&100), "{live:?}");
+        }
+        // Reopen the shard from disk alone.
+        let (tail, _) = load_shard_tolerant(&shard_path(dir.path(), 0), 0, None).unwrap();
+        let queue = ShardQueue::spawn(
+            dir.path(),
+            0,
+            tail,
+            16,
+            Duration::ZERO,
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap();
+        let mut ids: Vec<u128> = queue.snapshot().iter().map(|c| c.id().raw()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 100]);
+    }
 }
