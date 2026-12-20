@@ -380,3 +380,29 @@ with the index; storey (declared) was unchanged at 0.85-0.98 ms. `incident`
 finds no rows for resource kinds, which the recipe leaves out. So declare
 what the application reads. Disk was 323 MiB against 204 MiB in this run;
 that is not explained yet and is worth a look before relying on it.
+
+## Background plan changes (2026-12-20, D-050-57)
+
+`--declare-after` loads the whole file with nothing declared, then commits
+the recipe and keeps committing one-claim probes until the plan is built.
+The recipe now also declares both IFC scopes (`IFCB_NO_SCOPES=1` leaves them
+out). Full HITOS, 4 sessions, `--stream`, 4 vCPU:
+
+| | result |
+| --- | --- |
+| Recipe commit returns | 31 ms |
+| Plan built | 3.5 s |
+| One-claim commits during the build | 13,354, p50 135 µs, max 0.30 s |
+
+Before the build moved off the shard and index queues, the same run got 67
+commits through at 330 µs p50 with a 1.8 s worst case.
+
+Loading with `--declare` from the start:
+
+| Recipe | ingest | peak RSS |
+| --- | --- | --- |
+| storey + rooted types + both scopes | 13.4 s | 2.20 GiB |
+| storey + rooted types, no scope sets | 12.2 s | 1.92 GiB |
+
+So the scope sets cost about 0.28 GiB here. The 323 MiB disk figure in the
+previous section did not reproduce: disk was 206-214 MiB across these runs.

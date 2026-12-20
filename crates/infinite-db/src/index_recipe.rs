@@ -31,7 +31,10 @@ use crate::tags::TagId;
 pub const KIND_INDEX_RECIPE: &str = "index_recipe";
 
 const MAGIC: &[u8; 4] = b"IDXR";
-const VERSION: u8 = 1;
+/// Version 1 named tags and reverse kinds; version 2 adds scopes and
+/// charts (D-050-57). A version 1 recipe still decodes, and indexes every
+/// scope and chart, as it did when it was written.
+const VERSION: u8 = 2;
 
 /// Which members of a set an index covers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -71,6 +74,12 @@ pub struct IndexRecipe {
     pub tags: Select<TagId>,
     /// Kinds whose claims get reverse rows, so `incident` finds them.
     pub reverse_kinds: Select<String>,
+    /// Scopes whose id sets are kept, so `live_ids` and scope queries do
+    /// not scan (D-050-57).
+    pub scopes: Select<SpaceId>,
+    /// Containers whose chart (the vector-key index of their `place`
+    /// claims) is kept, so chart reads do not rebuild it (D-050-57).
+    pub charts: Select<NodeId>,
 }
 
 impl IndexRecipe {
@@ -102,6 +111,41 @@ impl IndexRecipe {
         self
     }
 
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = SpaceId>) -> Self {
+        self.scopes = self
+            .scopes
+            .union(&Select::Only(scopes.into_iter().collect()));
+        self
+    }
+
+    pub fn with_all_scopes(mut self) -> Self {
+        self.scopes = Select::All;
+        self
+    }
+
+    /// Keep the charts of these containers.
+    pub fn with_charts(mut self, containers: impl IntoIterator<Item = NodeId>) -> Self {
+        self.charts = self
+            .charts
+            .union(&Select::Only(containers.into_iter().collect()));
+        self
+    }
+
+    pub fn with_all_charts(mut self) -> Self {
+        self.charts = Select::All;
+        self
+    }
+
+    /// Everything, as an undeclared database indexes.
+    pub fn everything() -> Self {
+        Self {
+            tags: Select::All,
+            reverse_kinds: Select::All,
+            scopes: Select::All,
+            charts: Select::All,
+        }
+    }
+
     /// The claim that declares this index. `id` names the index node; a
     /// later revision of the same id changes it, a tombstone removes it.
     pub fn claim(&self, id: NodeId, scope: SpaceId) -> Claim {
@@ -121,6 +165,12 @@ impl IndexRecipe {
             out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(bytes);
         });
+        encode_select(&mut out, &self.scopes, |out, scope| {
+            out.extend_from_slice(&scope.0.to_le_bytes())
+        });
+        encode_select(&mut out, &self.charts, |out, container| {
+            out.extend_from_slice(&container.raw().to_le_bytes())
+        });
         out
     }
 
@@ -129,7 +179,8 @@ impl IndexRecipe {
         if r.take(4)? != MAGIC {
             return Err(RecipeError("not an index recipe"));
         }
-        if r.take(1)?[0] != VERSION {
+        let version = r.take(1)?[0];
+        if version != 1 && version != VERSION {
             return Err(RecipeError("unknown index recipe version"));
         }
         let tags = decode_select(&mut r, |r| Ok(TagId(r.u32()?)))?;
@@ -137,12 +188,22 @@ impl IndexRecipe {
             let len = r.u32()? as usize;
             String::from_utf8(r.take(len)?.to_vec()).map_err(|_| RecipeError("kind is not UTF-8"))
         })?;
+        let (scopes, charts) = if version == 1 {
+            (Select::All, Select::All)
+        } else {
+            (
+                decode_select(&mut r, |r| Ok(SpaceId(r.u64()?)))?,
+                decode_select(&mut r, |r| Ok(NodeId::from_raw(r.u128()?)))?,
+            )
+        };
         if r.at != bytes.len() {
             return Err(RecipeError("trailing bytes after the index recipe"));
         }
         Ok(Self {
             tags,
             reverse_kinds,
+            scopes,
+            charts,
         })
     }
 }
@@ -210,6 +271,14 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, RecipeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+
+    fn u64(&mut self) -> Result<u64, RecipeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn u128(&mut self) -> Result<u128, RecipeError> {
+        Ok(u128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
 }
 
 /// What the live recipes together ask for.
@@ -220,6 +289,8 @@ pub struct IndexPlan {
     pub recipes: usize,
     pub tags: Select<TagId>,
     pub reverse: ReverseIndex,
+    pub scopes: Select<SpaceId>,
+    pub charts: Select<NodeId>,
 }
 
 impl IndexPlan {
@@ -229,6 +300,8 @@ impl IndexPlan {
             recipes: 0,
             tags: Select::All,
             reverse: reverse.clone(),
+            scopes: Select::All,
+            charts: Select::All,
         }
     }
 
@@ -240,10 +313,14 @@ impl IndexPlan {
         let mut count = 0;
         let mut tags = Select::Nothing;
         let mut reverse = Select::Nothing;
+        let mut scopes = Select::Nothing;
+        let mut charts = Select::Nothing;
         for recipe in recipes {
             count += 1;
             tags = tags.union(&recipe.tags);
             reverse = reverse.union(&recipe.reverse_kinds);
+            scopes = scopes.union(&recipe.scopes);
+            charts = charts.union(&recipe.charts);
         }
         if count == 0 {
             return Self::undeclared(undeclared_reverse);
@@ -256,6 +333,8 @@ impl IndexPlan {
                 Select::Only(kinds) => ReverseIndex::Only(kinds),
                 Select::Nothing => ReverseIndex::Only(BTreeSet::new()),
             },
+            scopes,
+            charts,
         }
     }
 
@@ -289,19 +368,25 @@ pub(crate) fn plan_cache_path(root: &std::path::Path) -> std::path::PathBuf {
     root.join("meta").join("index_plan.bin")
 }
 
-/// The cached tag selection, or every tag if there is none or it is unreadable.
-pub(crate) fn read_cached_tags(root: &std::path::Path) -> Select<TagId> {
+/// The cached tag and scope selection, or everything if there is none or
+/// it is unreadable.
+pub(crate) fn read_cached_filters(root: &std::path::Path) -> crate::shard_view::IndexFilters {
     std::fs::read(plan_cache_path(root))
         .ok()
         .and_then(|bytes| IndexRecipe::decode(&bytes).ok())
-        .map_or(Select::All, |recipe| recipe.tags)
+        .map_or_else(crate::shard_view::IndexFilters::all, |recipe| {
+            crate::shard_view::IndexFilters {
+                tags: recipe.tags,
+                scopes: recipe.scopes,
+            }
+        })
 }
 
-pub(crate) fn write_cached_tags(
+pub(crate) fn write_cached_filters(
     root: &std::path::Path,
-    tags: &Select<TagId>,
+    filters: &crate::shard_view::IndexFilters,
 ) -> std::io::Result<()> {
-    if matches!(tags, Select::All) {
+    if *filters == crate::shard_view::IndexFilters::all() {
         // The default needs no file; an old one must not narrow the next open.
         return match std::fs::remove_file(plan_cache_path(root)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
@@ -309,10 +394,29 @@ pub(crate) fn write_cached_tags(
         };
     }
     let recipe = IndexRecipe {
-        tags: tags.clone(),
-        reverse_kinds: Select::Nothing,
+        tags: filters.tags.clone(),
+        scopes: filters.scopes.clone(),
+        ..IndexRecipe::everything()
     };
     crate::fsio::write_atomic(&plan_cache_path(root), &recipe.encode())
+}
+
+impl IndexPlan {
+    /// What the derivation workers build under for this plan.
+    pub(crate) fn derive_plan(&self) -> crate::index::DerivePlan {
+        crate::index::DerivePlan {
+            reverse: self.reverse.clone(),
+            charts: self.charts.clone(),
+        }
+    }
+
+    /// The filters shards build their maps under for this plan.
+    pub(crate) fn view_filters(&self) -> crate::shard_view::IndexFilters {
+        crate::shard_view::IndexFilters {
+            tags: self.tags.clone(),
+            scopes: self.scopes.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

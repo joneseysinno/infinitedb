@@ -1215,3 +1215,41 @@ rows it asks for are a cache derived from the ledger.
 Measured on HITOS (1.1M claims, 4 writers, `--stream`), declaring a tag
 index for storey only and reverse rows for rooted IFC types only: see the
 ifcbench RESULTS section "Declared indexes".
+
+### D-050-57 — Plan changes build in the background; scope sets and charts are declared too
+
+Phase 6, second slice. It amends D-050-56 in two ways.
+
+- **A recipe commit returns at once.** It no longer rebuilds the indexes
+  before it returns. A background worker (embedded mode) takes the commit
+  gate only long enough to compute the new plan and snapshot each shard's
+  view. Off the gate, it builds each shard's new maps in parallel. Each
+  shard then installs them, replaying the ids written since the snapshot,
+  so no commit is lost and none waits for the build. The global and
+  partition index workers rebuild on helper threads and keep taking
+  commands meanwhile, so writers never block on a full index queue.
+  Replaced maps are freed off the shard threads.
+- **The watermark.** `Database::index_status()` reports the generation
+  declared (one per recipe change) and the generation built, plus any
+  build error. `Database::wait_index_plan(timeout)` waits until they
+  match, or returns `IndexLag`. Reads are correct before that point, only
+  slower: whatever the current maps leave out is scanned.
+- **Scope sets and the chart index are declared too.** Recipe version 2
+  adds `scopes` (which `SpaceId`s keep a live-id set) and `charts` (which
+  place containers keep a chart). A version 1 recipe reads as all scopes
+  and all charts, so existing recipes keep today's behaviour. With no
+  recipe at all, everything is indexed, as before.
+- **Reads never change, only their speed.** `live_ids(scope)` and the
+  other scope reads scan the shard's revision rows for an undeclared
+  scope. The chart reads (`chart_cell`, `chart_box`, block order and
+  judgments at a key) build a chart for an undeclared container from its
+  place claims on the fly.
+- **Open** caches the tag and scope selection in `meta/index_plan.bin`
+  (the file now holds both; absent means all) and settles the plan
+  synchronously, as in D-050-56. Replicated mode still settles the plan at
+  the next open.
+
+Measured on HITOS (1.1M claims, 4 writers): declaring a recipe after the
+load returned in about 30 ms; the plan built in about 3.5 s while about
+13,000 one-claim commits ran at a 135 µs median, the worst 0.3 s. See the
+ifcbench RESULTS section "Background plan changes".

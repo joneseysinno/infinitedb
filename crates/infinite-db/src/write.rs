@@ -91,7 +91,7 @@ pub struct Database {
     /// Lock order is gate → session writer mutex everywhere: checkpoint takes
     /// the gate then each writer in `truncate_live_wals`; commit takes the
     /// gate then its own writer. `assert_claim` takes only the writer mutex.
-    commit_gate: RwLock<()>,
+    commit_gate: Arc<RwLock<()>>,
     /// Seal and compact share it; an online split takes it exclusive, so
     /// neither runs on a shard the split is retiring (D-050-53).
     split_gate: RwLock<()>,
@@ -99,15 +99,24 @@ pub struct Database {
     io_pool: Arc<crate::write_queue::IoPool>,
     /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
     pub(crate) memory_budget: Option<u64>,
-    /// What the live index recipes ask for (D-050-56).
-    pub(crate) index_plan: arc_swap::ArcSwap<crate::index_recipe::IndexPlan>,
+    /// What the live index recipes ask for (D-050-56): the declared plan.
+    /// The indexes reach it when `plan_status` says so.
+    pub(crate) index_plan: Arc<arc_swap::ArcSwap<crate::index_recipe::IndexPlan>>,
     /// `OpenOptions::reverse_index`: the reverse policy while no recipe is live.
     pub(crate) undeclared_reverse: crate::options::ReverseIndex,
-    /// Which tags every shard indexes; shared with the shards.
-    pub(crate) tag_filter: crate::shard_view::TagFilter,
-    /// A published batch held an index recipe: apply the plan before the
-    /// commit returns.
+    /// Which tags and scopes every shard indexes; shared with the shards.
+    pub(crate) view_filters: crate::shard_view::ViewFilters,
+    /// Latest revision of every index recipe id, tombstones included, so a
+    /// plan change needs no scan of the ledger.
+    pub(crate) recipes: Arc<Mutex<BTreeMap<NodeId, Claim>>>,
+    /// A published batch held an index recipe: hand the plan to the worker
+    /// when the commit returns.
     pub(crate) plan_dirty: AtomicBool,
+    /// Declared and built plan generations (D-050-57).
+    pub(crate) plan_status: Arc<PlanStatus>,
+    /// The thread that settles plan changes in the background, and the
+    /// channel that wakes it.
+    plan_worker: Mutex<Option<(std::sync::mpsc::Sender<u64>, std::thread::JoinHandle<()>)>>,
     /// A commit that spans shards publishes its shard views while holding
     /// this exclusive; [`Database::live_view`] loads every shard view while
     /// holding it shared. A reader of more than one shard then sees all of
@@ -177,9 +186,10 @@ impl Database {
         let io_pool = crate::write_queue::IoPool::start(io_threads)?;
         // Shards load under the tag filter the last open settled on, so an
         // unchanged plan builds the tag index once (D-050-56).
-        let tag_filter: crate::shard_view::TagFilter = Arc::new(arc_swap::ArcSwap::from_pointee(
-            crate::index_recipe::read_cached_tags(&recovered.root),
-        ));
+        let view_filters: crate::shard_view::ViewFilters =
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::index_recipe::read_cached_filters(&recovered.root),
+            ));
         let mut shards = Vec::with_capacity(recovered.tails.len());
         for (index, tail) in recovered.tails.into_iter().enumerate() {
             shards.push(ShardQueue::spawn_in(
@@ -193,7 +203,7 @@ impl Database {
                 recovered.options.io.hot_segment_seal_bytes,
                 Arc::clone(&block_cache),
                 window.clone(),
-                Arc::clone(&tag_filter),
+                Arc::clone(&view_filters),
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
@@ -239,16 +249,19 @@ impl Database {
             last_checkpoint_end_ns: AtomicU64::new(0),
             capacity_bytes: recovered.options.capacity_bytes,
             replication: recovered.options.replication,
-            commit_gate: RwLock::new(()),
+            commit_gate: Arc::new(RwLock::new(())),
             split_gate: RwLock::new(()),
             io_pool,
             memory_budget: recovered.options.memory_budget,
-            index_plan: arc_swap::ArcSwap::from_pointee(
+            index_plan: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::index_recipe::IndexPlan::undeclared(&recovered.options.reverse_index),
-            ),
+            )),
             undeclared_reverse: recovered.options.reverse_index.clone(),
-            tag_filter,
+            view_filters,
+            recipes: Arc::new(Mutex::new(BTreeMap::new())),
             plan_dirty: AtomicBool::new(false),
+            plan_status: Arc::new(PlanStatus::default()),
+            plan_worker: Mutex::new(None),
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
@@ -444,7 +457,7 @@ impl Database {
                 self.io.hot_segment_seal_bytes,
                 Arc::clone(&self.block_cache),
                 self.window.clone(),
-                Arc::clone(&self.tag_filter),
+                Arc::clone(&self.view_filters),
             )?);
         }
 
@@ -1183,41 +1196,75 @@ impl Database {
     /// Whether `tag` has tag index rows. A tag without them is still found
     /// by `find_by_tag`, by a scan of the live rows (D-050-56).
     pub fn tag_indexed(&self, tag: TagId) -> bool {
-        self.tag_filter.load().contains(&tag)
+        self.view_filters.load().tags.contains(&tag)
     }
 
-    /// Open: build every index under the plan the ledger declares.
+    /// Whether `scope` has id sets. A scope without them is still answered
+    /// by a scan of the revision rows (D-050-57).
+    pub fn scope_indexed(&self, scope: SpaceId) -> bool {
+        self.view_filters.load().scopes.contains(&scope)
+    }
+
+    /// Whether `container`'s chart is kept. A chart that is not is built
+    /// from its place claims when read (D-050-57).
+    pub fn chart_indexed(&self, container: NodeId) -> bool {
+        self.index_plan.load().charts.contains(&container)
+    }
+
+    /// How far the indexes are behind the declared plan (D-050-57).
+    pub fn index_status(&self) -> IndexStatus {
+        self.plan_status.snapshot()
+    }
+
+    /// Wait until the indexes are built under the plan declared so far.
+    /// Reads are correct before then, only slower: a part of the plan that
+    /// is not built yet is answered by a scan. `IndexLag` if `timeout`
+    /// passes first; the error of a failed rebuild if one failed.
+    pub fn wait_index_plan(&self, timeout: Duration) -> Result<(), EngineError> {
+        self.plan_status.wait(timeout)
+    }
+
+    /// Open: build every index under the plan the ledger declares, before
+    /// the database is handed out.
     fn open_indexes(&self) -> Result<(), EngineError> {
         let claims = self.export_claims();
-        self.settle_plan(&claims)?;
+        {
+            let mut recipes = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
+            for group in claims.chunk_by(|a, b| a.id() == b.id()) {
+                let latest = group.last().expect("chunk is not empty");
+                if latest.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE {
+                    recipes.insert(latest.id(), latest.clone());
+                }
+            }
+        }
+        let plan = self.plan_from_recipes();
+        let filters = plan.view_filters();
+        if *self.view_filters.load_full() != filters {
+            self.view_filters.store(Arc::new(filters.clone()));
+            for shard in &self.layout().shards {
+                shard.reindex()?;
+            }
+        }
+        crate::index_recipe::write_cached_filters(&self.root, &filters)?;
+        let done = self.indexes.start_rebuild(
+            crate::index::RebuildSource::Claims(claims),
+            Some(plan.derive_plan()),
+        );
+        done.recv()
+            .expect("derivation thread stopped before the rebuild was applied");
+        self.index_plan.store(Arc::new(plan));
         self.indexes.persist_floor(&self.root)?;
         Ok(())
     }
 
-    /// Recompute the plan from `claims` (sorted by id and revision, every
-    /// claim in the database), switch the shards' tag filter and the
-    /// reverse policy to it, and rebuild what changed. The incidence is
-    /// always rebuilt from `claims`.
-    fn settle_plan(&self, claims: &[Claim]) -> Result<(), EngineError> {
-        let plan =
-            crate::index_recipe::IndexPlan::from_sorted_claims(claims, &self.undeclared_reverse);
-        if *self.tag_filter.load_full() != plan.tags {
-            self.tag_filter.store(Arc::new(plan.tags.clone()));
-            for shard in &self.layout().shards {
-                shard.retag()?;
-            }
-        }
-        crate::index_recipe::write_cached_tags(&self.root, &plan.tags)?;
-        self.indexes
-            .rebuild_with(claims, Some(plan.reverse.clone()));
-        self.index_plan.store(Arc::new(plan));
-        Ok(())
+    fn plan_from_recipes(&self) -> crate::index_recipe::IndexPlan {
+        plan_from(&self.recipes, &self.undeclared_reverse)
     }
 
-    /// A commit published an index recipe: settle the new plan before it
-    /// returns, with commits held off so the rebuild sees every claim once.
-    /// In replicated mode commits do not take the gate, so the plan is
-    /// settled at the next open instead.
+    /// A commit published an index recipe: wake the plan worker, which
+    /// settles the plan in the background (D-050-57). The commit returns at
+    /// once. In replicated mode commits do not take the commit gate the
+    /// worker needs, so the plan is settled at the next open instead.
     fn after_commit(&self) -> Result<(), EngineError> {
         if !self.plan_dirty.swap(false, Ordering::SeqCst) {
             return Ok(());
@@ -1225,25 +1272,49 @@ impl Database {
         if !self.embedded() {
             return Ok(());
         }
-        let _gate = unwrap_write(&self.commit_gate);
-        let claims = self.export_claims();
-        let before = self.index_plan.load_full();
-        let next =
-            crate::index_recipe::IndexPlan::from_sorted_claims(&claims, &self.undeclared_reverse);
-        if *before == next {
-            return Ok(());
+        let mut worker = self.plan_worker.lock().unwrap_or_else(|p| p.into_inner());
+        if worker.is_none() {
+            let ctx = PlanWorker {
+                root: self.root.clone(),
+                commit_gate: Arc::clone(&self.commit_gate),
+                layout: Arc::clone(&self.layout),
+                indexes: self.indexes.handle(),
+                view_filters: Arc::clone(&self.view_filters),
+                index_plan: Arc::clone(&self.index_plan),
+                recipes: Arc::clone(&self.recipes),
+                undeclared_reverse: self.undeclared_reverse.clone(),
+                status: Arc::clone(&self.plan_status),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::Builder::new()
+                .name("index-plan".into())
+                .spawn(move || ctx.run(rx))?;
+            *worker = Some((tx, join));
         }
-        self.settle_plan(&claims)
-            .map_err(|err| EngineError::CommittedWithError(Box::new(err)))
+        let epoch = self.plan_status.declare();
+        if let Some((tx, _)) = worker.as_ref() {
+            let _ = tx.send(epoch);
+        }
+        Ok(())
     }
 
     fn note_indexed(&self, claims: &[Claim]) -> Result<(), EngineError> {
         // Derivation runs behind the commit; a read waits for its own cut.
         self.indexes.admit(claims);
-        if claims
+        let mut recipes = claims
             .iter()
-            .any(|claim| claim.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE)
-        {
+            .filter(|claim| claim.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE)
+            .peekable();
+        if recipes.peek().is_some() {
+            let mut registry = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
+            for claim in recipes {
+                let newer = registry
+                    .get(&claim.id())
+                    .is_none_or(|old| old.revision() <= claim.revision());
+                if newer {
+                    registry.insert(claim.id(), claim.clone());
+                }
+            }
             self.plan_dirty.store(true, Ordering::SeqCst);
         }
         Ok(())
@@ -1500,9 +1571,7 @@ impl Database {
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
-                    let Some(set) = loaded.ids_by_scope.get(&scope) else {
-                        continue;
-                    };
+                    let set = loaded.ids_in(scope);
                     for id in set {
                         let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
                             cut.admits_revision(session, revision)
@@ -1539,9 +1608,7 @@ impl Database {
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
-                    let Some(set) = loaded.ids_by_scope.get(&scope) else {
-                        continue;
-                    };
+                    let set = loaded.ids_in(scope);
                     for id in set {
                         let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
                             cut.admits_revision(session, revision)
@@ -1595,9 +1662,7 @@ impl Database {
         let mut out = Vec::new();
         for shard in &layout.shards {
             let loaded = shard.view();
-            let Some(set) = loaded.ids_by_scope.get(&scope) else {
-                continue;
-            };
+            let set = loaded.ids_in(scope);
             let mut keys = Vec::new();
             for id in set {
                 let Some(meta) = latest_admitted_meta(&loaded, *id, &admit) else {
@@ -1928,9 +1993,7 @@ impl LiveView {
     pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>) -> Vec<NodeId> {
         let mut ids = Vec::new();
         for loaded in &self.shards {
-            let Some(set) = loaded.live_by_scope.get(&scope) else {
-                continue;
-            };
+            let set = loaded.live_in(scope);
             for id in set {
                 if kind.is_none_or(|wanted| {
                     loaded
@@ -1957,13 +2020,10 @@ impl LiveView {
         let key = TagIndexKey { scope, tag, value };
         let mut ids = Vec::new();
         for loaded in &self.shards {
-            if !loaded.tag_filter.contains(&tag) {
+            if !loaded.filters.tags.contains(&tag) {
                 // No declared index has rows for this tag: the revision
                 // rows carry each id's tags, so scan them (D-050-56).
-                let Some(set) = loaded.live_by_scope.get(&scope) else {
-                    continue;
-                };
-                for id in set {
+                for id in loaded.live_in(scope) {
                     let Some(meta) = loaded.latest_meta(*id) else {
                         continue;
                     };
@@ -2002,11 +2062,8 @@ impl LiveView {
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
         let mut out = Vec::new();
         for loaded in &self.shards {
-            let Some(set) = loaded.live_by_scope.get(&scope) else {
-                continue;
-            };
-            let keys: Vec<(NodeId, RevisionId)> = set
-                .iter()
+            let keys: Vec<(NodeId, RevisionId)> = loaded
+                .live_in(scope)
                 .filter_map(|id| {
                     let meta = loaded.latest_meta(*id)?;
                     (!meta.tombstone).then_some((*id, meta.revision))
@@ -2023,6 +2080,16 @@ impl LiveView {
 
 impl Drop for Database {
     fn drop(&mut self) {
+        // Stop the plan worker first: it queues rebuilds on the indexes.
+        let worker = self
+            .plan_worker
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((tx, join)) = worker {
+            drop(tx);
+            let _ = join.join();
+        }
         let _ = self.checkpoint();
         if let Some(window) = &self.window {
             let _ = window.stop();
@@ -2101,4 +2168,172 @@ fn directory_bytes(root: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Declared and built plan generations (D-050-57). `declared` counts plan
+/// changes committed; `built` is the last one the indexes reflect.
+#[derive(Default)]
+pub(crate) struct PlanStatus {
+    state: Mutex<(u64, u64, Option<String>)>,
+    changed: std::sync::Condvar,
+}
+
+/// See [`Database::index_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStatus {
+    /// Plan changes committed since open.
+    pub declared: u64,
+    /// The last of them the indexes are built under. Equal to `declared`
+    /// when nothing is pending.
+    pub built: u64,
+    /// Why the last rebuild failed, if it did.
+    pub error: Option<String>,
+}
+
+impl PlanStatus {
+    fn declare(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.0 += 1;
+        state.0
+    }
+
+    fn finish(&self, epoch: u64, error: Option<String>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.1 = state.1.max(epoch);
+        state.2 = error;
+        self.changed.notify_all();
+    }
+
+    fn snapshot(&self) -> IndexStatus {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        IndexStatus {
+            declared: state.0,
+            built: state.1,
+            error: state.2.clone(),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<(), EngineError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(error) = &state.2 {
+                return Err(EngineError::Io(std::io::Error::other(error.clone())));
+            }
+            if state.1 >= state.0 {
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::IndexLag);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+fn plan_from(
+    recipes: &Mutex<BTreeMap<NodeId, Claim>>,
+    undeclared_reverse: &crate::options::ReverseIndex,
+) -> crate::index_recipe::IndexPlan {
+    let recipes = recipes.lock().unwrap_or_else(|p| p.into_inner());
+    let live: Vec<crate::index_recipe::IndexRecipe> = recipes
+        .values()
+        .filter(|claim| !claim.tombstone())
+        .filter_map(|claim| crate::index_recipe::IndexRecipe::decode(claim.payload()).ok())
+        .collect();
+    crate::index_recipe::IndexPlan::from_recipes(live.iter(), undeclared_reverse)
+}
+
+/// Settles plan changes off the commit path (D-050-57).
+struct PlanWorker {
+    root: PathBuf,
+    commit_gate: Arc<RwLock<()>>,
+    layout: Arc<arc_swap::ArcSwap<Layout>>,
+    indexes: crate::index::IndexHandle,
+    view_filters: crate::shard_view::ViewFilters,
+    index_plan: Arc<arc_swap::ArcSwap<crate::index_recipe::IndexPlan>>,
+    recipes: Arc<Mutex<BTreeMap<NodeId, Claim>>>,
+    undeclared_reverse: crate::options::ReverseIndex,
+    status: Arc<PlanStatus>,
+}
+
+impl PlanWorker {
+    fn run(self, rx: std::sync::mpsc::Receiver<u64>) {
+        while let Ok(mut epoch) = rx.recv() {
+            // Several changes queued while the last one built: one rebuild
+            // under the newest plan covers them all.
+            while let Ok(newer) = rx.try_recv() {
+                epoch = epoch.max(newer);
+            }
+            let error = self.settle().err().map(|err| err.to_string());
+            self.status.finish(epoch, error);
+        }
+    }
+
+    /// Switch to the plan the registry declares. Commits are held off only
+    /// while the filters and the rebuild's place in the derivation queue
+    /// are fixed, which takes no I/O. The rebuild itself, and the shard
+    /// reindex, run with commits flowing: a commit after the switch is
+    /// derived under the new plan, on top of the rebuild.
+    fn settle(&self) -> Result<(), EngineError> {
+        let gate = unwrap_write(&self.commit_gate);
+        let plan = plan_from(&self.recipes, &self.undeclared_reverse);
+        if **self.index_plan.load() == plan {
+            return Ok(());
+        }
+        let layout = self.layout.load_full();
+        let views: Vec<_> = layout.shards.iter().map(|shard| shard.view()).collect();
+        let base = views.clone();
+        let filters = plan.view_filters();
+        let reindex = *self.view_filters.load_full() != filters;
+        if reindex {
+            self.view_filters.store(Arc::new(filters.clone()));
+        }
+        let done = self.indexes.start_rebuild(
+            crate::index::RebuildSource::Views(views),
+            Some(plan.derive_plan()),
+        );
+        self.index_plan.store(Arc::new(plan));
+        drop(gate);
+        if reindex {
+            // Build each shard's new maps here, off the shard threads, from
+            // the views taken under the gate; then each shard installs them,
+            // replaying only the ids written since. Until it does, its view
+            // still names the old filters, so a read of a newly declared tag
+            // or scope scans instead of trusting rows not built yet.
+            let filters = self.view_filters.load_full();
+            let prepared: Vec<crate::shard_view::PreparedIndex> = std::thread::scope(|scope| {
+                let builds: Vec<_> = base
+                    .iter()
+                    .map(|view| {
+                        let filters = Arc::clone(&filters);
+                        scope.spawn(move || crate::shard_view::PreparedIndex::build(view, filters))
+                    })
+                    .collect();
+                builds
+                    .into_iter()
+                    .map(|build| build.join().expect("index build panicked"))
+                    .collect()
+            });
+            let (garbage_tx, garbage) = std::sync::mpsc::channel();
+            for (shard, prepared) in layout.shards.iter().zip(prepared) {
+                shard.install(prepared, garbage_tx.clone())?;
+            }
+            drop(garbage_tx);
+            // The replaced maps are freed here, not on the shard threads.
+            drop(base);
+            for old in garbage {
+                drop(old);
+            }
+        }
+        crate::index_recipe::write_cached_filters(&self.root, &filters)?;
+        done.recv()
+            .map_err(|_| EngineError::Io(std::io::Error::other("index workers stopped")))?;
+        Ok(())
+    }
 }

@@ -385,7 +385,7 @@ impl ShardQueue {
             seal_bytes,
             cache,
             window,
-            crate::shard_view::all_tags(),
+            crate::shard_view::all_filters(),
         )
     }
 
@@ -402,7 +402,7 @@ impl ShardQueue {
         seal_bytes: usize,
         cache: Arc<crate::block_cache::BlockCache>,
         window: Option<Arc<crate::durability::DurabilityWindow>>,
-        tags: crate::shard_view::TagFilter,
+        filters: crate::shard_view::ViewFilters,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
@@ -414,7 +414,7 @@ impl ShardQueue {
             crate::fsio::sync_parent(&path)?;
         }
         file.seek(SeekFrom::End(0))?;
-        let view = Arc::new(ShardViewHandle::with_tags(tags));
+        let view = Arc::new(ShardViewHandle::with_filters(filters));
         let mut state = ShardState::open(
             root,
             index as u16,
@@ -498,8 +498,24 @@ impl ShardQueue {
 
     /// Rebuild the tag index under the database's current tag filter, on
     /// the shard's own thread (D-050-56).
-    pub fn retag(&self) -> io::Result<()> {
-        self.call(|done| IoCommand::Retag { done })
+    pub fn reindex(&self) -> io::Result<()> {
+        self.call(|done| IoCommand::Reindex { done })
+    }
+
+    /// Publish maps built off the shard thread, catching up on what was
+    /// written since their base view (D-050-57).
+    /// The replaced views go to `garbage`, so their maps are freed by the
+    /// caller, not on the shard thread.
+    pub fn install(
+        &self,
+        prepared: crate::shard_view::PreparedIndex,
+        garbage: std::sync::mpsc::Sender<Vec<Arc<crate::shard_view::ShardView>>>,
+    ) -> io::Result<()> {
+        self.call(|done| IoCommand::Install {
+            prepared: Box::new(prepared),
+            garbage,
+            done,
+        })
     }
 
     /// Send a hold without waiting for it. A commit sends one command to
@@ -736,11 +752,26 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                         let _ = done.send(result);
                         false
                     }
-                    Some(IoCommand::Retag { done }) => {
+                    Some(IoCommand::Install {
+                        prepared,
+                        garbage,
+                        done,
+                    }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
                             None => {
-                                state.retag();
+                                let _ = garbage.send(state.install(*prepared));
+                                Ok(())
+                            }
+                        };
+                        let _ = done.send(result);
+                        false
+                    }
+                    Some(IoCommand::Reindex { done }) => {
+                        let result = match failed.take() {
+                            Some(err) => Err(err),
+                            None => {
+                                state.reindex();
                                 Ok(())
                             }
                         };

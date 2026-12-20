@@ -54,6 +54,7 @@ use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{FeedError, FeedStream};
 use crate::ids::{NodeId, RevisionId};
+use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
 use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
@@ -64,19 +65,83 @@ use crate::write::Database;
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
 pub const CLOSED_SUBSCRIBERS: [&str; 4] = crate::derivation::CLOSED_SUBSCRIBERS;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct IndexState {
     incidence: incidence::IncidenceIndex,
     chart: chart::ChartIndex,
+    /// The containers `chart` holds (D-050-57). A read of another
+    /// container builds its chart from the claims instead.
+    charts: Arc<Select<NodeId>>,
     judgment: judgment::JudgmentIndex,
     feed: feed::FeedIndex,
 }
 
-impl IndexState {
-    fn global_from(claims: &[Claim]) -> Self {
+impl Default for IndexState {
+    fn default() -> Self {
         Self {
             incidence: incidence::IncidenceIndex::default(),
-            chart: chart::ChartIndex::from_claims(claims),
+            chart: chart::ChartIndex::default(),
+            charts: Arc::new(Select::All),
+            judgment: judgment::JudgmentIndex::default(),
+            feed: feed::FeedIndex::default(),
+        }
+    }
+}
+
+/// Keep `claim` in the chart under `charts`: a place claim of a declared
+/// container, or any claim the chart ignores anyway.
+fn charted(claim: &Claim, charts: &Select<NodeId>) -> bool {
+    chart::container_of(claim).is_none_or(|container| charts.contains(&container))
+}
+
+/// What the derivation workers build under (D-050-56, D-050-57).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DerivePlan {
+    pub reverse: ReverseIndex,
+    pub charts: Select<NodeId>,
+}
+
+/// The claims a rebuild starts from.
+pub(crate) enum RebuildSource {
+    Claims(Vec<Claim>),
+    /// Shard views taken while commits were held off; the worker reads
+    /// their claims itself, so the caller does not wait for the decode.
+    Views(Vec<Arc<crate::shard_view::ShardView>>),
+}
+
+impl RebuildSource {
+    fn into_claims(self) -> Vec<Claim> {
+        match self {
+            RebuildSource::Claims(claims) => claims,
+            RebuildSource::Views(views) => {
+                let mut claims: Vec<Claim> = views.iter().flat_map(|view| view.claims()).collect();
+                claims.sort_by_key(|claim| (claim.id(), claim.revision()));
+                claims
+            }
+        }
+    }
+}
+
+impl IndexState {
+    fn global_from(claims: &[Claim], charts: Arc<Select<NodeId>>) -> Self {
+        let charted_claims: Vec<Claim> = if matches!(*charts, Select::All) {
+            Vec::new()
+        } else {
+            claims
+                .iter()
+                .filter(|claim| charted(claim, &charts))
+                .cloned()
+                .collect()
+        };
+        let chart_input = if matches!(*charts, Select::All) {
+            claims
+        } else {
+            &charted_claims
+        };
+        Self {
+            incidence: incidence::IncidenceIndex::default(),
+            chart: chart::ChartIndex::from_claims(chart_input),
+            charts,
             judgment: judgment::JudgmentIndex::from_claims(claims),
             feed: feed::FeedIndex::from_claims(claims),
         }
@@ -95,7 +160,9 @@ impl IndexState {
 
     fn admit_global(&mut self, claims: &[Claim]) {
         for claim in claims {
-            self.chart.admit_one(claim);
+            if charted(claim, &self.charts) {
+                self.chart.admit_one(claim);
+            }
             self.feed.admit_one(claim);
         }
         self.judgment.admit(claims);
@@ -116,7 +183,9 @@ enum Cmd {
     Floor(u64, VersionVector, mpsc::Sender<()>),
     /// Replace every row with these claims' rows, under a new reverse
     /// policy if one is given (D-050-56).
-    Rebuild(u64, Vec<Claim>, Option<Arc<ReverseIndex>>, mpsc::Sender<()>),
+    Rebuild(RebuildSource, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
+    /// A partition's share of a rebuild, already resolved to claims.
+    RebuildPart(u64, Vec<Claim>, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -297,6 +366,26 @@ impl Inner {
     }
 }
 
+/// See [`Indexes::handle`].
+#[derive(Clone)]
+pub(crate) struct IndexHandle(Arc<Inner>);
+
+impl IndexHandle {
+    pub(crate) fn start_rebuild(
+        &self,
+        source: RebuildSource,
+        plan: Option<DerivePlan>,
+    ) -> mpsc::Receiver<()> {
+        let plan = plan.map(|plan| {
+            self.0.policy.store(Arc::new(plan.reverse.clone()));
+            Arc::new(plan)
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        self.0.submit(Cmd::Rebuild(source, plan, done_tx));
+        done_rx
+    }
+}
+
 /// The derived indexes (D-050-46).
 pub struct Indexes {
     inner: Arc<Inner>,
@@ -391,23 +480,27 @@ impl Indexes {
     }
 
     pub(crate) fn rebuild(&self, claims: &[Claim]) {
-        self.rebuild_with(claims, None);
+        let done = self.start_rebuild(RebuildSource::Claims(claims.to_vec()), None);
+        done.recv()
+            .expect("derivation thread stopped before the rebuild was applied");
     }
 
-    /// Rebuild from `claims`, switching to `policy` first if given. Waits
-    /// until every partition has applied it.
-    pub(crate) fn rebuild_with(&self, claims: &[Claim], policy: Option<ReverseIndex>) {
-        let policy = policy.map(|policy| {
-            let policy = Arc::new(policy);
-            self.inner.policy.store(Arc::clone(&policy));
-            policy
-        });
-        let (done_tx, done_rx) = mpsc::channel();
-        self.inner
-            .submit(Cmd::Rebuild(0, claims.to_vec(), policy, done_tx));
-        done_rx
-            .recv()
-            .expect("derivation thread stopped before the rebuild was applied");
+    /// Queue a rebuild from `source`, switching to `plan` first if given,
+    /// and return at once. The receiver yields when every partition has
+    /// applied it. Commands queued after this one apply on top of it.
+    pub(crate) fn start_rebuild(
+        &self,
+        source: RebuildSource,
+        plan: Option<DerivePlan>,
+    ) -> mpsc::Receiver<()> {
+        self.handle().start_rebuild(source, plan)
+    }
+
+    /// A handle that can queue rebuilds from another thread. It does not
+    /// keep the workers running: once the `Indexes` drop, a rebuild it
+    /// queues never completes and its receiver reports that.
+    pub(crate) fn handle(&self) -> IndexHandle {
+        IndexHandle(Arc::clone(&self.inner))
     }
 
     /// Hand a committed batch to derivation and return. Nothing waits for
@@ -484,13 +577,23 @@ impl Drop for Indexes {
 fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
     let parts = inner.partitions.len();
     let mut policy = inner.policy.load_full();
+    let mut charts: Arc<Select<NodeId>> = Arc::new(Select::All);
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
     let mut working = IndexState::default();
     let mut seq = 0u64;
     // Claim id -> partitions holding rows of any revision of it. A new
     // revision goes there too, so rows it replaces stop being live.
     let mut held: HashMap<NodeId, u64> = HashMap::new();
-    while let Ok(cmd) = rx.recv() {
+    // Commands that arrived while a rebuild decoded its views, in order.
+    let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
+    loop {
+        let cmd = match pending.pop_front() {
+            Some(cmd) => cmd,
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
         if matches!(cmd, Cmd::Shutdown) {
             break;
         }
@@ -526,46 +629,105 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
                 inner.global.publish(seq, &working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(_, claims, next_policy, done) => {
-                if let Some(next) = &next_policy {
-                    policy = Arc::clone(next);
+            Cmd::RebuildPart(..) => unreachable!("partitions only"),
+            Cmd::Rebuild(source, next_plan, done) => {
+                if let Some(next) = &next_plan {
+                    policy = Arc::new(next.reverse.clone());
+                    charts = Arc::new(next.charts.clone());
                 }
-                // Every revision of an id goes to every partition any of
-                // its revisions has rows in.
-                held.clear();
-                for claim in &claims {
-                    let mask = rows_mask(claim, &policy, parts);
-                    if mask != 0 {
-                        *held.entry(claim.id()).or_insert(0) |= mask;
-                    }
-                }
-                let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
-                for claim in &claims {
-                    if let Some(&send) = held.get(&claim.id()) {
-                        for_each_bit(send, |part| groups[part].push(claim.clone()));
-                    }
-                }
+                // Decoding, grouping and building run on helpers while this
+                // worker keeps taking commands, so a writer never blocks on
+                // a full queue during a background rebuild (D-050-57).
+                let grouping_policy = Arc::clone(&policy);
+                let (claims, next_held, groups) = while_queueing(
+                    move || {
+                        let claims = source.into_claims();
+                        // Every revision of an id goes to every partition
+                        // any of its revisions has rows in.
+                        let mut held: HashMap<NodeId, u64> = HashMap::new();
+                        for claim in &claims {
+                            let mask = rows_mask(claim, &grouping_policy, parts);
+                            if mask != 0 {
+                                *held.entry(claim.id()).or_insert(0) |= mask;
+                            }
+                        }
+                        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+                        for claim in &claims {
+                            if let Some(&send) = held.get(&claim.id()) {
+                                for_each_bit(send, |part| groups[part].push(claim.clone()));
+                            }
+                        }
+                        (claims, held, groups)
+                    },
+                    &rx,
+                    &mut pending,
+                );
+                held = next_held;
                 let mut waits = Vec::with_capacity(parts);
                 for (part, group) in inner.partitions.iter().zip(groups) {
                     let (tx, rx) = mpsc::channel();
-                    part.send(seq, Cmd::Rebuild(seq, group, next_policy.clone(), tx));
+                    part.send(seq, Cmd::RebuildPart(seq, group, next_plan.clone(), tx));
                     waits.push(rx);
                 }
                 inner.dispatched.note_applied(seq);
                 let floor = working.feed.floor_vector();
-                working = IndexState::global_from(&claims);
+                let build_charts = Arc::clone(&charts);
+                working = while_queueing(
+                    move || IndexState::global_from(&claims, build_charts),
+                    &rx,
+                    &mut pending,
+                );
                 working.set_floor(&floor);
                 inner.global.publish(seq, &working, true);
-                for rx in waits {
-                    let _ = rx.recv();
-                }
-                let _ = done.send(());
+                // The caller hears once every partition has its rebuild;
+                // this worker goes back to its queue meanwhile.
+                thread::Builder::new()
+                    .name("index-rebuild-wait".into())
+                    .spawn(move || {
+                        for rx in waits {
+                            let _ = rx.recv();
+                        }
+                        let _ = done.send(());
+                    })
+                    .expect("spawn the rebuild waiter");
             }
         }
     }
     for part in &inner.partitions {
         let _ = part.tx.send(Cmd::Shutdown);
     }
+}
+
+/// Run `work` on a helper thread while this worker keeps taking commands
+/// off its queue, so writers never block on a full queue during a
+/// background rebuild (D-050-57). The commands wait in `pending` and apply
+/// after the work, in the order they came.
+fn while_queueing<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    rx: &Receiver<Cmd>,
+    pending: &mut std::collections::VecDeque<Cmd>,
+) -> T {
+    let (done_tx, done_rx) = mpsc::channel();
+    let helper = thread::Builder::new()
+        .name("index-rebuild".into())
+        .spawn(move || {
+            let _ = done_tx.send(work());
+        })
+        .expect("spawn the rebuild helper");
+    let out = loop {
+        if let Ok(out) = done_rx.try_recv() {
+            break out;
+        }
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(cmd) => pending.push_back(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break done_rx.recv().expect("the rebuild helper finishes");
+            }
+        }
+    };
+    let _ = helper.join();
+    out
 }
 
 /// The partitions `claim`'s own rows route to: none for a tombstone or a
@@ -592,9 +754,17 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
     let handle = &inner.partitions[index];
     let parts = inner.partitions.len();
     let mut policy = inner.policy.load_full();
-    let keep = |node: NodeId| route(node, parts) == index;
+    let keep = move |node: NodeId| route(node, parts) == index;
     let mut working = IndexState::default();
-    while let Ok(cmd) = rx.recv() {
+    let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
+    loop {
+        let cmd = match pending.pop_front() {
+            Some(cmd) => cmd,
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
         match cmd {
             Cmd::Shutdown => break,
             Cmd::Admit(seq, claims) => {
@@ -607,11 +777,17 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
                 handle.publish(seq, &working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(seq, claims, next_policy, done) => {
-                if let Some(next) = next_policy {
-                    policy = next;
+            Cmd::Rebuild(..) => unreachable!("the global worker resolves rebuilds"),
+            Cmd::RebuildPart(seq, claims, next_plan, done) => {
+                if let Some(next) = next_plan {
+                    policy = Arc::new(next.reverse.clone());
                 }
-                working = IndexState::partition_from(&claims, &policy, keep);
+                let build_policy = Arc::clone(&policy);
+                working = while_queueing(
+                    move || IndexState::partition_from(&claims, &build_policy, keep),
+                    &rx,
+                    &mut pending,
+                );
                 handle.publish(seq, &working, true);
                 let _ = done.send(());
             }
@@ -672,10 +848,45 @@ impl Database {
             .collect())
     }
 
+    /// The chart holding `container` (every container for `None`): the
+    /// derived one if `state` keeps it, else one built now from the place
+    /// claims, the same rows a kept chart would hold (D-050-57).
+    fn chart_in<'a>(
+        &self,
+        state: &'a IndexState,
+        container: Option<NodeId>,
+    ) -> std::borrow::Cow<'a, chart::ChartIndex> {
+        let kept = match container {
+            Some(container) => state.charts.contains(&container),
+            None => matches!(*state.charts, Select::All),
+        };
+        if kept {
+            return std::borrow::Cow::Borrowed(&state.chart);
+        }
+        let mut places: Vec<Claim> = Vec::new();
+        for view in self.shard_views() {
+            for (id, history) in view.revisions.iter() {
+                if history
+                    .iter()
+                    .any(|meta| meta.kind.as_str() == crate::kind::KIND_PLACE)
+                {
+                    places.extend(
+                        crate::shard_view::claims_for(&view, *id)
+                            .into_iter()
+                            .filter(|claim| {
+                                container
+                                    .is_none_or(|wanted| chart::container_of(claim) == Some(wanted))
+                            }),
+                    );
+                }
+            }
+        }
+        std::borrow::Cow::Owned(chart::ChartIndex::from_claims(&places))
+    }
+
     pub fn chart_cell(&self, container: NodeId, cell: &VectorKey) -> Vec<NodeId> {
-        self.indexes
-            .load_for_live_read()
-            .chart
+        let state = self.indexes.load_for_live_read();
+        self.chart_in(&state, Some(container))
             .cell_candidates(container, cell)
             .into_iter()
             .map(|hit| hit.claim)
@@ -690,11 +901,11 @@ impl Database {
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
-        match state
-            .chart
-            .cell_candidates_at(container, cell, |session, revision| {
-                cut.admits_revision(session, revision)
-            }) {
+        match self.chart_in(&state, Some(container)).cell_candidates_at(
+            container,
+            cell,
+            |session, revision| cut.admits_revision(session, revision),
+        ) {
             Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
@@ -703,9 +914,8 @@ impl Database {
     }
 
     pub fn chart_box(&self, container: NodeId, region: &BoxQuery) -> Vec<NodeId> {
-        self.indexes
-            .load_for_live_read()
-            .chart
+        let state = self.indexes.load_for_live_read();
+        self.chart_in(&state, Some(container))
             .box_candidates(container, region)
             .into_iter()
             .map(|hit| hit.claim)
@@ -720,11 +930,11 @@ impl Database {
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
-        match state
-            .chart
-            .box_candidates_at(container, region, |session, revision| {
-                cut.admits_revision(session, revision)
-            }) {
+        match self.chart_in(&state, Some(container)).box_candidates_at(
+            container,
+            region,
+            |session, revision| cut.admits_revision(session, revision),
+        ) {
             Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
@@ -733,9 +943,8 @@ impl Database {
     }
 
     pub fn chart_block_order(&self, container: NodeId, order: Order) -> Vec<VectorKey> {
-        self.indexes
-            .load_for_live_read()
-            .chart
+        let state = self.indexes.load_for_live_read();
+        self.chart_in(&state, Some(container))
             .block_order(container, order)
     }
 
@@ -751,7 +960,7 @@ impl Database {
 
     pub fn judgments_at_key(&self, key: &VectorKey) -> Vec<NodeId> {
         let state = self.indexes.load_for_live_read();
-        let keys = state.chart.keys_by_subject();
+        let keys = self.chart_in(&state, None).keys_by_subject();
         state
             .judgment
             .at_key(key, |node| keys.get(&node).cloned())

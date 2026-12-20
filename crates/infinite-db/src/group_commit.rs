@@ -62,8 +62,15 @@ pub enum IoCommand {
     Seal {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
-    /// Rebuild the tag index under the current tag filter (D-050-56).
-    Retag {
+    /// Publish a tag index and scope sets built off this thread (D-050-57).
+    Install {
+        prepared: Box<crate::shard_view::PreparedIndex>,
+        /// Gets the replaced views, so their maps are freed off this thread.
+        garbage: std::sync::mpsc::Sender<Vec<std::sync::Arc<crate::shard_view::ShardView>>>,
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
+    /// Rebuild the tag index and scope sets under the current filters (D-050-56).
+    Reindex {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
     /// Rewrite this shard's blocks under `policy`, then delete the replaced files.
