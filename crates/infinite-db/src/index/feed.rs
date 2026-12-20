@@ -74,7 +74,7 @@ impl FeedIndex {
                     .get(session)
                     .is_some_and(|floor_rev| revision <= floor_rev);
                 if !dropped {
-                    session_kept.insert(*revision, entry.clone());
+                    session_kept.insert(*revision, *entry);
                 }
             }
             if !session_kept.is_empty() {

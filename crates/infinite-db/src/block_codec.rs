@@ -173,8 +173,11 @@ pub fn read_decoded(path: &Path, expect: BlockId) -> io::Result<DecodedBlock> {
     Ok(decoded)
 }
 
+/// Where each claim's record sits in a block file: byte offset, length.
+type Spans = Vec<(u64, u32)>;
+
 /// The block, and where each claim's record sits, in decoded order.
-fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Vec<(u64, u32)>)> {
+fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
     let mut cursor = Cursor { bytes, at: 0 };
     if cursor.take(8)? != MAGIC {
         return Err(corrupt("block magic mismatch"));

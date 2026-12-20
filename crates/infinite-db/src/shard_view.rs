@@ -456,7 +456,11 @@ impl ShardView {
         let Some(history) = self.revisions.get(&id) else {
             return (0, 0);
         };
-        let since = history.iter().rev().take_while(|meta| !meta.tombstone).count();
+        let since = history
+            .iter()
+            .rev()
+            .take_while(|meta| !meta.tombstone)
+            .count();
         (history.len() as u64, since as u64)
     }
 }
@@ -727,7 +731,7 @@ struct DerivedMaps {
 }
 
 fn derive_maps(mut metas: Vec<(NodeId, RevisionMeta)>) -> DerivedMaps {
-    metas.sort_by(|left, right| (left.0, left.1.revision).cmp(&(right.0, right.1.revision)));
+    metas.sort_by_key(|(id, meta)| (*id, meta.revision));
     let mut maps = DerivedMaps {
         tags: ImblMap::new(),
         live_by_scope: ImblMap::new(),

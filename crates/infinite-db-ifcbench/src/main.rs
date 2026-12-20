@@ -445,9 +445,11 @@ fn open_db(args: &[String]) -> Result<(), String> {
     );
     // Open decodes every block once to derive the indexes; glibc keeps
     // those pages. Hand them back so the rss below is what stays live.
-    if release_free_memory() {
+    if let Some(live) = heap_in_use() {
+        release_free_memory();
         println!(
-            "rss after malloc_trim {} (what open keeps live)",
+            "heap in use {} (what open keeps live); rss after malloc_trim {}",
+            fmt_bytes(live),
             fmt_bytes(stats::rss().0)
         );
     }
@@ -511,6 +513,35 @@ fn parse_bytes(text: &str) -> Result<u64, String> {
         .ok()
         .and_then(|n| n.checked_mul(scale))
         .ok_or_else(|| format!("bad size: {text}"))
+}
+
+/// Bytes glibc malloc has handed out and not had back (all arenas).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heap_in_use() -> Option<u64> {
+    #[repr(C)]
+    struct MallInfo2 {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe extern "C" {
+        fn mallinfo2() -> MallInfo2;
+    }
+    // SAFETY: mallinfo2 only reads allocator statistics.
+    let info = unsafe { mallinfo2() };
+    Some((info.uordblks + info.hblkhd) as u64)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn heap_in_use() -> Option<u64> {
+    None
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

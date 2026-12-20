@@ -4,7 +4,7 @@
 //! when the block is sealed and durable, or one at a time when a read
 //! decodes a page of its file again, and leave it when the resident bytes
 //! pass the budget, least recently used first. The unit is a page of about
-//! 64 KiB of file, not a block, so a miss costs one small read and decode.
+//! 16 KiB of file, not a block, so a miss costs one small read and decode.
 //! Eviction only drops the cache's own `Arc`: a reader holding decoded
 //! claims keeps them until the reader lets go. With no budget the cache
 //! keeps nothing itself; every block stays pinned in its handle, as before,
@@ -198,8 +198,7 @@ mod tests {
     }
 
     fn bytes(claims: &[Claim]) -> u64 {
-        claims.iter().map(approx_claim_bytes).sum::<u64>()
-            + (claims.len() * std::mem::size_of::<Claim>()) as u64
+        claims.iter().map(approx_claim_bytes).sum::<u64>() + std::mem::size_of_val(claims) as u64
     }
 
     #[test]

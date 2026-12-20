@@ -15,6 +15,7 @@ $B bench   model.ifc --cuts all --sessions 4 --reverse-index rooted  # reverse r
 $B bench   model.ifc --cuts all --sessions 4 --index-partitions 8 --no-reads  # index threads
 $B convert model.ifc ./db --cut storey:largest   # keep a database
 $B export  ./db rebuilt.ifc                       # STEP text back out of it
+$B open    ./db model.ifc --block-cache 64m       # reopen: time, RSS, live heap, cold/warm fetch
 ```
 
 Results for a 64 MB hospital model are in [RESULTS.md](RESULTS.md).

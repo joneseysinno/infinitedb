@@ -38,9 +38,14 @@ fn claim(id: u128, round: u8) -> Claim {
     tags.insert(TagId(1), id as u64);
     tags.insert(TagId(2), (id % 5) as u64);
     let kind = if id % 3 == 0 { "beam" } else { "wall" };
-    Claim::new(NodeId::from_raw(id), RevisionId::ZERO, SCOPE, Kind::new(kind))
-        .with_tags(tags)
-        .with_payload(vec![round, id as u8])
+    Claim::new(
+        NodeId::from_raw(id),
+        RevisionId::ZERO,
+        SCOPE,
+        Kind::new(kind),
+    )
+    .with_tags(tags)
+    .with_payload(vec![round, id as u8])
 }
 
 /// Three rounds: every id, then a rewrite of every fourth, then a
@@ -117,7 +122,11 @@ fn answers(db: &InfiniteDb) -> Vec<String> {
     let all = feed.next_chunk(usize::MAX);
     let rewrites = (1..=N).filter(|id| id % 4 == 0).count();
     let tombstones = (1..=N).filter(|id| id % 7 == 0).count();
-    assert_eq!(all.len(), N as usize + rewrites + tombstones, "the feed names every claim");
+    assert_eq!(
+        all.len(),
+        N as usize + rewrites + tombstones,
+        "the feed names every claim"
+    );
     assert_eq!(
         db.inner().query(SCOPE).len(),
         N as usize - tombstones,
@@ -151,7 +160,10 @@ fn evicted_blocks_answer_every_read_like_resident_ones() {
         write(&db);
         let stats = db.inner().block_cache_stats();
         assert_eq!(stats.resident_pages, 0, "a zero budget keeps nothing");
-        assert!(block_files(dir.path()).len() >= 10, "small seal limits make many blocks");
+        assert!(
+            block_files(dir.path()).len() >= 10,
+            "small seal limits make many blocks"
+        );
     }
     let resident = {
         let db = InfiniteDb::open_with(dir.path(), options(None)).unwrap();

@@ -44,12 +44,16 @@ partition count is chosen at each open.
 Sealed blocks leave memory once they are durable (D-050-50). A heap
 profile of the full HITOS IFC model showed where memory went; this
 release removes the duplicates it found and lets the rest be evicted.
-RESULTS_PLACEHOLDER
+On the full HITOS model (1.1M claims) the write takes 26.8 s instead of
+45.6 s and peaks at 4.3 GiB RSS instead of 8.3 GiB. A reopened database
+keeps 3.26 GiB of live heap instead of 4.58, or 2.57 GiB with
+`block_cache_bytes: Some(0)`, and a sealed point read takes 4.7 µs instead
+of 217 µs.
 
 - `OpenOptions::block_cache_bytes` bounds the decoded sealed claims kept in
   memory, across all shards. `None` (the default) keeps every block
   decoded, as before. Past the budget, least recently used pages leave
-  memory and are read back from the block file, one page of about 64 KiB
+  memory and are read back from the block file, one page of about 16 KiB
   at a time, checked against a checksum taken when the block was written
   or opened. `Database::block_cache_stats` reports budget, resident bytes,
   hits, misses and evictions.

@@ -119,11 +119,11 @@ impl Database {
             let mut keys = Vec::new();
             for (scope, ids) in view.ids_by_scope.iter() {
                 for id in ids {
-                    let Some(meta) = crate::shard_view::latest_admitted_meta(
-                        &view,
-                        *id,
-                        |session, revision| cut.admits_revision(session, revision),
-                    ) else {
+                    let Some(meta) =
+                        crate::shard_view::latest_admitted_meta(&view, *id, |session, revision| {
+                            cut.admits_revision(session, revision)
+                        })
+                    else {
                         continue;
                     };
                     if !meta.tombstone && meta.scope == *scope {

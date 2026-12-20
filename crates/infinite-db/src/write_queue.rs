@@ -169,6 +169,7 @@ pub struct ShardQueue {
 }
 
 impl ShardQueue {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         root: &Path,
         index: usize,
@@ -584,18 +585,17 @@ mod tests {
             )
         };
         {
-            let queue =
-                ShardQueue::spawn(
-                    dir.path(),
-                    0,
-                    Vec::new(),
-                    16,
-                    Duration::ZERO,
-                    2,
-                    usize::MAX,
-                    Arc::new(crate::block_cache::BlockCache::new(Some(0))),
-                )
-                    .unwrap();
+            let queue = ShardQueue::spawn(
+                dir.path(),
+                0,
+                Vec::new(),
+                16,
+                Duration::ZERO,
+                2,
+                usize::MAX,
+                Arc::new(crate::block_cache::BlockCache::new(Some(0))),
+            )
+            .unwrap();
             // Session A: flushed, not yet published.
             queue.hold_batch(7, vec![claim(100)]).unwrap();
             queue.flush_held(7).unwrap();

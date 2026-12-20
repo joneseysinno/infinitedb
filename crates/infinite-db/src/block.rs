@@ -33,7 +33,7 @@ use crate::ids::{NodeId, RevisionId};
 
 /// Encoded bytes a page aims for. A page ends at the first record past it,
 /// so a page holds at least one claim.
-pub const PAGE_BYTES: usize = 64 * 1024;
+pub const PAGE_BYTES: usize = 16 * 1024;
 
 /// One page of a block file: a run of consecutive claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +137,10 @@ impl Layout {
         let hi = ordinary.partition_point(|page| page.first.0 <= id);
         let mut out: Vec<usize> = (lo..hi).collect();
         let pstart = self.places.partition_point(|(pid, _, _)| *pid < id);
-        for (_, _, at) in self.places[pstart..].iter().take_while(|(pid, _, _)| *pid == id) {
+        for (_, _, at) in self.places[pstart..]
+            .iter()
+            .take_while(|(pid, _, _)| *pid == id)
+        {
             out.push(self.page_at(*at));
         }
         out.sort_unstable();
@@ -304,7 +307,10 @@ impl std::fmt::Debug for SealedBlock {
 impl SealedBlock {
     /// A block over `claims`, pinned in memory until [`Self::make_evictable`].
     pub fn seal(shard: u16, local: u64, claims: Vec<Claim>) -> Self {
-        Self::from_decoded(BlockId { shard, local }, Arc::new(DecodedBlock::new(claims)))
+        Self::from_decoded(
+            BlockId { shard, local },
+            Arc::new(DecodedBlock::new(claims)),
+        )
     }
 
     pub fn from_decoded(id: BlockId, decoded: Arc<DecodedBlock>) -> Self {
@@ -376,7 +382,12 @@ impl SealedBlock {
         }
         let mut out = Vec::new();
         for page in self.store().layout.pages_of(id) {
-            out.extend(self.page(page).iter().filter(|claim| claim.id() == id).cloned());
+            out.extend(
+                self.page(page)
+                    .iter()
+                    .filter(|claim| claim.id() == id)
+                    .cloned(),
+            );
         }
         out
     }
@@ -410,10 +421,7 @@ impl SealedBlock {
     }
 
     fn store(&self) -> &Store {
-        self.0
-            .store
-            .get()
-            .expect("an unpinned block has a store")
+        self.0.store.get().expect("an unpinned block has a store")
     }
 
     fn page(&self, page: usize) -> Arc<[Claim]> {
@@ -580,7 +588,12 @@ mod tests {
             .collect();
         let mut found = vec![None; claims.len()];
         evicted.find_many(&keys, &mut found);
-        assert!(found.iter().zip(&claims).all(|(got, want)| got.as_ref() == Some(want)));
+        assert!(
+            found
+                .iter()
+                .zip(&claims)
+                .all(|(got, want)| got.as_ref() == Some(want))
+        );
         assert_eq!(evicted.decoded().claims(), pinned.decoded().claims());
         assert!(cache.stats().misses > 0);
     }

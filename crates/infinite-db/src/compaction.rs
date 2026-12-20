@@ -45,7 +45,11 @@ pub fn rewrite(
         let tail = rest.split_off(rest.len().min(max_claims.max(1)));
         let local = *next_local;
         *next_local = next_local.saturating_add(1);
-        sealed.push(SealedBlock::seal(shard, local, std::mem::replace(&mut rest, tail)));
+        sealed.push(SealedBlock::seal(
+            shard,
+            local,
+            std::mem::replace(&mut rest, tail),
+        ));
     }
     Rewritten {
         blocks: sealed,
