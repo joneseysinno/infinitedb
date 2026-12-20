@@ -34,6 +34,7 @@ pub mod chart;
 pub mod feed;
 pub mod incidence;
 pub mod judgment;
+pub(crate) mod runs;
 pub(crate) mod shared_vec;
 
 use std::collections::HashMap;
@@ -151,9 +152,10 @@ impl IndexState {
         claims: &[Claim],
         policy: &ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
+        spill: Option<Arc<runs::Spill>>,
     ) -> Self {
         Self {
-            incidence: incidence::IncidenceIndex::from_claims_with(claims, policy, keep),
+            incidence: incidence::IncidenceIndex::from_claims_spilling(claims, policy, keep, spill),
             ..Self::default()
         }
     }
@@ -291,6 +293,9 @@ struct Inner {
     /// The reverse policy readers check; workers keep their own copy,
     /// replaced only by a rebuild, so a batch never sees two policies.
     policy: ArcSwap<ReverseIndex>,
+    /// Where partitions spill incidence rows to sorted runs, if they do
+    /// (D-050-58).
+    spill: Option<Arc<runs::Spill>>,
 }
 
 /// One batch number and, for each partition, the last batch sent to it.
@@ -386,6 +391,43 @@ impl IndexHandle {
     }
 }
 
+/// Memory one incidence row costs while it is held in memory: the row in
+/// `by_node` and in `by_node_kind`, its `by_claim` entry and the map nodes
+/// around them. Spilling 2.1M rows on HITOS freed about 0.85 GiB, about
+/// 430 bytes a row (D-050-58).
+const ROW_MEMORY: u64 = 400;
+
+/// The spill target for a database at `root`, given the bytes its
+/// incidence rows may hold (D-050-58). `None` keeps every row in memory.
+pub(crate) fn spill_for(
+    root: &std::path::Path,
+    bytes: Option<u64>,
+    partitions: usize,
+) -> io::Result<Option<Arc<runs::Spill>>> {
+    let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS) as u64;
+    let Some(bytes) = bytes else {
+        // Clear runs a spilling open left behind.
+        let left = root.join(runs::RUNS_DIR);
+        if left.exists() {
+            let _ = std::fs::remove_dir_all(left);
+        }
+        return Ok(None);
+    };
+    let rows = (bytes / ROW_MEMORY / partitions) as usize;
+    Ok(Some(Arc::new(runs::Spill::create(root, rows)?)))
+}
+
+/// Incidence rows held in sorted run files on disk (D-050-58).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexRuns {
+    /// Run files, across every partition.
+    pub runs: usize,
+    /// Rows in them.
+    pub rows: u64,
+    /// Spills that failed to write; their rows stayed in memory.
+    pub failed_spills: u64,
+}
+
 /// The derived indexes (D-050-46).
 pub struct Indexes {
     inner: Arc<Inner>,
@@ -423,12 +465,18 @@ impl IndexProgress {
 impl Indexes {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        Self::new(DEFAULT_PARTITIONS, ReverseIndex::All)
+        Self::new(DEFAULT_PARTITIONS, ReverseIndex::All, None)
     }
 
     /// A global worker and `partitions` incidence partitions, clamped to
     /// `1..=MAX_INDEX_PARTITIONS`.
-    pub(crate) fn new(partitions: usize, policy: ReverseIndex) -> Self {
+    /// `spill`, when given, caps the incidence rows each partition keeps in
+    /// memory (D-050-58).
+    pub(crate) fn new(
+        partitions: usize,
+        policy: ReverseIndex,
+        spill: Option<Arc<runs::Spill>>,
+    ) -> Self {
         let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
         let (global_tx, global_rx) = mpsc::sync_channel(QUEUE);
         let mut part_rx = Vec::new();
@@ -444,6 +492,7 @@ impl Indexes {
             submitted: AtomicU64::new(0),
             dispatched: IndexProgress::new(),
             policy: ArcSwap::from_pointee(policy.clone()),
+            spill,
         });
         let mut joins = Vec::new();
         for (index, rx) in part_rx.into_iter().enumerate() {
@@ -473,6 +522,18 @@ impl Indexes {
     /// How many incidence partitions this database derives into.
     pub(crate) fn partition_count(&self) -> usize {
         self.inner.partitions.len()
+    }
+
+    /// Run files the partitions' newest snapshots read (D-050-58).
+    pub(crate) fn run_stats(&self) -> IndexRuns {
+        let mut out = IndexRuns::default();
+        for part in &self.inner.partitions {
+            let (runs, rows, failures) = part.newest().incidence.run_stats();
+            out.runs += runs;
+            out.rows += rows;
+            out.failed_spills += failures;
+        }
+        out
     }
 
     pub(crate) fn policy(&self) -> Arc<ReverseIndex> {
@@ -756,6 +817,7 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
     let mut policy = inner.policy.load_full();
     let keep = move |node: NodeId| route(node, parts) == index;
     let mut working = IndexState::default();
+    working.incidence.set_spill(inner.spill.clone());
     let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
     loop {
         let cmd = match pending.pop_front() {
@@ -771,6 +833,7 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
                 for claim in &claims {
                     working.incidence.admit_one_with(claim, &policy, keep);
                 }
+                working.incidence.maybe_spill();
                 handle.publish(seq, &working, false);
             }
             Cmd::Floor(seq, _, done) => {
@@ -783,8 +846,9 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
                     policy = Arc::new(next.reverse.clone());
                 }
                 let build_policy = Arc::clone(&policy);
+                let build_spill = inner.spill.clone();
                 working = while_queueing(
-                    move || IndexState::partition_from(&claims, &build_policy, keep),
+                    move || IndexState::partition_from(&claims, &build_policy, keep, build_spill),
                     &rx,
                     &mut pending,
                 );
@@ -807,6 +871,12 @@ impl Database {
     /// How many incidence partitions this database derives into (D-050-47).
     pub fn index_partitions(&self) -> usize {
         self.indexes.partition_count()
+    }
+
+    /// Incidence rows spilled to sorted run files, and spills that failed
+    /// (D-050-58). All zero when every row is held in memory.
+    pub fn index_runs(&self) -> IndexRuns {
+        self.indexes.run_stats()
     }
 
     /// Whether claims of `kind` get reverse-indexed rows (D-050-46).

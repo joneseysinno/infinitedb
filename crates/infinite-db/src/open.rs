@@ -91,10 +91,17 @@ pub struct OpenOptions {
     /// Memory the database may use for data it can drop and read again
     /// (D-050-55). `Some(b)` gives half of `b` to the block cache, unless
     /// `block_cache_bytes` names its own size, and a quarter to claims in
-    /// flight in [`crate::write::Database::ingest`]. The indexes are not
-    /// counted yet: they leave memory in Phase 6. `None` (the default)
-    /// keeps the old behaviour. Not stored.
+    /// flight in [`crate::write::Database::ingest`], and an eighth to
+    /// incidence rows held in memory (D-050-58), unless
+    /// `index_memory_bytes` names its own size. `None` (the default) keeps
+    /// the old behaviour. Not stored.
     pub memory_budget: Option<u64>,
+    /// Memory the incidence index may hold in rows before it writes the
+    /// older ones to sorted run files under `index_runs/` (D-050-58). Split
+    /// evenly across the index partitions. `None` (the default) uses an
+    /// eighth of `memory_budget`, or keeps every row in memory when that is
+    /// unset too. Not stored: runs are rebuilt at every open.
+    pub index_memory_bytes: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -110,6 +117,7 @@ impl Default for OpenOptions {
             reverse_index: crate::options::ReverseIndex::All,
             block_cache_bytes: None,
             memory_budget: None,
+            index_memory_bytes: None,
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,

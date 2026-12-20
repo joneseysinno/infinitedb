@@ -60,6 +60,9 @@ BENCH OPTIONS:
   --declare-after     commit the same recipe after loading, and time the
                       background rebuild and commits during it (D-050-57)
   --memory-budget SIZE  OpenOptions::memory_budget (e.g. 512m)
+  --index-memory SIZE  incidence rows kept in memory before the older ones
+                      go to sorted run files (D-050-58); default: an eighth
+                      of --memory-budget, or all in memory
   --ids MODE          ids for instances without a GlobalId: hashed (default)
                       or sequential (file-hash prefix + #n, keeps locality)
   --reverse-index R   all (default) or rooted: node -> claim rows only for
@@ -168,6 +171,10 @@ impl Flags {
             declare_after: self.has("declare-after"),
             ingest_target_ms: self.num("ingest-target", 250)?,
             memory_budget: match self.get("memory-budget") {
+                Some(v) => Some(parse_bytes(v)?),
+                None => None,
+            },
+            index_memory: match self.get("index-memory") {
                 Some(v) => Some(parse_bytes(v)?),
                 None => None,
             },
