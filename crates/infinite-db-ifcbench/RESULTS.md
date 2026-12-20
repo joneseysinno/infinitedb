@@ -68,6 +68,13 @@ infinite-db.
 | 2 | 9.1 s | 30.3k | 67.6 ms | 120.3 ms |
 | 4 | 7.5 s | 36.7k | 103.0 ms | 236.7 ms |
 
+On the full file, 4 sessions write in 67–72 s (15–16k claims/s), about
+twice as fast as one session. That run found a data-loss bug: a shard seal
+truncated its tail file while another session's flushed batch was still
+unpublished, and 1,820 committed claims were missing after reopen. This PR
+fixes it in `shard.rs`, and the 4-session runs at pct:50 and all now reopen
+with every claim.
+
 Two sessions double the throughput. Four sessions add only 20% more, and the commit p99 doubles. The likely
 bottleneck is the single derivation thread that every commit waits for
 (not profiled at 4 sessions).
