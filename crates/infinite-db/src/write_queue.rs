@@ -22,7 +22,7 @@ use crate::lock_audit::{LockSite, note_lock, unwrap_lock};
 use crate::shard::ShardState;
 use crate::shard_view::{ShardViewHandle, claims_for};
 
-const SHARD_MAGIC: &[u8; 8] = b"IDB_SHRD";
+pub(crate) const SHARD_MAGIC: &[u8; 8] = b"IDB_SHRD";
 
 /// `NodeId` bytes mixed into a shard slot. Stable for a given `n`.
 pub fn shard_index(id: NodeId, shard_count: usize) -> usize {
@@ -178,6 +178,30 @@ impl ShardQueue {
         seal_claims: usize,
         seal_bytes: usize,
     ) -> io::Result<Arc<Self>> {
+        Self::spawn_with(
+            root,
+            index,
+            preloaded,
+            capacity,
+            interval,
+            seal_claims,
+            seal_bytes,
+            None,
+        )
+    }
+
+    /// [`Self::spawn`], with a durability window that seals wait on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with(
+        root: &Path,
+        index: usize,
+        preloaded: Vec<Claim>,
+        capacity: usize,
+        interval: Duration,
+        seal_claims: usize,
+        seal_bytes: usize,
+        window: Option<Arc<crate::durability::DurabilityWindow>>,
+    ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
         if file.metadata()?.len() == 0 {
@@ -189,7 +213,7 @@ impl ShardQueue {
         }
         file.seek(SeekFrom::End(0))?;
         let view = Arc::new(ShardViewHandle::new());
-        let state = ShardState::open(
+        let mut state = ShardState::open(
             root,
             index as u16,
             preloaded,
@@ -197,6 +221,7 @@ impl ShardQueue {
             seal_claims,
             seal_bytes,
         )?;
+        state.set_window(window);
         let (tx, rx) = sync_channel(capacity.max(1));
         let join = std::thread::Builder::new()
             .name(format!("shard-{index}"))

@@ -71,6 +71,13 @@ pub struct OpenOptions {
     /// `1..=MAX_INDEX_PARTITIONS` (64). Not stored and independent of
     /// `shard_count`: the index is rebuilt at every open (D-050-47).
     pub index_partitions: usize,
+    /// Durability window (D-050-51), embedded mode only. `Some(d)`: a
+    /// commit is visible when it returns and durable within about `d`; a
+    /// crash loses at most the commits of the last window, always as a
+    /// prefix in commit order. `Database::flush_durable` waits for it.
+    /// `None` (the default): durable when the commit returns, as before.
+    /// Ignored outside embedded mode.
+    pub durability_window: Option<std::time::Duration>,
 }
 
 impl Default for OpenOptions {
@@ -85,6 +92,7 @@ impl Default for OpenOptions {
             capacity_bytes: None,
             reverse_index: crate::options::ReverseIndex::All,
             index_partitions: 0,
+            durability_window: None,
         }
     }
 }
@@ -127,6 +135,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let shard_count = router.len();
     let mut options = options;
     options.shard_count = router.base();
+    let window_cut = crate::durability::read_cut(root)?;
     let mut tails = Vec::with_capacity(shard_count);
     let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
     let mut sealed_sessions: Vec<(u32, RevisionId)> = Vec::new();
@@ -150,6 +159,15 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         let synced = checkpoint
             .as_ref()
             .and_then(|record| record.tail_floor(id, newest_block));
+        if window_cut.is_some() {
+            // A durability window wrote tails before their logs were
+            // durable. Past the checkpoint, the cut logs are the truth:
+            // drop the tail there and let replay rebuild it (D-050-51).
+            let keep = synced.unwrap_or(crate::write_queue::SHARD_MAGIC.len() as u64);
+            if fs::metadata(&path).is_ok_and(|meta| meta.len() > keep) {
+                truncate_shard(&path, keep)?;
+            }
+        }
         let (mut tail, valid_len) = load_shard_tolerant(&path, id, synced)?;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if valid_len < file_len {
@@ -162,6 +180,9 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let store = SessionWalStore::open(root.to_path_buf(), options.replication);
     let watermarks = SessionWatermarks::open(root)?;
     let wal_ids = list_session_wal_ids(root)?;
+    if let Some(cut) = &window_cut {
+        crate::durability::apply_cut(root, cut, &wal_ids)?;
+    }
     let mut fresh = vec![Vec::new(); shard_count];
     let mut wal_commits = Vec::new();
     let mut recovered_sessions = Vec::new();

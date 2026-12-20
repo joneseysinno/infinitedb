@@ -32,6 +32,9 @@ pub struct ShardState {
     seal_claims: usize,
     seal_bytes: usize,
     held: std::collections::BTreeMap<u64, HeldBatch>,
+    /// A block is durable at once, so under a durability window every log
+    /// group it may hold is flushed first (D-050-51).
+    window: Option<Arc<crate::durability::DurabilityWindow>>,
 }
 
 struct HeldBatch {
@@ -72,6 +75,7 @@ impl ShardState {
             seal_claims: seal_claims.max(1),
             seal_bytes: seal_bytes.max(1),
             held: std::collections::BTreeMap::new(),
+            window: None,
         };
         state.publish();
         Ok(state)
@@ -129,6 +133,17 @@ impl ShardState {
         self.next_local
     }
 
+    pub fn set_window(&mut self, window: Option<Arc<crate::durability::DurabilityWindow>>) {
+        self.window = window;
+    }
+
+    fn flush_window(&self) -> io::Result<()> {
+        match &self.window {
+            Some(window) => window.flush(),
+            None => Ok(()),
+        }
+    }
+
     pub fn should_seal(&self) -> bool {
         self.tail.should_seal(self.seal_claims, self.seal_bytes)
     }
@@ -137,6 +152,7 @@ impl ShardState {
         if self.tail.is_empty() {
             return Ok(());
         }
+        self.flush_window()?;
         let claims = self.tail.take();
         let block = SealedBlock::seal(self.shard, self.next_local, claims);
         self.next_local = self.next_local.saturating_add(1);

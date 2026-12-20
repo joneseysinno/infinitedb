@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Commits can be visible at once and durable within a bound (D-050-51).
+`OpenOptions::durability_window: Some(d)` (embedded mode, default `None`)
+writes each commit's log without an fsync and flushes all sessions within
+`d`. A crash loses at most the last window, always as a prefix of commits
+in order, never half a commit. With a 5 ms window, one claim per commit
+ran 8.3k claims/s on 1 session (was 4.0k), 21.0k on 4 (was 12.1k) and
+18.9k on 8 (was 14.0k).
+
+- `Database::flush_durable()` waits until every returned commit is durable.
+- `Database::durability_window()` reports the window of this open.
+- ifcbench takes `--durability-window MS`.
+
 A session opened after a commit now always stamps after that commit
 (D-050-50). Before, a new session could stamp before an older session's
 commit made in the same millisecond, so the older claim read as the

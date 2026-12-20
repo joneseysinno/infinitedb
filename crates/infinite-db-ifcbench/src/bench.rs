@@ -27,6 +27,8 @@ pub struct Options {
     pub reverse_index: ReverseIndex,
     /// Incidence partitions; 0 = one per CPU.
     pub index_partitions: usize,
+    /// Durability window in ms (D-050-51); `None` syncs every commit.
+    pub durability_window_ms: Option<u64>,
 }
 
 impl Options {
@@ -36,6 +38,7 @@ impl Options {
             checkpoint_commits: self.checkpoint_commits,
             reverse_index: self.reverse_index.clone(),
             index_partitions: self.index_partitions,
+            durability_window: self.durability_window_ms.map(Duration::from_millis),
             ..OpenOptions::default()
         }
     }

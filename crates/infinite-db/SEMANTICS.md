@@ -965,3 +965,43 @@ that are open at the same time still race, as before: concurrent writes
 have no causal order and the stamp decides. The seed is per process; a
 reopen starts from zero, which is safe while the wall clock moves forward
 across the restart.
+
+### D-050-51 — A durability window: visible at once, durable within a bound
+
+`OpenOptions::durability_window: Option<Duration>` (default `None`,
+embedded mode only). With `Some(d)`, a commit writes its session-log group
+without an fsync and publishes, so it is visible when `commit` returns. A
+flusher thread fsyncs every written log within about `d`, so commits that
+arrive close together share one flush per session: the group size follows
+the load and the device instead of a constant. `Database::flush_durable`
+waits for everything returned so far. `sync_session_wal` still means
+durable: under a window it also flushes. A failed flush poisons the logs
+that failed and is reported by `checkpoint_health`.
+
+**What a crash keeps.** At most the commits of the last window are lost,
+and what survives is always a prefix of commits in real-time order: never
+a later commit without an earlier one it could have read, and never part
+of a commit. Per-session logs are separate files that the kernel may write
+back in any order, so durability is not "the bytes reached the disk". Each
+flush ends by writing `meta/durability_cut.bin` atomically: the length of
+every live session log, all taken at one instant (commits write their
+group under a shared hold that the cut takes exclusively), plus the highest
+session id minted by then. Recovery, before it reads a frame:
+
+- cuts each listed log back to its length, and the log of any session
+  minted after the cut back to empty; logs of sessions closed before the
+  cut stay (closing a session with unflushed groups flushes first);
+- drops each shard tail past the last checkpoint (or all of it, after a
+  seal the checkpoint has not seen), because a tail may hold claims whose
+  log group the cut dropped. Replay of the cut logs rebuilds it.
+
+Sealed blocks are durable at once, so a seal flushes the window before it
+writes a block. A checkpoint shrinks the logs and then writes a fresh cut.
+Opening without a window applies a cut left by a windowed open, then
+deletes it.
+
+Measured (ifcbench `pct:1`, one claim per commit, 4 vCPU, 5 ms window):
+1 session 4.0k to 8.3k claims/s, 4 sessions 12.1k to 21.0k, 8 sessions
+14.0k to 18.9k. Batches of 1,000 are unchanged. Removing the log fsync
+outright gave about the same numbers, so the window recovers nearly all of
+the flush cost.

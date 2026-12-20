@@ -273,6 +273,14 @@ impl SessionWalStore {
         self.is_held(session)
     }
 
+    /// Every session log writer still alive, by session id.
+    pub fn live_writers(&self) -> Vec<(u32, Arc<Mutex<Option<SessionWalWriter>>>)> {
+        unwrap_lock(&self.writers)
+            .iter()
+            .filter_map(|(id, writer)| writer.upgrade().map(|writer| (*id, writer)))
+            .collect()
+    }
+
     pub fn truncate_live_wals(&self) -> io::Result<()> {
         let writers: Vec<_> = unwrap_lock(&self.writers)
             .iter()

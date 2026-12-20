@@ -29,6 +29,7 @@ pub mod commit_log;
 pub mod compaction;
 pub mod computation;
 pub mod db;
+pub mod durability;
 pub mod engine_error;
 pub mod error_kind_catalog;
 pub mod error_record;

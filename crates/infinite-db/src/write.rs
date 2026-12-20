@@ -71,6 +71,8 @@ pub struct Database {
     /// The newest stamp any commit in this process has published, packed.
     /// A session opened later starts its clock past it (D-050-50).
     newest_committed: Mutex<u128>,
+    /// Durability window (D-050-51); `None` syncs every commit's log.
+    window: Option<Arc<crate::durability::DurabilityWindow>>,
     checkpoint_commits: u64,
     /// Adaptive checkpoint pacing (D-050-49): how long the last checkpoint
     /// took, and when it ended, in nanoseconds since `opened`.
@@ -123,9 +125,25 @@ impl Database {
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
         let recovered = open::recover(path.as_ref(), options)?;
+        let window = match recovered.options.durability_window {
+            Some(window)
+                if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
+            {
+                Some(crate::durability::DurabilityWindow::start(
+                    &recovered.root,
+                    window,
+                    Arc::clone(&recovered.store),
+                    Arc::clone(&recovered.watermarks),
+                )?)
+            }
+            _ => {
+                crate::durability::remove_cut(&recovered.root)?;
+                None
+            }
+        };
         let mut shards = Vec::with_capacity(recovered.tails.len());
         for (index, tail) in recovered.tails.into_iter().enumerate() {
-            shards.push(ShardQueue::spawn(
+            shards.push(ShardQueue::spawn_with(
                 &recovered.root,
                 usize::from(recovered.router.shard_id(index)),
                 tail,
@@ -133,6 +151,7 @@ impl Database {
                 recovered.options.io.wal_group_commit_interval,
                 recovered.options.io.hot_segment_seal_threshold,
                 recovered.options.io.hot_segment_seal_bytes,
+                window.clone(),
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
@@ -167,6 +186,7 @@ impl Database {
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
             newest_committed: Mutex::new(0),
+            window,
             checkpoint_commits: recovered.options.checkpoint_commits,
             checkpoint_pacing: recovered.options.checkpoint_overhead,
             opened: std::time::Instant::now(),
@@ -214,7 +234,40 @@ impl Database {
 
     /// Last checkpoint or post-publish commit-log failure, if any.
     pub fn checkpoint_health(&self) -> Option<String> {
-        unwrap_lock(&self.last_checkpoint_error).clone()
+        unwrap_lock(&self.last_checkpoint_error)
+            .clone()
+            .or_else(|| self.window.as_ref().and_then(|window| window.last_error()))
+    }
+
+    /// Wait until every commit returned so far is durable (D-050-51).
+    ///
+    /// Without a durability window each commit is durable when it returns,
+    /// so this does nothing.
+    pub fn flush_durable(&self) -> Result<(), EngineError> {
+        match &self.window {
+            Some(window) => Ok(window.flush()?),
+            None => Ok(()),
+        }
+    }
+
+    /// The durability window, if this open runs with one.
+    pub fn durability_window(&self) -> Option<Duration> {
+        self.window.as_ref().map(|window| window.window())
+    }
+
+    /// Make a commit's log group durable now, or within the window.
+    fn sync_or_defer(&self, session: &WriteSession) -> std::io::Result<()> {
+        match &self.window {
+            None => session.sync_wal(),
+            Some(window) => {
+                {
+                    let _hold = window.write_hold();
+                    session.write_wal_group()?;
+                }
+                window.note_written();
+                Ok(())
+            }
+        }
     }
 
     #[cfg(feature = "fault-injection")]
@@ -406,7 +459,17 @@ impl Database {
     }
 
     pub fn open_session(&self) -> Result<WriteSession, EngineError> {
-        let session = WriteSession::open(&self.watermarks, Arc::clone(&self.store))?;
+        let session = match &self.window {
+            // Minted and registered under one hold, so a durability cut
+            // either lists this session or predates it (D-050-51).
+            Some(window) => {
+                let _hold = window.write_hold();
+                let session = WriteSession::open(&self.watermarks, Arc::clone(&self.store))?;
+                session.set_window(Arc::clone(window));
+                session
+            }
+            None => WriteSession::open(&self.watermarks, Arc::clone(&self.store))?,
+        };
         // Causality (D-050-50): whatever committed before this session
         // opened stamps older than what it asserts, even inside one
         // millisecond, where per-session logical counters would decide.
@@ -503,6 +566,10 @@ impl Database {
             )));
         }
         session.sync_wal()?;
+        if let Some(window) = &self.window {
+            // Durable only once a cut names it (D-050-51).
+            window.flush()?;
+        }
         let medium = select_medium(&self.fast_path, self.fast_path.enabled, &self.stats);
         Ok(session.mark_durable(medium))
     }
@@ -522,7 +589,7 @@ impl Database {
         let checkpoint = checkpoint.with_commit_seq(seq);
         let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
-        if let Err(err) = session.sync_wal() {
+        if let Err(err) = self.sync_or_defer(session) {
             session.wal_rollback_to(mark);
             return Err(err.into());
         }
@@ -556,7 +623,7 @@ impl Database {
         let checkpoint = checkpoint.with_commit_seq(seq);
         let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
-        if let Err(err) = session.sync_wal() {
+        if let Err(err) = self.sync_or_defer(session) {
             session.wal_rollback_to(mark);
             return Err(err.into());
         }
@@ -766,6 +833,11 @@ impl Database {
         )?;
         self.store.persist_markers()?;
         self.store.truncate_live_wals()?;
+        if let Some(window) = &self.window {
+            // The logs just shrank; a cut with their old lengths would let
+            // later unsynced groups survive a crash.
+            window.flush()?;
+        }
         if let Err(err) = self.store.gc_checkpointed_logs() {
             self.note_checkpoint_error(&err);
             return Err(err.into());
@@ -1492,6 +1564,9 @@ impl LiveView {
 impl Drop for Database {
     fn drop(&mut self) {
         let _ = self.checkpoint();
+        if let Some(window) = &self.window {
+            let _ = window.stop();
+        }
     }
 }
 
