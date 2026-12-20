@@ -74,6 +74,9 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "write.rs",
     "server/session.rs",
     "index/mod.rs",
+    // One ingest call's own byte budget and batch queue (D-050-55); no
+    // other session or ingest ever takes them.
+    "ingest.rs",
 ];
 
 #[test]

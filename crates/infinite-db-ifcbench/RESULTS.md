@@ -342,3 +342,23 @@ claim: indexes and revision rows, not blocks. A 64 MiB block cache only
 takes the default run's peak to 4.09 GiB. Memory that stays flat as the
 file grows needs the indexes on disk (phase 6 of the splittable-shards
 plan).
+
+## `Database::ingest` (2026-12-20, D-050-55)
+
+`--ingest` loads through `Database::ingest`: one producer converts batch by
+batch, any free lane takes the next batch, and batch sizes come from the
+smoothed commit cost per claim and `--ingest-target MS`. Full HITOS, 4 lanes,
+4 vCPU, `--no-reads`:
+
+| Mode | ingest | peak RSS | commits | in flight |
+| --- | --- | --- | --- | --- |
+| `--stream`, 4 sessions, batch 1,000 | 20.7 s | 3.79 GiB | 1,101 | n/a |
+| `--ingest --ingest-target 50` | 23-28 s | 3.71 GiB | 1,845 | 9 MiB |
+| `--ingest` (250 ms, default) | 20.3 s | 3.98 GiB | 274 | 47 MiB |
+| `--ingest --ingest-target 1000` | 14.3 s | 4.69 GiB | 76 | 72 MiB |
+
+With one lane, `--ingest` beats one `--stream` session (25.4 s vs 29.3 s),
+because the producer converts while the lane commits. The first version
+pinned each id to a lane and the slowest lane held up the rest (27 s at 4
+lanes); letting any free lane take the next batch fixed that. Reopen
+verified every claim in each run. Run-to-run noise here is about 10%.
