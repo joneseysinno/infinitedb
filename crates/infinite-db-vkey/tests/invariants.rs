@@ -163,10 +163,10 @@ fn measured_refinement_appends_and_two_encodings_agree() {
         max_bits: 8,
     };
     for value in [0.0, 12.5, 50.0, 73.0, 99.0] {
-        let a = encode_measured(value, coarse);
-        let b = encode_measured(value, coarse);
+        let a = encode_measured(value, coarse).unwrap();
+        let b = encode_measured(value, coarse).unwrap();
         assert_eq!(a, b);
-        let longer = encode_measured(value, fine);
+        let longer = encode_measured(value, fine).unwrap();
         for i in 0..a.len_bits {
             assert_eq!(a.bit(i), longer.bit(i), "value {value} bit {i}");
         }
@@ -198,7 +198,7 @@ fn trie_cells_are_exact_and_match_a_brute_force_filter() {
     }
     let mut trie = Trie::new(2);
     for key in &keys {
-        trie.insert(key.clone());
+        trie.insert(key.clone()).unwrap();
     }
     for (cell, items) in trie.leaves() {
         for item in &items {
@@ -271,7 +271,7 @@ fn trie_candidates_equal_brute_force_in_file_order_and_at_both_budgets() {
             }
             let mut trie = Trie::new(budget);
             for key in &arranged {
-                trie.insert(key.clone());
+                trie.insert(key.clone()).unwrap();
             }
             for query in &queries {
                 assert_same_candidates(&trie, &arranged, query, budget);
@@ -289,7 +289,7 @@ fn removing_a_key_drops_it_and_keeps_every_other_candidate() {
         .collect();
     let mut trie = Trie::new(8);
     for key in &keys {
-        trie.insert(key.clone());
+        trie.insert(key.clone()).unwrap();
     }
     for key in keys.iter().step_by(2) {
         assert!(trie.remove(key));
@@ -345,7 +345,7 @@ fn anisotropic_data_splits_the_long_axis() {
         for b in (0..3).rev() {
             bits.push(if (i >> b) & 1 == 1 { '1' } else { '0' });
         }
-        trie.insert(key(&[(&bits, true), ("1", true)]));
+        trie.insert(key(&[(&bits, true), ("1", true)])).unwrap();
     }
     let leaves = trie.leaves();
     assert!(leaves.len() > 1, "a budget of 1 must split");

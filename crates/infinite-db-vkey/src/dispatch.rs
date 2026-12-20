@@ -7,6 +7,9 @@ use crate::key::Lane;
 use crate::soa::{LaneBatch, batch_contains_fast};
 
 pub fn batch_contains(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
+    if query.len_bits > 64 {
+        return crate::soa::batch_contains_long(query, batch);
+    }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx2") {

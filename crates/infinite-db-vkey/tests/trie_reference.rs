@@ -40,7 +40,7 @@ fn trie_candidates_match_independent_reference_on_mixed_lengths() {
             .collect();
         let mut t = Trie::new(if round % 3 == 0 { 8 } else { 64 });
         for k in &keys {
-            t.insert(key(k, true));
+            t.insert(key(k, true)).unwrap();
         }
         for _ in 0..30 {
             let q = rand_lanes(&mut s, 4);
@@ -75,7 +75,7 @@ fn removing_a_key_drops_it_from_every_covering_child() {
         let keys: Vec<Vec<Vec<bool>>> = (0..2_000).map(|_| rand_lanes(&mut s, 12)).collect();
         let mut trie = Trie::new(budget);
         for lanes in &keys {
-            trie.insert(key(lanes, true));
+            trie.insert(key(lanes, true)).unwrap();
         }
         let mut gone = std::collections::BTreeSet::new();
         for (index, lanes) in keys.iter().enumerate() {

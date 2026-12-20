@@ -53,10 +53,10 @@ unsafe fn batch_contains_avx2_inner(query: &Lane, batch: &LaneBatch) -> Vec<bool
             for lane in 0..4 {
                 let eq = (bits >> lane) & 1 == 1;
                 let len = batch.len[i + lane];
-                let len_ok = query.len_bits <= len && len <= 64;
+                let len_ok = query.len_bits <= len;
                 let closed_ok = !query.closed || query.len_bits == len;
-                let empty_ok = query.len_bits == 0 && len <= 64;
-                mask[i + lane] = (empty_ok || (eq && len_ok)) && closed_ok && len <= 64;
+                let empty_ok = query.len_bits == 0;
+                mask[i + lane] = (empty_ok || (eq && len_ok)) && closed_ok;
             }
             i += 4;
         }

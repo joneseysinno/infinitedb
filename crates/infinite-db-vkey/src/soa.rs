@@ -10,6 +10,8 @@ pub struct LaneBatch {
     pub bits: Vec<u64>,
     pub len: Vec<u16>,
     pub closed: Vec<bool>,
+    /// Each lane's spill, for queries longer than 64 bits.
+    pub spill: Vec<Option<Box<[u8]>>>,
 }
 
 impl LaneBatch {
@@ -18,6 +20,17 @@ impl LaneBatch {
             bits: lanes.iter().map(|l| l.bits).collect(),
             len: lanes.iter().map(|l| l.len_bits).collect(),
             closed: lanes.iter().map(|l| l.closed).collect(),
+            spill: lanes.iter().map(|l| l.spill.clone()).collect(),
+        }
+    }
+
+    /// Lane `index` rebuilt whole.
+    pub fn lane(&self, index: usize) -> Lane {
+        Lane {
+            bits: self.bits[index],
+            len_bits: self.len[index],
+            closed: self.closed[index],
+            spill: self.spill[index].clone(),
         }
     }
 
@@ -31,9 +44,13 @@ impl LaneBatch {
 }
 
 /// Scalar batch containment. `mask[i]` is true when `query` contains lane `i`.
-/// Lanes longer than 64 bits are rejected by the caller; this kernel is the
-/// 64-bit fast path, matching the SIMD kernels bit for bit.
+/// Matches the SIMD kernels bit for bit, and [`crate::scalar::lane_contains`]
+/// for every lane length: a query up to 64 bits long is decided by the
+/// first 64 bits of each candidate, and a longer query compares spills (M2).
 pub fn batch_contains_fast(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
+    if query.len_bits > 64 {
+        return batch_contains_long(query, batch);
+    }
     let mut mask = Vec::with_capacity(batch.len());
     for i in 0..batch.len() {
         mask.push(fast_contains(
@@ -46,8 +63,11 @@ pub fn batch_contains_fast(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
     mask
 }
 
+/// Containment for a query up to 64 bits long. The candidate may be any
+/// length: only its first `query.len_bits` bits matter. A longer query
+/// needs the candidate's spill; use [`batch_contains_fast`] for it.
 pub fn fast_contains(query: &Lane, bits: u64, len: u16, _closed_candidate: bool) -> bool {
-    if query.len_bits > 64 || len > 64 {
+    if query.len_bits > 64 {
         return false;
     }
     if query.len_bits > len {
@@ -65,4 +85,11 @@ pub fn fast_contains(query: &Lane, bits: u64, len: u16, _closed_candidate: bool)
         !0u64 << (64 - query.len_bits)
     };
     (query.bits & mask) == (bits & mask)
+}
+
+/// Containment for a query longer than 64 bits, lane by lane.
+pub fn batch_contains_long(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
+    (0..batch.len())
+        .map(|index| crate::scalar::lane_contains(query, &batch.lane(index)))
+        .collect()
 }

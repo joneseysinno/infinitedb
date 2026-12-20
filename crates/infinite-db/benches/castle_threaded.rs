@@ -67,7 +67,7 @@ fn main() {
         for budget in [64usize, 1024] {
             let mut t = infinite_db_vkey::trie::Trie::new(budget);
             for k in &keys {
-                t.insert(k.clone());
+                t.insert(k.clone()).unwrap();
             }
             for bits in ["1", "0", "11", "11111111", "10", "01"] {
                 let q = cell(bits);

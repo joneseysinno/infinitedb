@@ -34,10 +34,10 @@ pub fn batch_contains_neon(query: &Lane, batch: &LaneBatch) -> Vec<bool> {
             for (lane, eq_word) in [extracted, extracted1].into_iter().enumerate() {
                 let len = batch.len[i + lane];
                 let eq = eq_word == !0u64;
-                let len_ok = query.len_bits <= len && len <= 64;
+                let len_ok = query.len_bits <= len;
                 let closed_ok = !query.closed || query.len_bits == len;
-                let empty_ok = query.len_bits == 0 && len <= 64;
-                mask[i + lane] = (empty_ok || (eq && len_ok)) && closed_ok && len <= 64;
+                let empty_ok = query.len_bits == 0;
+                mask[i + lane] = (empty_ok || (eq && len_ok)) && closed_ok;
             }
             i += 2;
         }

@@ -29,7 +29,12 @@ pub fn lane_contains(query: &Lane, candidate: &Lane) -> bool {
 }
 
 /// A box is one inclusive span per lane, at a stated bit length, high-aligned
-/// in the same way as [`Lane::bits`]. Lengths above 64 are not part of this kernel.
+/// in the same way as [`Lane::bits`]. A span is at most 64 bits long; a
+/// longer span is malformed and matches nothing.
+///
+/// A key lane may be longer than 64 bits (a spilled lane). Every span edge
+/// falls on a 64-bit boundary, so a lane's first 64 bits decide whether it
+/// meets the span, and the spill never changes the answer (M2).
 #[derive(Clone, Debug)]
 pub struct BoxQuery {
     pub lanes: Vec<LaneSpan>,
@@ -54,7 +59,7 @@ pub fn intersects_box(key: &VectorKey, query: &BoxQuery) -> bool {
 }
 
 fn lane_intersects(lane: &Lane, span: &LaneSpan) -> bool {
-    if lane.len_bits > 64 || span.len_bits > 64 || span.len_bits == 0 {
+    if span.len_bits > 64 || span.len_bits == 0 {
         return false;
     }
     let (start, end) = lane_range(lane);
