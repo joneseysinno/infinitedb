@@ -163,24 +163,28 @@ impl Database {
         Ok(db)
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next `sync_session_wal` returns an I/O error. The spec fault-injection
     /// rows use this; a caller that does not set it sees the real sync.
     pub fn testing_fail_next_sync(&self) {
         self.fail_sync.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next two-phase shard hold fails after the first shard is written.
     /// Readers still see none of the intent. Reopen replays the checkpoint.
     pub fn testing_fail_next_shard_hold(&self) {
         self.fail_shard_hold.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Embedded checkpoints are skipped until the handle drops without
     /// clearing this flag. Recovery then rebuilds from the session WAL.
     pub fn testing_skip_checkpoint(&self) {
         self.fail_checkpoint.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next `checkpoint` returns an I/O error. `commit` still returns `Ok`.
     pub fn testing_fail_next_checkpoint(&self) {
         self.fail_next_checkpoint.store(true, Ordering::SeqCst);
@@ -191,6 +195,7 @@ impl Database {
         unwrap_lock(&self.last_checkpoint_error).clone()
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Test-only: whether `session` still holds the unpublished guard.
     #[doc(hidden)]
     pub fn testing_session_held(&self, session: SessionId) -> bool {
@@ -201,6 +206,7 @@ impl Database {
         *unwrap_lock(&self.last_checkpoint_error) = Some(err.to_string());
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Run `hook` inside `commit` at each [`CommitStage`]. Test-only.
     #[doc(hidden)]
     pub fn testing_on_commit_stage(&self, hook: impl Fn(CommitStage) + Send + Sync + 'static) {

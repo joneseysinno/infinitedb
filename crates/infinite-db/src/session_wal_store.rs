@@ -267,6 +267,7 @@ impl SessionWalStore {
     }
 
     /// Test-only: whether `session` still holds the unpublished guard.
+    #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub fn testing_is_held(&self, session: SessionId) -> bool {
         self.is_held(session)
