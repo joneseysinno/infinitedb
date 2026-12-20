@@ -253,3 +253,16 @@ A one-claim commit costs about 370 µs, about five fsyncs' worth, so a
 stream of single claims is roughly 50 times slower than batches of 1,000.
 More sessions help up to 4 (the core count) and then hurt. This is the
 baseline for adaptive stream commits in the splittable-shards design note.
+
+After D-050-49 (one-round-trip one-shard commits, queued commit records,
+paced checkpoints), same runs:
+
+| claims per commit | 1 session | 4 sessions | 8 sessions |
+| --- | --- | --- | --- |
+| 1 | 3.4k/s (was 2.2k) | 10.8k/s (was 3.2k) | 13.1k/s (was 1.6k) |
+| 1,000 | 111.7k/s | 122.0k/s | 144.6k/s |
+
+The lanes had not been scaling because of the fixed 64-commit checkpoint:
+its cost grows with shards and sessions, so with one-claim commits it took
+most of the wall time.
+

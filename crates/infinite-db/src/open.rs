@@ -53,6 +53,12 @@ pub struct OpenOptions {
     /// Embedded commits between checkpoints. Zero means checkpoint only on
     /// seal, compact, close, and drop.
     pub checkpoint_commits: u64,
+    /// Adaptive pacing for count-triggered checkpoints (D-050-49): the
+    /// largest share of wall time they may take, measured from the last
+    /// checkpoint's cost. `Some(0.05)` (the default) lets a checkpoint that
+    /// took 2 ms run at most every 40 ms, however small the commits.
+    /// `None` checkpoints on the count alone, as before.
+    pub checkpoint_overhead: Option<f64>,
     /// Allotted bytes for the whole database directory, for embedded
     /// targets. `None` (the default) means unbounded. Once used bytes reach
     /// it, commits fail with `EngineError::CapacityFull` (D-050-44).
@@ -75,6 +81,7 @@ impl Default for OpenOptions {
             io: IoThreadConfig::default(),
             fast_path: TimedFastPathPolicy::default(),
             checkpoint_commits: 64,
+            checkpoint_overhead: Some(0.05),
             capacity_bytes: None,
             reverse_index: crate::options::ReverseIndex::All,
             index_partitions: 0,

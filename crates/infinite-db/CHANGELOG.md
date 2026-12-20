@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+Streams of small commits are much cheaper (D-050-49). On ifcbench with one
+claim per commit (4 vCPU), 1 session went from 2.2k to 3.4k claims/s, 4
+sessions from 3.2k to 10.8k, and 8 sessions from 1.6k to 13.1k. Batches of
+1,000 are unchanged.
+
+- A commit whose claims all land in one shard takes one round trip to that
+  shard's I/O thread instead of four.
+- Embedded commits queue their `commits.bin` record instead of waiting for
+  it. A failed queued append is rebuilt from the WALs at the next
+  checkpoint.
+- `OpenOptions::checkpoint_overhead` (default `Some(0.05)`) paces
+  count-triggered checkpoints so they take at most about 5% of wall time,
+  measured from the last checkpoint's cost. `None` keeps the count alone.
+
 Shards can split (D-050-48). Routing is now a suffix trie over the mixed
 id, so splitting a shard looks at one more bit and moves only that shard's
 claims. Existing databases convert on open by writing `meta/routing.bin`;
