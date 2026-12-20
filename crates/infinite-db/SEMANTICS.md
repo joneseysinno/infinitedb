@@ -519,3 +519,63 @@ intents stay in one shard. Two intents that each span shards serialize only
 for their publish step, and the lock audit counts that as a shared
 acquisition. Live index reads (`incident`, chart, judgments) are separate
 structures and are not covered by `LiveView`.
+
+### D-050-28 — Directory entries are durable
+
+A file's own fsync does not make its name durable. Every create, rename, and
+unlink the engine depends on fsyncs the parent directory through `fsio`:
+blocks, session WALs and `.retire` markers, shard logs, `commits.bin`,
+snapshots, `format_version.bin`, `shard_count.bin`, persisted counters, the
+branch registry and overlays, the index layout floor, and reader cursors.
+Files that were rewritten in place (counters, branch overlays, reader
+cursors) are now written to a tmp file and renamed. A new directory's
+parent is fsynced too. On non-Unix targets the directory fsync is a no-op
+(audit H5).
+
+### D-050-29 — The shard count is fixed at creation
+
+Ids route to `hash(id) % shard_count`, so a database opened with another
+count hides claims and splits one id's history across two shards.
+`meta/shard_count.bin` records the count on first open; opening with a
+different `OpenOptions::shard_count` fails with
+`StorageError::ShardCountMismatch` before anything is written. A database
+from before the record is accepted when its shard files fit in the
+requested count, and the count is recorded from then on. To change the
+count, export the claims and merge them into a new database (audit H1).
+
+### D-050-30 — Blocks load each claim once
+
+Compaction writes the merged block, then deletes the blocks it replaced, so
+a crash between the two leaves a claim in two blocks. Opening a shard keeps
+each `(id, revision)` from its newest block. An older block whose every
+claim a newer block holds is deleted, since those claims are durable in the
+newer block. After a crash mid-`LatestOnly` compaction, a block that
+compaction dropped as fully superseded can come back; it adds only older
+revisions and never a duplicate (audit H2).
+
+### D-050-31 — An error after the WAL fsync says it committed
+
+Once a commit's WAL fsync lands, the intent is committed: reopen admits it.
+Any failure after that point is returned as
+`EngineError::CommittedWithError`, and `EngineError::is_committed` is true
+for it and false for every other error. The caller must not retry such a
+commit, because a retry writes the claims again under new revisions. Until
+reopen, the process may show none, some, or all of that intent. When a
+shard's tail flush fails, every shard releases its held batch and the torn
+bytes are truncated from that tail, so later appends and the next
+checkpoint stay valid (audit H3).
+
+### D-050-32 — A torn WAL frame ends replay, not the session
+
+`sync_group` writes frames and the committed-length header and fsyncs once,
+so a power loss can keep a header that names bytes that never reached the
+disk. Recovery reads a session WAL frame by frame and stops at the first
+frame that is incomplete, runs past the committed length, or fails its
+checksum. Frames before it were fsynced by earlier groups, so only the group
+in flight is lost. A frame's length is checked against the bytes left before
+anything is allocated. The log as found is copied to
+`sessions/{id}.wal.torn` and `Database::torn_session_wals` lists the
+session with the reason. A bad magic or a frame whose checksum holds but
+does not decode still quarantines the log. Mid-log corruption is now
+treated the same way as a torn tail: replay keeps every commit before it
+(audit H4).

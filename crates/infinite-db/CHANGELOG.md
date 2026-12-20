@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+Durability fixes from audit H1 to H5.
+
+- The shard count is recorded in `meta/shard_count.bin` and fixed at
+  creation (H1, D-050-29). Opening with another `shard_count` fails with
+  `StorageError::ShardCountMismatch` instead of hiding claims.
+- A crash between compaction's merged block and its deletes no longer
+  doubles history (H2, D-050-30). Opening a shard keeps each claim from its
+  newest block and deletes blocks a newer one fully covers.
+- A failure after a commit's WAL fsync returns
+  `EngineError::CommittedWithError`; `EngineError::is_committed` says reopen
+  admits it, so do not retry (H3, D-050-31). A failed tail flush releases
+  every shard's held batch and truncates its torn bytes.
+- A torn session WAL frame ends replay at that frame instead of quarantining
+  the whole log (H4, D-050-32). The log as found is kept as
+  `sessions/{id}.wal.torn`, and `Database::torn_session_wals` reports it.
+- Every create, rename, and unlink the engine relies on fsyncs its parent
+  directory, and three files that were rewritten in place now go through a
+  tmp file and rename (H5, D-050-28).
+
 A crash after an automatic seal no longer leaves a database that refuses
 to open (audit C2, D-050-26). `meta/checkpoint.bin` is now version 2 and
 records each shard's next block number. A block sealed after the
@@ -36,6 +55,9 @@ The `server` feature is hardened against hostile clients (audit C1).
 
 ### Breaking
 
+- `StorageError` gains `ShardCountMismatch` and `EngineError` gains
+  `CommittedWithError`. Exhaustive matches need the new arms. A database
+  opened with a `shard_count` other than its recorded one now fails to open.
 - `ShardQueue::sync` returns `(tail length, next block number)`.
 - `CheckpointRecord` gains `blocks`.
 - `Request` gains `Hello { token }` (wire tag 14) and `Response` gains
