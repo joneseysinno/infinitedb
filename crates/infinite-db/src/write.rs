@@ -126,6 +126,7 @@ impl Database {
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open(&recovered.root)?;
         let floor = crate::index::read_floor(&recovered.root);
+        let partitions = shards.len();
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),
@@ -134,7 +135,7 @@ impl Database {
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             shards,
             branches,
-            indexes: Indexes::empty(),
+            indexes: Indexes::new(partitions, recovered.options.reverse_index.clone()),
             io: recovered.options.io,
             fast_path: recovered.options.fast_path,
             stats: SessionWriteStats::default(),
@@ -557,6 +558,14 @@ impl Database {
         // neither. This intent's own revisions are not prior writes.
         let ours: std::collections::HashSet<(NodeId, RevisionId)> =
             claims.iter().map(Claim::residence_key).collect();
+        let mut newest: std::collections::HashMap<NodeId, RevisionId> =
+            std::collections::HashMap::with_capacity(claims.len());
+        for claim in &claims {
+            let entry = newest.entry(claim.id()).or_insert(claim.revision());
+            if claim.revision() > *entry {
+                *entry = claim.revision();
+            }
+        }
         let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
             let index = shard_index(id, self.shards.len());
@@ -570,11 +579,7 @@ impl Database {
                         .collect()
                 })
                 .unwrap_or_default();
-            let newest_ours = claims
-                .iter()
-                .filter(|claim| claim.id() == id)
-                .map(Claim::revision)
-                .max();
+            let newest_ours = newest.get(&id).copied();
             // History is in revision order: the last row is the newest.
             if rows
                 .last()
@@ -792,8 +797,8 @@ impl Database {
     }
 
     fn note_indexed(&self, claims: &[Claim]) -> Result<(), EngineError> {
+        // Derivation runs behind the commit; a read waits for its own cut.
         self.indexes.admit(claims);
-        self.indexes.wait_caught_up()?;
         Ok(())
     }
 
@@ -809,31 +814,40 @@ impl Database {
                 .or_default()
                 .push(claim.clone());
         }
-        let indexes: Vec<usize> = by_shard.keys().copied().collect();
         let token = self.next_hold.fetch_add(1, Ordering::Relaxed);
+        // Each phase goes to every shard at once, and the next phase starts
+        // only when every shard has answered, so the shards' I/O threads
+        // work in parallel and the phases keep their order.
         let mut held = Vec::new();
-        for (step, index) in indexes.iter().copied().enumerate() {
-            let batch = by_shard.remove(&index).unwrap_or_default();
-            if let Err(err) = self.shards[index].hold_batch(token, batch) {
-                self.abort_held(token, &held);
-                return Err(err.into());
-            }
-            held.push(index);
-            if step == 0 && self.fail_shard_hold.swap(false, Ordering::SeqCst) {
-                self.abort_held(token, &held);
-                return Err(EngineError::Io(std::io::Error::other(
-                    "injected shard hold failure",
-                )));
+        let mut failed: Option<std::io::Error> = None;
+        let started: Vec<(usize, std::io::Result<crate::write_queue::Pending>)> = by_shard
+            .into_iter()
+            .map(|(index, batch)| (index, self.shards[index].start_hold(token, batch)))
+            .collect();
+        for (index, pending) in started {
+            match pending.and_then(crate::write_queue::Pending::wait) {
+                Ok(()) => held.push(index),
+                Err(err) => {
+                    failed.get_or_insert(err);
+                }
             }
         }
+        if let Some(err) = failed {
+            self.abort_held(token, &held);
+            return Err(err.into());
+        }
+        if self.fail_shard_hold.swap(false, Ordering::SeqCst) {
+            self.abort_held(token, &held);
+            return Err(EngineError::Io(std::io::Error::other(
+                "injected shard hold failure",
+            )));
+        }
         let sync_shards = !self.embedded();
-        for index in &held {
-            if let Err(err) = self.shards[*index].flush_held_sync(token, sync_shards) {
-                // Nothing is visible yet. Release every shard's batch so none
-                // is left held for the life of the process.
-                self.abort_held(token, &held);
-                return Err(err.into());
-            }
+        if let Err(err) = self.each_shard(&held, |shard| shard.start_flush(token, sync_shards)) {
+            // Nothing is visible yet. Release every shard's batch so none
+            // is left held for the life of the process.
+            self.abort_held(token, &held);
+            return Err(err.into());
         }
         {
             let _gate = if held.len() > 1 {
@@ -842,27 +856,37 @@ impl Database {
             } else {
                 None
             };
-            // Publish only fails when a shard's I/O thread is gone. Keep
-            // going so every shard that can show the intent does.
-            let mut failed = None;
-            for index in &held {
-                if let Err(err) = self.shards[*index].publish_held(token) {
-                    failed.get_or_insert(err);
-                }
-            }
-            if let Some(err) = failed {
-                return Err(err.into());
-            }
+            // Publish only fails when a shard's I/O thread is gone. Every
+            // shard that can show the intent does.
+            self.each_shard(&held, |shard| shard.start_publish(token))?;
         }
-        for index in &held {
-            // The intent is already visible and durable through the WAL. A
-            // failed seal leaves the tail as it was; report it, don't fail.
-            if let Err(err) = self.shards[*index].maybe_seal() {
-                self.note_checkpoint_error(err);
-            }
+        // The intent is already visible and durable through the WAL. A
+        // failed seal leaves the tail as it was; report it, don't fail.
+        if let Err(err) = self.each_shard(&held, ShardQueue::start_maybe_seal) {
+            self.note_checkpoint_error(err);
         }
         self.note_indexed(claims)?;
         Ok(())
+    }
+
+    /// Send one command to each shard in `shards`, then wait for every
+    /// answer. Returns the first error after all have answered.
+    fn each_shard(
+        &self,
+        shards: &[usize],
+        start: impl Fn(&ShardQueue) -> std::io::Result<crate::write_queue::Pending>,
+    ) -> std::io::Result<()> {
+        let started: Vec<_> = shards
+            .iter()
+            .map(|index| start(&self.shards[*index]))
+            .collect();
+        let mut failed = None;
+        for pending in started {
+            if let Err(err) = pending.and_then(crate::write_queue::Pending::wait) {
+                failed.get_or_insert(err);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// One consistent picture of every shard's live view.

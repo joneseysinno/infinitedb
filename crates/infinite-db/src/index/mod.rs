@@ -1,16 +1,27 @@
 //! Storage-owned indexes. Rebuilt from claims. Not a reader registration list.
 //!
-//! Incidence, chart, judgment, and feed maintenance run on one derivation
-//! thread. A commit enqueues the batch after the WAL and the shard publish
-//! are durable, then waits until that batch has been applied (D-050-18).
-//! The thread applies each batch to a private working copy, then publishes
-//! an `Arc` through `ArcSwap`. The maps and the chart trie share structure,
-//! so that publish does not copy the claims. Row lists inside those maps
-//! are reference-counted: a publish bumps counters, and a write copies only
-//! the list it appends to. A live index read waits until every published
-//! batch has been applied, then loads that snapshot. A sealed read waits
-//! until every submitted batch has been applied, and returns an error if
-//! the deadline passes first.
+//! Derivation runs on one global worker and one incidence partition per
+//! shard. The global worker sees every claim and keeps the feed, the chart
+//! and the judgments. A partition sees the claims whose id hashes to it,
+//! with the same hash as the shards, and keeps their incidence rows: a
+//! claim's rows and its revision list live in one partition, so each
+//! partition decides on its own whether a row is live. Incidence is most of
+//! the derivation work, so concurrent commits derive in parallel.
+//!
+//! A commit sends its batch after the WAL and the shard publish are
+//! durable, then waits only for the workers that batch went to
+//! (D-050-18). Each worker applies a batch to a private working copy, then
+//! publishes an `Arc` through `ArcSwap`, tagged with the batch number. The
+//! maps and the chart trie share structure, so that publish does not copy
+//! the claims. Row lists inside those maps are reference-counted: a publish
+//! bumps counters, and a write copies only the list it appends to.
+//!
+//! Batch numbers come from one counter, so they are a shared clock even
+//! though every worker runs at its own pace. A reader picks the newest
+//! batch number, waits until every worker has applied what was sent to it
+//! up to that number, and reads each worker's snapshot as of that number.
+//! A commit is therefore seen on every partition or on none. A sealed read
+//! returns an error if the deadline passes first.
 //!
 //! ```compile_fail
 //! use infinite_db::derivation::DerivationBus;
@@ -40,6 +51,7 @@ use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{FeedError, FeedStream};
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{Kind, Polarity};
+use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
 use crate::session::VersionVector;
@@ -57,18 +69,24 @@ struct IndexState {
 }
 
 impl IndexState {
-    fn from_claims(claims: &[Claim]) -> Self {
+    fn global_from(claims: &[Claim]) -> Self {
         Self {
-            incidence: incidence::IncidenceIndex::from_claims(claims),
+            incidence: incidence::IncidenceIndex::default(),
             chart: chart::ChartIndex::from_claims(claims),
             judgment: judgment::JudgmentIndex::from_claims(claims),
             feed: feed::FeedIndex::from_claims(claims),
         }
     }
 
-    fn admit(&mut self, claims: &[Claim]) {
+    fn partition_from(claims: &[Claim], policy: &ReverseIndex) -> Self {
+        Self {
+            incidence: incidence::IncidenceIndex::from_claims_with(claims, policy),
+            ..Self::default()
+        }
+    }
+
+    fn admit_global(&mut self, claims: &[Claim]) {
         for claim in claims {
-            self.incidence.admit_one(claim);
             self.chart.admit_one(claim);
             self.feed.admit_one(claim);
         }
@@ -81,24 +99,219 @@ impl IndexState {
     }
 }
 
+/// Every command a worker applies carries a batch number. The global
+/// worker numbers batches in the order it takes them from its queue, so
+/// the numbers are a shared clock even though each worker runs at its own
+/// pace. Writers send 0; the global worker fills it in.
 enum Cmd {
-    Admit(Vec<Claim>),
-    Floor(VersionVector, mpsc::Sender<()>),
-    Rebuild(Vec<Claim>, mpsc::Sender<()>),
+    Admit(u64, Vec<Claim>),
+    Floor(u64, VersionVector, mpsc::Sender<()>),
+    Rebuild(u64, Vec<Claim>, mpsc::Sender<()>),
     Shutdown,
 }
 
-pub struct Indexes {
-    state: Arc<ArcSwap<IndexState>>,
+/// Published snapshots a reader can still pick from, oldest first, each
+/// tagged with the batch it reflects.
+type History = Vec<(u64, Arc<IndexState>)>;
+
+/// How many published snapshots a worker keeps for readers that want an
+/// earlier batch than its newest.
+const KEEP: usize = 8;
+
+/// Incidence partitions in unit tests.
+#[cfg(test)]
+const DEFAULT_PARTITIONS: usize = 8;
+
+/// Queue depth for each worker. A writer that outruns derivation blocks
+/// on the global queue instead of queueing every claim.
+const QUEUE: usize = 64;
+
+/// The parts of a worker its feeder and its readers share.
+struct WorkerHandle {
     tx: SyncSender<Cmd>,
-    submitted: Arc<AtomicU64>,
-    progress: Arc<IndexProgress>,
-    join: Option<JoinHandle<()>>,
+    published: Arc<ArcSwap<History>>,
+    /// Batch number of the last command sent to this worker.
+    sent: AtomicU64,
+    progress: IndexProgress,
 }
 
-/// Applied-batch counter. Waiters sleep on the condvar so a commit does
-/// not sit on the Windows timer quantum after the derivation thread finishes.
+impl WorkerHandle {
+    fn new(tx: SyncSender<Cmd>) -> Self {
+        Self {
+            tx,
+            published: Arc::new(ArcSwap::from_pointee(vec![(
+                0u64,
+                Arc::new(IndexState::default()),
+            )])),
+            sent: AtomicU64::new(0),
+            progress: IndexProgress::new(),
+        }
+    }
+
+    fn send(&self, seq: u64, cmd: Cmd) {
+        self.sent.fetch_max(seq, Ordering::Release);
+        // A stopped worker drops the batch; readers then time out.
+        let _ = self.tx.send(cmd);
+    }
+
+    /// The newest snapshot at or before batch `at`, if still kept.
+    fn snapshot_at(&self, at: u64) -> Option<Arc<IndexState>> {
+        self.published
+            .load()
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq <= at)
+            .map(|(_, state)| Arc::clone(state))
+    }
+
+    fn newest(&self) -> Arc<IndexState> {
+        let history = self.published.load();
+        Arc::clone(&history.last().expect("history is never empty").1)
+    }
+
+    /// Publish a snapshot that shares unchanged structure with `working`,
+    /// keeping the last [`KEEP`]. A rebuild drops the older ones: a reader
+    /// that wanted an earlier batch takes a newer cut.
+    fn publish(&self, seq: u64, working: &IndexState, reset: bool) {
+        let current = self.published.load();
+        let mut next: History = if reset {
+            Vec::with_capacity(1)
+        } else {
+            let skip = (current.len() + 1).saturating_sub(KEEP);
+            current.iter().skip(skip).cloned().collect()
+        };
+        next.push((seq, Arc::new(working.clone())));
+        self.published.store(Arc::new(next));
+        self.progress.note_applied(seq);
+    }
+}
+
+struct Inner {
+    global: WorkerHandle,
+    partitions: Vec<WorkerHandle>,
+    /// Commands writers have handed to the global queue.
+    submitted: AtomicU64,
+    /// Batch number of the last command the global worker has passed on to
+    /// the partitions it touches.
+    dispatched: IndexProgress,
+    policy: Arc<ReverseIndex>,
+}
+
+/// One batch number and, for each partition, the last batch sent to it.
+struct Cut {
+    at: u64,
+    sent: Vec<u64>,
+}
+
+impl Inner {
+    fn submit(&self, cmd: Cmd) {
+        self.submitted.fetch_add(1, Ordering::AcqRel);
+        let _ = self.global.tx.send(cmd);
+    }
+
+    /// Every command submitted before this call has been numbered and
+    /// passed on. `at` covers them all; `sent` says how far each partition
+    /// must get before it reflects `at`.
+    fn cut(&self, deadline_at: Instant) -> Result<Cut, crate::engine_error::EngineError> {
+        let target = self.submitted.load(Ordering::Acquire);
+        wait_applied(&self.dispatched, target, deadline_at)?;
+        let at = self.dispatched.applied.load(Ordering::Acquire);
+        let sent = self
+            .partitions
+            .iter()
+            .map(|part| part.sent.load(Ordering::Acquire))
+            .collect();
+        Ok(Cut { at, sent })
+    }
+
+    fn wait_partitions(
+        &self,
+        cut: &Cut,
+        deadline_at: Instant,
+    ) -> Result<(), crate::engine_error::EngineError> {
+        for (part, target) in self.partitions.iter().zip(&cut.sent) {
+            wait_applied(&part.progress, *target, deadline_at)?;
+        }
+        Ok(())
+    }
+
+    fn wait_all(&self, deadline: Duration) -> Result<(), crate::engine_error::EngineError> {
+        let deadline_at = Instant::now() + deadline;
+        let cut = self.cut(deadline_at)?;
+        wait_applied(&self.global.progress, cut.at, deadline_at)?;
+        self.wait_partitions(&cut, deadline_at)
+    }
+
+    /// Every partition as of one batch. Each partition has its own clock,
+    /// the last batch it applied; the reader picks one batch number and
+    /// reads each partition at it, so a batch split across partitions is
+    /// seen whole or not at all.
+    fn snapshot(&self, deadline: Duration) -> Result<Snapshot, crate::engine_error::EngineError> {
+        let deadline_at = Instant::now() + deadline;
+        loop {
+            let cut = self.cut(deadline_at)?;
+            self.wait_partitions(&cut, deadline_at)?;
+            let picked: Option<Vec<Arc<IndexState>>> = self
+                .partitions
+                .iter()
+                .map(|part| part.snapshot_at(cut.at))
+                .collect();
+            if let Some(partitions) = picked {
+                return Ok(Snapshot { partitions });
+            }
+            // A partition published more than KEEP batches past this cut
+            // while the reader waited. Take a newer cut.
+            if Instant::now() >= deadline_at {
+                return Err(crate::engine_error::EngineError::IndexLag);
+            }
+        }
+    }
+}
+
+/// Every incidence partition at one batch.
+struct Snapshot {
+    partitions: Vec<Arc<IndexState>>,
+}
+
+impl Snapshot {
+    fn incident(
+        &self,
+        node: NodeId,
+        polarity: Option<Polarity>,
+        kind: Option<&Kind>,
+    ) -> Vec<incidence::IncidenceRow> {
+        let mut rows = Vec::new();
+        for part in &self.partitions {
+            rows.extend(part.incidence.incident(node, polarity, kind));
+        }
+        rows
+    }
+
+    fn incident_at(
+        &self,
+        node: NodeId,
+        polarity: Option<Polarity>,
+        kind: Option<&Kind>,
+        admits: impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
+    ) -> Vec<incidence::IncidenceRow> {
+        let mut rows = Vec::new();
+        for part in &self.partitions {
+            rows.extend(part.incidence.incident_at(node, polarity, kind, &admits));
+        }
+        rows
+    }
+}
+
+/// The derived indexes (D-050-46).
+pub struct Indexes {
+    inner: Arc<Inner>,
+    joins: Vec<JoinHandle<()>>,
+}
+
+/// Applied-batch mark. Waiters sleep on the condvar so a reader does not
+/// sit on the Windows timer quantum after a worker finishes.
 struct IndexProgress {
+    /// Batch number of the last command applied.
     applied: AtomicU64,
     lock: Mutex<()>,
     ready: Condvar,
@@ -113,8 +326,8 @@ impl IndexProgress {
         }
     }
 
-    fn note_applied(&self) {
-        self.applied.fetch_add(1, Ordering::Release);
+    fn note_applied(&self, seq: u64) {
+        self.applied.fetch_max(seq, Ordering::Release);
         let _guard = self
             .lock
             .lock()
@@ -124,61 +337,83 @@ impl IndexProgress {
 }
 
 impl Indexes {
+    #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        let state = Arc::new(ArcSwap::from_pointee(IndexState::default()));
-        // Bounded so a writer that outruns derivation blocks instead of
-        // queueing every claim. The slot frees when the thread takes the
-        // batch, which is after the previous batch has been applied.
-        let (tx, rx) = mpsc::sync_channel(64);
-        let worker_state = Arc::clone(&state);
-        let progress = Arc::new(IndexProgress::new());
-        let worker_progress = Arc::clone(&progress);
-        let join = thread::Builder::new()
-            .name("index-derive".into())
-            .spawn(move || derivation_thread(rx, worker_state, worker_progress))
-            .expect("derivation thread");
-        Self {
-            state,
-            tx,
-            submitted: Arc::new(AtomicU64::new(0)),
-            progress,
-            join: Some(join),
+        Self::new(DEFAULT_PARTITIONS, ReverseIndex::All)
+    }
+
+    /// A global worker and `partitions` incidence partitions, one per shard.
+    pub(crate) fn new(partitions: usize, policy: ReverseIndex) -> Self {
+        let (global_tx, global_rx) = mpsc::sync_channel(QUEUE);
+        let mut part_rx = Vec::new();
+        let mut parts = Vec::new();
+        for _ in 0..partitions.max(1) {
+            let (tx, rx) = mpsc::sync_channel(QUEUE);
+            parts.push(WorkerHandle::new(tx));
+            part_rx.push(rx);
         }
+        let inner = Arc::new(Inner {
+            global: WorkerHandle::new(global_tx),
+            partitions: parts,
+            submitted: AtomicU64::new(0),
+            dispatched: IndexProgress::new(),
+            policy: Arc::new(policy),
+        });
+        let mut joins = Vec::new();
+        for (index, rx) in part_rx.into_iter().enumerate() {
+            let inner = Arc::clone(&inner);
+            joins.push(
+                thread::Builder::new()
+                    .name(format!("index-derive-{index}"))
+                    .spawn(move || partition_thread(&inner, index, rx))
+                    .expect("partition thread"),
+            );
+        }
+        let worker_inner = Arc::clone(&inner);
+        joins.push(
+            thread::Builder::new()
+                .name("index-derive".into())
+                .spawn(move || global_thread(&worker_inner, global_rx))
+                .expect("derivation thread"),
+        );
+        Self { inner, joins }
+    }
+
+    #[cfg(test)]
+    fn partition_of(&self, id: NodeId) -> usize {
+        crate::write_queue::shard_index(id, self.inner.partitions.len())
+    }
+
+    pub(crate) fn policy(&self) -> &ReverseIndex {
+        &self.inner.policy
     }
 
     pub(crate) fn rebuild(&self, claims: &[Claim]) {
         let (done_tx, done_rx) = mpsc::channel();
-        self.enqueue(Cmd::Rebuild(claims.to_vec(), done_tx));
+        self.inner.submit(Cmd::Rebuild(0, claims.to_vec(), done_tx));
         done_rx
             .recv()
             .expect("derivation thread stopped before the rebuild was applied");
     }
 
-    /// Enqueue. `commit` waits until this batch has been applied.
+    /// Hand a committed batch to derivation and return. Nothing waits for
+    /// it here: a read that needs it waits for its own cut (D-050-46).
     pub(crate) fn admit(&self, claims: &[Claim]) {
         if claims.is_empty() {
             return;
         }
-        self.enqueue(Cmd::Admit(claims.to_vec()));
+        self.inner.submit(Cmd::Admit(0, claims.to_vec()));
     }
 
     pub(crate) fn set_floor(&self, floor: &VersionVector) {
         let (done_tx, done_rx) = mpsc::channel();
-        self.enqueue(Cmd::Floor(floor.clone(), done_tx));
+        self.inner.submit(Cmd::Floor(0, floor.clone(), done_tx));
         done_rx
             .recv()
             .expect("derivation thread stopped before the floor was applied");
     }
 
-    fn enqueue(&self, cmd: Cmd) {
-        self.submitted.fetch_add(1, Ordering::Release);
-        self.tx
-            .send(cmd)
-            .expect("derivation thread stopped before the batch was sent");
-    }
-
-    /// Block until every batch submitted so far has been applied.
-    /// Live index reads, sealed reads, and `commit` use this.
+    /// Block until every batch submitted so far has been applied everywhere.
     pub(crate) fn wait_caught_up(&self) -> Result<(), crate::engine_error::EngineError> {
         self.wait_caught_up_for(Duration::from_secs(30))
     }
@@ -187,69 +422,133 @@ impl Indexes {
         &self,
         deadline: Duration,
     ) -> Result<(), crate::engine_error::EngineError> {
-        wait_counts(&self.submitted, &self.progress, deadline)
+        self.inner.wait_all(deadline)
     }
 
     pub(crate) fn persist_floor(&self, root: &Path) -> io::Result<()> {
-        write_floor(root, &self.load().feed.floor_vector())
+        write_floor(root, &self.inner.global.newest().feed.floor_vector())
     }
 
+    /// The newest global state: feed, chart, judgments.
     fn load(&self) -> Arc<IndexState> {
-        self.state.load_full()
+        self.inner.global.newest()
     }
 
     fn load_for_live_read(&self) -> Arc<IndexState> {
-        let _ = self.wait_caught_up();
+        let _ = self.wait_global();
         self.load()
+    }
+
+    /// Wait until the global worker has applied every submitted batch.
+    fn wait_global(&self) -> Result<(), crate::engine_error::EngineError> {
+        let deadline_at = Instant::now() + Duration::from_secs(30);
+        let cut = self.inner.cut(deadline_at)?;
+        wait_applied(&self.inner.global.progress, cut.at, deadline_at)
+    }
+
+    /// Every partition at one batch, covering every submitted batch.
+    fn snapshot(&self) -> Result<Snapshot, crate::engine_error::EngineError> {
+        self.inner.snapshot(Duration::from_secs(30))
     }
 }
 
 impl Drop for Indexes {
     fn drop(&mut self) {
-        let _ = self.tx.send(Cmd::Shutdown);
-        if let Some(handle) = self.join.take() {
+        let _ = self.inner.global.tx.send(Cmd::Shutdown);
+        for handle in self.joins.drain(..) {
             let _ = handle.join();
         }
     }
 }
 
-fn derivation_thread(
-    rx: Receiver<Cmd>,
-    published: Arc<ArcSwap<IndexState>>,
-    progress: Arc<IndexProgress>,
-) {
+/// The global worker. It numbers each command, passes each partition its
+/// share first so the partitions start at once, then keeps the feed, the
+/// chart and the judgments itself.
+fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
+    let parts = inner.partitions.len();
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
     let mut working = IndexState::default();
+    let mut seq = 0u64;
+    let split = |claims: &[Claim]| {
+        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+        for claim in claims {
+            groups[crate::write_queue::shard_index(claim.id(), parts)].push(claim.clone());
+        }
+        groups
+    };
     while let Ok(cmd) = rx.recv() {
+        if matches!(cmd, Cmd::Shutdown) {
+            break;
+        }
+        seq += 1;
         match cmd {
-            Cmd::Shutdown => break,
-            Cmd::Admit(claims) => {
+            Cmd::Shutdown => unreachable!(),
+            Cmd::Admit(_, claims) => {
+                for (part, group) in inner.partitions.iter().zip(split(&claims)) {
+                    if !group.is_empty() {
+                        part.send(seq, Cmd::Admit(seq, group));
+                    }
+                }
+                inner.dispatched.note_applied(seq);
                 apply_bus(&mut bus, &claims);
-                working.admit(&claims);
-                publish(published.as_ref(), &working);
-                progress.note_applied();
+                working.admit_global(&claims);
+                inner.global.publish(seq, &working, false);
             }
-            Cmd::Floor(floor, done) => {
+            Cmd::Floor(_, floor, done) => {
+                inner.dispatched.note_applied(seq);
                 working.set_floor(&floor);
-                publish(published.as_ref(), &working);
-                progress.note_applied();
+                inner.global.publish(seq, &working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(claims, done) => {
+            Cmd::Rebuild(_, claims, done) => {
+                let mut waits = Vec::with_capacity(parts);
+                for (part, group) in inner.partitions.iter().zip(split(&claims)) {
+                    let (tx, rx) = mpsc::channel();
+                    part.send(seq, Cmd::Rebuild(seq, group, tx));
+                    waits.push(rx);
+                }
+                inner.dispatched.note_applied(seq);
                 let floor = working.feed.floor_vector();
-                working = IndexState::from_claims(&claims);
+                working = IndexState::global_from(&claims);
                 working.set_floor(&floor);
-                publish(published.as_ref(), &working);
-                progress.note_applied();
+                inner.global.publish(seq, &working, true);
+                for rx in waits {
+                    let _ = rx.recv();
+                }
                 let _ = done.send(());
             }
         }
     }
+    for part in &inner.partitions {
+        let _ = part.tx.send(Cmd::Shutdown);
+    }
 }
 
-/// Publish a snapshot that shares unchanged structure with `working`.
-fn publish(published: &ArcSwap<IndexState>, working: &IndexState) {
-    published.store(Arc::new(working.clone()));
+/// One incidence partition: the rows of the claims whose id hashes here.
+fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
+    let handle = &inner.partitions[index];
+    let policy = inner.policy.as_ref();
+    let mut working = IndexState::default();
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Shutdown => break,
+            Cmd::Admit(seq, claims) => {
+                for claim in &claims {
+                    working.incidence.admit_one_with(claim, policy);
+                }
+                handle.publish(seq, &working, false);
+            }
+            Cmd::Floor(seq, _, done) => {
+                handle.publish(seq, &working, false);
+                let _ = done.send(());
+            }
+            Cmd::Rebuild(seq, claims, done) => {
+                working = IndexState::partition_from(&claims, policy);
+                handle.publish(seq, &working, true);
+                let _ = done.send(());
+            }
+        }
+    }
 }
 
 fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
@@ -260,17 +559,22 @@ fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
         bus.retire(&event);
     }
 }
-
 impl Database {
+    /// Whether claims of `kind` get reverse-indexed rows (D-050-46).
+    pub fn reverse_indexed(&self, kind: &Kind) -> bool {
+        self.indexes.policy().indexes(kind.as_str())
+    }
+
     pub fn incident(
         &self,
         node: NodeId,
         polarity: Option<Polarity>,
         kind: Option<&Kind>,
     ) -> Vec<(NodeId, Polarity)> {
-        self.indexes
-            .load_for_live_read()
-            .incidence
+        let Ok(snapshot) = self.indexes.snapshot() else {
+            return Vec::new();
+        };
+        snapshot
             .incident(node, polarity, kind)
             .into_iter()
             .map(|row| (row.claim, row.polarity))
@@ -284,11 +588,8 @@ impl Database {
         kind: Option<&Kind>,
         cut: &SealedCut,
     ) -> Result<Vec<(NodeId, Polarity)>, crate::engine_error::EngineError> {
-        self.indexes.wait_caught_up()?;
-        Ok(self
-            .indexes
-            .load()
-            .incidence
+        let snapshot = self.indexes.snapshot()?;
+        Ok(snapshot
             .incident_at(node, polarity, kind, |session, revision| {
                 cut.admits_revision(session, revision)
             })
@@ -427,16 +728,13 @@ impl Database {
             }
         };
         let cursor = advance_cursor(cursor, &claims);
-        let pull_state = Arc::clone(&self.indexes.state);
-        let submitted = Arc::clone(&self.indexes.submitted);
-        let progress = Arc::clone(&self.indexes.progress);
+        let inner = Arc::clone(&self.indexes.inner);
         let pull = Box::new(move |cursor: &VersionVector| {
-            let _ = wait_counts(&submitted, &progress, Duration::from_secs(30));
-            pull_state
-                .load_full()
-                .feed
-                .after(cursor)
-                .unwrap_or_default()
+            let deadline_at = Instant::now() + Duration::from_secs(30);
+            if let Ok(cut) = inner.cut(deadline_at) {
+                let _ = wait_applied(&inner.global.progress, cut.at, deadline_at);
+            }
+            inner.global.newest().feed.after(cursor).unwrap_or_default()
         });
         Ok(FeedStream::following(claims, cursor, pull))
     }
@@ -482,13 +780,11 @@ impl Database {
     }
 }
 
-fn wait_counts(
-    submitted: &AtomicU64,
+fn wait_applied(
     progress: &IndexProgress,
-    deadline: Duration,
+    target: u64,
+    deadline_at: Instant,
 ) -> Result<(), crate::engine_error::EngineError> {
-    let target = submitted.load(Ordering::Acquire);
-    let deadline_at = Instant::now() + deadline;
     let mut guard = progress
         .lock
         .lock()
@@ -587,13 +883,94 @@ mod tests {
         .with_payload(vec![id as u8])
     }
 
+    /// A batch whose claims land on different partitions is seen whole or
+    /// not at all, because a reader reads every partition at one batch
+    /// number. Each batch adds two edges to one hub, from claims on two
+    /// different partitions, so a reader must always count an even number.
+    #[test]
+    fn a_batch_split_across_partitions_is_seen_whole() {
+        use crate::claim::Endpoint;
+        use crate::kind::{Directionality, Polarity, Role};
+        let indexes = Arc::new(Indexes::empty());
+        let hub = NodeId::from_raw(u128::MAX);
+        let edge = |id: u128, seq: u64| {
+            Claim::new(
+                NodeId::from_raw(id),
+                RevisionId::legacy(seq),
+                SpaceId(1),
+                Kind::new("ref"),
+            )
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("self"), NodeId::from_raw(id))
+                    .with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("ref"), hub).with_polarity(Polarity::Head),
+            ])
+        };
+        // Pairs of ids on different partitions.
+        let mut pairs = Vec::new();
+        let mut next = 1u128;
+        while pairs.len() < 300 {
+            let a = next;
+            let mut b = a + 1;
+            while indexes.partition_of(NodeId::from_raw(b))
+                == indexes.partition_of(NodeId::from_raw(a))
+            {
+                b += 1;
+            }
+            pairs.push((a, b));
+            next = b + 1;
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let indexes = Arc::clone(&indexes);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let rows =
+                        indexes
+                            .snapshot()
+                            .unwrap()
+                            .incident(hub, Some(Polarity::Head), None);
+                    assert_eq!(rows.len() % 2, 0, "saw half a batch: {} rows", rows.len());
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let mut seq = 0;
+        for (a, b) in &pairs {
+            seq += 2;
+            indexes.admit(&[edge(*a, seq - 1), edge(*b, seq)]);
+        }
+        indexes.wait_caught_up().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0);
+        assert_eq!(
+            indexes
+                .snapshot()
+                .unwrap()
+                .incident(hub, Some(Polarity::Head), None)
+                .len(),
+            600
+        );
+    }
+
     #[test]
     fn a_held_snapshot_stays_fixed_while_publish_advances() {
         let indexes = Indexes::empty();
         indexes.admit(&[claim(1, 1)]);
         indexes.wait_caught_up().unwrap();
         let held = indexes.load();
-        assert_eq!(held.incidence.count(NodeId::from_raw(1), None, None), 0);
+        assert!(
+            indexes
+                .snapshot()
+                .unwrap()
+                .incident(NodeId::from_raw(1), None, None)
+                .is_empty()
+        );
         assert_eq!(held.feed.after(&VersionVector::default()).unwrap().len(), 1);
 
         indexes.admit(&[claim(2, 2)]);

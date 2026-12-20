@@ -57,6 +57,9 @@ pub struct OpenOptions {
     /// targets. `None` (the default) means unbounded. Once used bytes reach
     /// it, commits fail with `EngineError::CapacityFull` (D-050-44).
     pub capacity_bytes: Option<u64>,
+    /// Which kinds get reverse-indexed (node → claims) rows. Not stored:
+    /// the index is rebuilt under this policy at every open (D-050-46).
+    pub reverse_index: crate::options::ReverseIndex,
 }
 
 impl Default for OpenOptions {
@@ -68,6 +71,7 @@ impl Default for OpenOptions {
             fast_path: TimedFastPathPolicy::default(),
             checkpoint_commits: 64,
             capacity_bytes: None,
+            reverse_index: crate::options::ReverseIndex::All,
         }
     }
 }

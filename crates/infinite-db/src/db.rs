@@ -239,6 +239,10 @@ impl InfiniteDb {
     /// have applied every batch already published to shards. A sealed view
     /// waits until derivation has applied that cut, then reads the same
     /// index. It is not rebuilt by scanning the admitted claims.
+    ///
+    /// Only kinds the reverse-index policy covers have rows (D-050-46).
+    /// With `kind: None` the others are left out; naming one of them fails
+    /// with [`EngineError::KindNotIndexed`].
     pub fn incident(
         &self,
         node: NodeId,
@@ -246,6 +250,13 @@ impl InfiniteDb {
         kind: Option<&Kind>,
         view: ReadView<'_>,
     ) -> Result<Vec<(NodeId, Polarity)>, EngineError> {
+        if let Some(kind) = kind {
+            if !self.inner.reverse_indexed(kind) {
+                return Err(EngineError::KindNotIndexed {
+                    kind: kind.as_str().to_string(),
+                });
+            }
+        }
         let mut rows = match view {
             ReadView::Live => self.inner.incident(node, polarity, kind),
             ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, kind, cut)?,

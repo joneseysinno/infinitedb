@@ -47,6 +47,11 @@ pub enum EngineError {
         id: NodeId,
         holder: SessionId,
     },
+    /// `incident` was asked for a kind the reverse-index policy leaves out
+    /// (D-050-46). Walk such claims forward from their endpoints instead.
+    KindNotIndexed {
+        kind: String,
+    },
 }
 
 impl EngineError {
@@ -94,6 +99,9 @@ impl std::fmt::Display for EngineError {
                 "slot {id:?} is held by session {} in an exclusive scope",
                 holder.0
             ),
+            EngineError::KindNotIndexed { kind } => {
+                write!(f, "kind {kind:?} is not reverse-indexed")
+            }
         }
     }
 }
@@ -109,7 +117,8 @@ impl std::error::Error for EngineError {
             | EngineError::IndexLag
             | EngineError::BehindRetention { .. }
             | EngineError::CapacityFull { .. }
-            | EngineError::SlotOccupied { .. } => None,
+            | EngineError::SlotOccupied { .. }
+            | EngineError::KindNotIndexed { .. } => None,
             EngineError::Storage(err) => Some(err),
             EngineError::CommittedWithError(err) => Some(err.as_ref()),
         }

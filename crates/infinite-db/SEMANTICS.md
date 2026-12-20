@@ -322,6 +322,12 @@ Derivation of incidence, chart, judgment, and the feed runs on one thread.
 Amended in 0.5.1: `commit` returns only after that thread has applied the
 intent. Lag is allowed only for a commit that has not returned.
 
+Amended by D-050-46: derivation now runs behind the commit, on one global
+worker plus one incidence partition per shard, and `commit` no longer waits
+for it. The promise below is unchanged, because the read waits instead: a
+returned `commit` is still visible to the next `incident`, chart, judgment
+or `subscribe` read, which waits for the batches already submitted.
+
 - `fetch` reads the shards. It does not lag.
 - `incident`, `chart_cell`, `chart_box`, judgment lookup, and `subscribe` on
   a live view wait until indexes have applied every batch already published
@@ -336,7 +342,9 @@ intent. Lag is allowed only for a commit that has not returned.
 of unrelated ids. A single bounded `sync_channel` into the one derivation
 thread is allowed. It is not a lock. When derivation falls behind, the bound
 applies backpressure to every writer, including writers of unrelated ids.
-Per-shard derivation queues are not in 0.5.0. `tests/lock_gate.rs` still
+Per-shard derivation queues are not in 0.5.0. D-050-46 adds them: the global
+worker feeds one bounded channel per incidence partition. Each is still a
+channel, not a lock, and writers never touch them. `tests/lock_gate.rs` still
 fails a shared lock. It does not scan for channels. This record is the
 exception, not a second allow-list.
 
@@ -791,3 +799,49 @@ Caveat: `merge_claims` imports claims under their original session ids. An
 imported claim whose session id is already folded locally is admitted by
 cuts taken before the import. Import into a fresh session id to keep older
 cuts exact.
+
+### D-050-46 — Indexes derive lazily, per shard, for the kinds the policy names
+
+The ledger is the truth and the indexes are a cache derived from it, kept
+in their own partition in memory. They change nothing on disk and are
+rebuilt at open. So nothing requires a writer to wait for them.
+
+**Lazy.** `commit` hands its batch to derivation and returns once the
+shards have published it. It does not wait for any index. A read waits
+instead, and only for its own cut: a live `incident` waits until every
+batch submitted before it was called is applied, then reads. So a returned
+commit is still visible to the next read on any thread (D-050-18), and a
+writer that never reads the index never waits on it. The bound on each
+derivation channel still applies backpressure when derivation falls far
+behind.
+
+**Per shard.** Incidence, the costly index, is split into one partition per
+shard, routed by the claim's id with the shard function. Each partition
+runs on its own thread and publishes snapshots tagged with a batch number.
+One global worker numbers each batch, dispatches the partitions their
+share first, then keeps the feed, the chart and judgments itself. A read
+takes the newest dispatched batch number as its cut, waits until each
+partition has applied what was sent to it, and reads from each partition
+the snapshot at or below that number. So a batch split across partitions
+is seen whole or not at all, never half. Each partition keeps its last 8
+snapshots; a reader that finds its number evicted takes a new cut.
+
+`incident(x)` now asks every partition and concatenates the rows, because
+an edge names x from whichever shard holds the edge. That costs a fan-out
+on read (p50 5 µs to 15 µs on HITOS) to buy parallel writes.
+
+**Selective.** An edge's stored endpoints are already its forward index:
+from a claim, its nodes are free. The reverse index, node to the claims
+that name it, only matters for kinds someone walks backwards.
+`OpenOptions::reverse_index` takes `ReverseIndex::All` (the default),
+`Only(kinds)` or `Except(kinds)`. A kind left out gets no incidence rows.
+`incident` with a kind filter that is left out returns
+`EngineError::KindNotIndexed` rather than a silent empty answer;
+`incident` with no kind filter returns rows from indexed kinds only, and
+`Database::reverse_indexed(kind)` says which. A new revision of a claim
+into a left-out kind still retires that claim's old rows, so an older
+sealed cut sees them and a newer one does not.
+
+The policy is not stored. Reopening under another policy rebuilds the
+index under the new one. Changing it is a read-side decision, never a
+migration.

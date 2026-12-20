@@ -22,6 +22,42 @@ Parsing the 64 MB file takes about 0.3 s (3.5 million instances/s). Building
 the 1.1 million claims takes about 0.7 s. All the time after that is
 infinite-db.
 
+## Lazy, per-shard, selective indexing (D-050-46)
+
+Recorded after indexing moved behind the commit (commits no longer wait),
+incidence split into one partition per shard, the shard publish phases were
+pipelined, and a quadratic collision check was removed. Full file, 1.1M
+claims, hashed ids. Every reopen verified every claim. The tables further
+down are from before this change.
+
+| reverse index | writers | ingest | claims/s | commit p50 | index catch-up | peak RSS | incident p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| before (one derive thread, commit waits) | 1 | 134.6 s | 8.2k | 109.3 ms | (commit waits) | 9.75 GiB | 5.4 µs |
+| before | 4 | ~70 s | ~16k | | | | |
+| all kinds | 1 | 45.6 s | 24.1k | 29.1 ms | 1.6 ms | 8.25 GiB | 15.0 µs |
+| all kinds | 2 | 41.7 s | 26.4k | 51.8 ms | 1.9 ms | 8.25 GiB | |
+| all kinds | 4 | 40.7 s | 27.1k | 109.8 ms | 19.8 ms | 12.0 GiB | 14.8 µs |
+| `--reverse-index rooted` | 1 | 39.6 s | 27.8k | 21.5 ms | 1.5 µs | 7.11 GiB | 26.3 µs |
+| `--reverse-index rooted` | 4 | 28.7 s | 38.4k | 62.7 ms | 1.4 ms | 10.7 GiB | 23.2 µs |
+
+- One writer is now 3× faster, and the full file with a rooted-only reverse
+  index and 4 writers is 4.7× faster than before.
+- "Index catch-up" is how long the index needed after the last commit
+  returned. It stays in milliseconds, so derivation keeps pace with the
+  writers and is no longer the bottleneck.
+- `rooted` builds node → claim rows only for the 3.7% of instances with a
+  GlobalId (walls, spaces, relationships). Geometry edges still know their
+  targets, because a claim's endpoints are its forward index. `incident`
+  with a geometry kind returns `KindNotIndexed` instead of an empty answer.
+- `incident` got slower at p50 (5 → 15 µs) because a node's rows now live
+  in every partition and the read fans out to all 8. The rooted runs sample
+  only rooted kinds, which are hubs with ~14k rows on average, so their p50
+  is not comparable with the all-kinds rows.
+- Writers still do not scale past 2. Every 1,000-claim batch touches all 8
+  shards, and multi-shard publishes serialize on `publish_gate`; that is the
+  most likely next limit, but it is not yet profiled. 4 writers also raise
+  peak RSS to 12 GiB, which is close to this 15 GB machine's limit.
+
 ## Writes
 
 | cut | claims | ingest | claims/s | commit p50 | commit p50, first → last tenth | disk B/claim | reopen |

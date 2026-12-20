@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+Indexes derive lazily, per shard, and only for the kinds you choose
+(D-050-46). The full HITOS IFC model (1.1M claims) loads in 45.6 s with one
+writer instead of 134.6 s, and in 28.7 s with four writers and a reverse
+index for rooted kinds only.
+
+- `commit` no longer waits for index derivation. A read waits for its own
+  cut instead, so a returned commit is still visible to the next
+  `incident`, chart, judgment or `subscribe` read (D-050-18 amended).
+- Incidence is split into one partition per shard, each on its own thread.
+  A global worker numbers each batch, and a read sees a batch split across
+  partitions whole or not at all. `incident` fans out to every partition,
+  so its p50 rises from about 5 µs to 15 µs on HITOS.
+- `OpenOptions::reverse_index` takes `ReverseIndex::All` (default),
+  `Only(kinds)` or `Except(kinds)`. A kind left out gets no node → claim
+  rows; its claims' endpoints still say where they point. `incident` with
+  a left-out kind returns the new `EngineError::KindNotIndexed`.
+  `Database::reverse_indexed(kind)` reports the policy. The policy is not
+  stored; reopen rebuilds under the one given.
+- A commit's shard phases (hold, flush, publish, seal check) are started
+  on every shard before any is awaited, instead of one shard at a time.
+- The commit's collision check no longer rescans the batch for each claim
+  (it was quadratic in the batch size).
+
 Committed claims are no longer lost when concurrent sessions commit to a
 shard that seals. A seal truncated the shard's tail file while another
 session's batch was flushed there but not yet published. That batch was not
