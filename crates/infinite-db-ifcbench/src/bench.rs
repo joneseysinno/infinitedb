@@ -25,6 +25,8 @@ pub struct Options {
     pub workdir: Option<PathBuf>,
     pub skip_reads: bool,
     pub reverse_index: ReverseIndex,
+    /// Incidence partitions; 0 = one per CPU.
+    pub index_partitions: usize,
 }
 
 impl Options {
@@ -33,6 +35,7 @@ impl Options {
             shard_count: self.shards.max(1),
             checkpoint_commits: self.checkpoint_commits,
             reverse_index: self.reverse_index.clone(),
+            index_partitions: self.index_partitions,
             ..OpenOptions::default()
         }
     }
