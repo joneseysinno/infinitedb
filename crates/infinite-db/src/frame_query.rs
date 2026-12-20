@@ -1,15 +1,13 @@
 //! Frame query request. Boxes are vector-key boxes, not coordinate boxes.
 
-use std::collections::BTreeMap;
-
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
-use crate::hlc::SessionId;
 use crate::ids::{RevisionId, SpaceId};
 use crate::provenance::FrameId;
 
 /// Per-session revision pin. When set, it overrides a scalar `as_of`.
-pub type FrameVersionPin = BTreeMap<SessionId, RevisionId>;
+/// A cut's version vector. Folded sessions are admitted in full (D-050-45).
+pub type FrameVersionPin = crate::session::VersionVector;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameQueryOptions {

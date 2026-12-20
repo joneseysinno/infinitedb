@@ -37,9 +37,7 @@ fn admin() -> Session {
 
 fn samples() -> Vec<Request> {
     let mut cursor = VersionVector::default();
-    cursor
-        .0
-        .insert(infinite_db::SessionId(1), RevisionId::legacy(4));
+    cursor.insert(infinite_db::SessionId(1), RevisionId::legacy(4));
     vec![
         Request::Ping,
         Request::Assert(Box::new(member(3, 9))),
@@ -241,7 +239,7 @@ fn the_live_requests_run_and_the_feed_has_no_gaps() {
             Response::Feed(chunk) => {
                 assert_eq!(chunk.len(), 1);
                 let claim = &chunk[0];
-                cursor.0.insert(claim.session(), claim.revision());
+                cursor.insert(claim.session(), claim.revision());
                 got.push(claim.clone());
             }
             other => panic!("feed returned {other:?}"),

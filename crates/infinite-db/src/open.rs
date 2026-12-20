@@ -9,6 +9,8 @@
 //! Checksums and the committed-length header are the same gates as 0.4.1.
 
 use std::collections::{BTreeMap, HashSet};
+
+use crate::hlc::GLOBAL_SESSION;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +29,7 @@ use crate::intent::IntentCheckpoint;
 use crate::io_thread::IoThreadConfig;
 use crate::kind::{KIND_ERROR, Kind};
 use crate::replication_gate::ReplicationGatePolicy;
-use crate::session::{SessionWatermarks, VersionVector};
+use crate::session::SessionWatermarks;
 use crate::session_wal::{
     HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids,
 };
@@ -98,7 +100,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     format::ensure_v6(root)?;
     crate::checkpoint::discard_tmp(root);
     crate::commit_log::discard_tmp(root);
-    let converted_v1 = crate::commit_log::convert_v1_if_needed(root)?;
+    let converted_v1 = crate::commit_log::convert_old_if_needed(root)?;
     let checkpoint = crate::checkpoint::load(root)?;
     let shard_count = options.shard_count.max(1);
     format::settle_shard_count(root, shard_count)?;
@@ -201,9 +203,11 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     for (sid, revision) in sealed_sessions {
         note_session(&mut highest, sid, revision);
     }
-    for (&sid, &revision) in &highest {
+    // Session 0 keeps a watermark. Every other session found on disk is
+    // finished, so it folds (D-050-45): no watermark, admitted in full.
+    if let Some(&revision) = highest.get(&GLOBAL_SESSION) {
         watermarks
-            .watermark_for(SessionId(sid))
+            .watermark_for(SessionId(GLOBAL_SESSION))
             .seed_allocated(revision);
     }
     let mut next = watermarks.counters().next_session.max(1);
@@ -211,6 +215,13 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         next = next.max(sid.saturating_add(1));
     }
     watermarks.raise_next_session(next)?;
+    let folded_ceiling = highest
+        .iter()
+        .filter(|(sid, _)| **sid != GLOBAL_SESSION)
+        .map(|(_, revision)| *revision)
+        .max()
+        .unwrap_or(RevisionId::ZERO);
+    watermarks.fold_recovered(folded_ceiling);
     store.gc_finished_logs()?;
 
     let mut shards = Vec::with_capacity(shard_count);
@@ -275,12 +286,10 @@ fn rebuild_commit_log(
     let mut vector = records
         .last()
         .map(|record| record.vector.clone())
-        .unwrap_or_else(|| VersionVector(BTreeMap::new()));
+        .unwrap_or_default();
     let mut next_seq = records.len() as u64 + 1;
     for commit in missing {
-        vector
-            .0
-            .insert(commit.session, commit.checkpoint.last_revision);
+        vector.insert(commit.session, commit.checkpoint.last_revision);
         records.push(CommitRecord {
             session: commit.session,
             first: commit.checkpoint.first_revision,

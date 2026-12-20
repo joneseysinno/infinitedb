@@ -246,7 +246,18 @@ impl ChartIndex {
     /// Drop revisions at or below the floor, then rebuild the tries from what
     /// remains. A cut that would need a dropped revision fails retention.
     pub fn set_floor(&mut self, floor: &VersionVector) {
-        self.floor = floor.clone();
+        let present: Vec<(SessionId, RevisionId)> = self
+            .by_container
+            .values()
+            .flat_map(|bucket| bucket.history.values())
+            .flat_map(|revisions| {
+                revisions
+                    .iter()
+                    .map(|(revision, session, _)| (*session, *revision))
+            })
+            .collect();
+        self.floor = floor.materialize(present);
+        let floor = &self.floor;
         let containers: Vec<NodeId> = self.by_container.keys().copied().collect();
         for container in containers {
             let Some(bucket) = self.by_container.remove(&container) else {
@@ -495,11 +506,11 @@ impl ChartIndex {
         bucket: &ContainerChart,
         admits: &impl Fn(SessionId, RevisionId) -> bool,
     ) -> Result<(), VersionVector> {
-        if self.floor.0.is_empty() {
+        if self.floor.is_empty() {
             return Ok(());
         }
         let mut overlaps_pruned = false;
-        for (session, floor_rev) in &self.floor.0 {
+        for (session, floor_rev) in self.floor.iter() {
             // A vector cut that never names this session cannot see its claims.
             if !admits(*session, RevisionId::ZERO) && !admits(*session, *floor_rev) {
                 continue;
@@ -599,7 +610,7 @@ mod tests {
         let second = first.clone().at_revision(RevisionId::legacy(99));
         let mut index = ChartIndex::from_claims(&[first, second.clone()]);
         let mut floor = VersionVector::default();
-        floor.0.insert(second.session(), RevisionId::ZERO);
+        floor.insert(second.session(), RevisionId::ZERO);
         index.set_floor(&floor);
         let bucket = index.by_container.values().next().unwrap();
         assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 1);

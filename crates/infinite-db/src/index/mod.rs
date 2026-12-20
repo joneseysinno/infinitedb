@@ -38,7 +38,6 @@ use crate::claim::Claim;
 use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{FeedError, FeedStream};
-use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{Kind, Polarity};
 use crate::presence::{Presence, classify_presence};
@@ -515,7 +514,7 @@ fn advance_cursor(cursor: &VersionVector, claims: &[Claim]) -> VersionVector {
     for claim in claims {
         let seen = next.get(claim.session()).unwrap_or(RevisionId::ZERO);
         if claim.revision() > seen {
-            next.0.insert(claim.session(), claim.revision());
+            next.insert(claim.session(), claim.revision());
         }
     }
     next
@@ -538,11 +537,7 @@ fn write_floor(root: &Path, floor: &VersionVector) -> io::Result<()> {
 
 fn encode_floor(floor: &VersionVector) -> Vec<u8> {
     let mut out = vec![0u8];
-    out.extend_from_slice(&(floor.0.len() as u32).to_le_bytes());
-    for (session, revision) in &floor.0 {
-        out.extend_from_slice(&session.0.to_le_bytes());
-        out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
-    }
+    floor.encode_into(&mut out);
     out
 }
 
@@ -550,23 +545,8 @@ fn decode_floor(bytes: &[u8]) -> VersionVector {
     if bytes.len() < 5 {
         return VersionVector::default();
     }
-    let count = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4])) as usize;
-    let mut vector = VersionVector::default();
-    let mut offset = 5;
-    for _ in 0..count {
-        if offset + 4 + 16 > bytes.len() {
-            break;
-        }
-        let session = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]));
-        offset += 4;
-        let packed = u128::from_le_bytes(bytes[offset..offset + 16].try_into().unwrap_or([0; 16]));
-        offset += 16;
-        vector.0.insert(
-            SessionId(session),
-            RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(packed)),
-        );
-    }
-    vector
+    let mut at = 1;
+    VersionVector::decode_from(bytes, &mut at).unwrap_or_default()
 }
 
 /// Brute-force cell filter used by the chart test, independent of the trie.

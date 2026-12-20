@@ -206,7 +206,7 @@ fn v1_commits_bin_converts_to_v2_on_open() {
 
     let reopened = Database::open(dir.path()).unwrap();
     let magic = fs::read(&path).unwrap();
-    assert_eq!(&magic[..8], b"IDB_CMT3");
+    assert_eq!(&magic[..8], b"IDB_CMT4");
     assert_eq!(commit_log::load(dir.path()).unwrap().len(), records.len());
     assert_eq!(
         reopened

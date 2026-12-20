@@ -217,7 +217,7 @@ fn seal_reports_a_session_that_has_not_committed() {
         )
         .unwrap();
     let mut wanted = VersionVector::default();
-    wanted.0.insert(session.id(), revision);
+    wanted.insert(session.id(), revision);
     let err = seal_vector(&db, &wanted, Duration::from_millis(15)).unwrap_err();
     match err {
         infinite_db::EngineError::CutNotSealed { lagging } => {
