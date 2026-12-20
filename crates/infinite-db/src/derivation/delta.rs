@@ -6,6 +6,10 @@ use crate::hlc::SessionId;
 use crate::ids::RevisionId;
 use crate::session::VersionVector;
 
+// The delta rule. `DerivationBus::begin` evaluated it per claim against a
+// vector of every session and dropped the answer, so nothing calls it now;
+// the tests keep the rule pinned for the derivation work that will.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn claim_in_delta(
     claim: &Claim,
     derivation_wm: &VersionVector,
@@ -35,10 +39,10 @@ mod tests {
             Kind::new("member"),
         );
         let mut wm = VersionVector::default();
-        wm.0.insert(SessionId(0), RevisionId::legacy(4));
+        wm.insert(SessionId(0), RevisionId::legacy(4));
         assert!(claim_in_delta(&claim, &wm, RevisionId::legacy(5), None));
         assert!(!claim_in_delta(&claim, &wm, RevisionId::legacy(4), None));
-        wm.0.insert(SessionId(0), RevisionId::legacy(5));
+        wm.insert(SessionId(0), RevisionId::legacy(5));
         assert!(!claim_in_delta(&claim, &wm, RevisionId::legacy(9), None));
     }
 }
