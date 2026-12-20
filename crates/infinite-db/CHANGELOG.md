@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Streaming ingest within a memory budget (D-050-55).
+`Database::ingest(claims, IngestOptions::default())` loads any iterator of
+claims on parallel lanes, holds at most a set number of bytes of them in
+flight, and sizes each batch from the measured cost per claim. Revisions
+of one id keep their order. HITOS (1.1M claims, 4 lanes) loads in 14-28 s
+depending on `target_commit`.
+
+- Shards share a pool of I/O threads instead of one thread each, so a
+  split adds no thread. `OpenOptions::io_threads` (default: one per CPU,
+  at least one per shard at open).
+- `OpenOptions::memory_budget`: half to the block cache, a quarter to
+  claims in flight in `ingest`.
+
 A session per command costs about one commit (D-050-54, feedback F-1 with
 F-11). Before, each `open_session`, its first commit and the checkpoint
 that retired it made about 7.7 fsyncs on Linux; now 2.2, and 1 on Windows.

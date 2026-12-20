@@ -162,10 +162,178 @@ impl Pending {
     }
 }
 
+/// One shard's commands and the state they run against.
+struct Actor {
+    rx: Receiver<IoCommand>,
+    state: ShardState,
+    file: File,
+    interval: Duration,
+    carried: Option<IoCommand>,
+}
+
+enum Turn {
+    /// The queue is empty.
+    Idle,
+    /// The budget ran out with commands left.
+    More,
+    /// Shutdown, a closed queue, or a failed write.
+    Stopped,
+}
+
+/// Commands one shard runs before a pool thread moves on, so a busy shard
+/// cannot starve the others.
+const TURN_BUDGET: usize = 64;
+
+/// A shard as the pool sees it: its actor, and whether it is queued.
+struct Slot {
+    actor: Mutex<Option<Actor>>,
+    /// Set while the slot is in the ready queue or being run.
+    scheduled: std::sync::atomic::AtomicBool,
+    /// Dropped when the actor stops; `ShardQueue::drop` waits on it.
+    stopped: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct Ready {
+    queue: std::collections::VecDeque<Arc<Slot>>,
+    closed: bool,
+}
+
+/// A fixed set of I/O threads that runs every shard's commands
+/// (D-050-55). A shard is run by one thread at a time, so its commands keep
+/// their order; shards outnumbering threads take turns.
+pub struct IoPool {
+    ready: Mutex<Ready>,
+    wake: std::sync::Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl IoPool {
+    /// `threads` workers; zero means one per available CPU.
+    pub fn start(threads: usize) -> io::Result<Arc<Self>> {
+        let threads = match threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
+        let pool = Arc::new(Self {
+            ready: Mutex::new(Ready::default()),
+            wake: std::sync::Condvar::new(),
+            threads: Mutex::new(Vec::new()),
+        });
+        for n in 0..threads {
+            let pool_for = Arc::clone(&pool);
+            let handle = std::thread::Builder::new()
+                .name(format!("shard-io-{n}"))
+                .spawn(move || pool_for.run())?;
+            unwrap_lock(&pool.threads).push(handle);
+        }
+        Ok(pool)
+    }
+
+    pub fn threads(&self) -> usize {
+        unwrap_lock(&self.threads).len()
+    }
+
+    fn schedule(&self, slot: &Arc<Slot>) {
+        if !slot
+            .scheduled
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            unwrap_lock(&self.ready).queue.push_back(Arc::clone(slot));
+            self.wake.notify_one();
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let slot = {
+                let mut ready = unwrap_lock(&self.ready);
+                loop {
+                    if let Some(slot) = ready.queue.pop_front() {
+                        break slot;
+                    }
+                    if ready.closed {
+                        return;
+                    }
+                    ready = self
+                        .wake
+                        .wait(ready)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let outcome = {
+                let mut actor = unwrap_lock(&slot.actor);
+                match actor.as_mut() {
+                    None => Turn::Stopped,
+                    Some(running) => match turn(running, TURN_BUDGET) {
+                        Turn::Stopped => {
+                            *actor = None;
+                            unwrap_lock(&slot.stopped).take();
+                            Turn::Stopped
+                        }
+                        other => other,
+                    },
+                }
+            };
+            match outcome {
+                Turn::More => {
+                    unwrap_lock(&self.ready).queue.push_back(slot);
+                    self.wake.notify_one();
+                }
+                Turn::Idle => {
+                    slot.scheduled
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    // A command sent after the queue looked empty but before
+                    // the flag cleared found it set and did not schedule:
+                    // look once more, and keep what arrived for the next turn.
+                    let arrived = {
+                        let mut actor = unwrap_lock(&slot.actor);
+                        match actor.as_mut() {
+                            Some(running) if running.carried.is_none() => {
+                                match running.rx.try_recv() {
+                                    Ok(cmd) => {
+                                        running.carried = Some(cmd);
+                                        true
+                                    }
+                                    Err(_) => false,
+                                }
+                            }
+                            Some(_) => true,
+                            None => false,
+                        }
+                    };
+                    if arrived {
+                        self.schedule(&slot);
+                    }
+                }
+                Turn::Stopped => {}
+            }
+        }
+    }
+}
+
+impl Drop for IoPool {
+    fn drop(&mut self) {
+        unwrap_lock(&self.ready).closed = true;
+        self.wake.notify_all();
+        let current = std::thread::current().id();
+        for handle in std::mem::take(&mut *unwrap_lock(&self.threads)) {
+            // The last pool handle can drop on a pool thread; it cannot
+            // join itself.
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 pub struct ShardQueue {
     tx: SyncSender<IoCommand>,
     view: Arc<ShardViewHandle>,
-    join: Mutex<Option<JoinHandle<()>>>,
+    slot: Arc<Slot>,
+    pool: Arc<IoPool>,
+    /// Closed when the actor stops.
+    stopped: Mutex<Option<Receiver<()>>>,
 }
 
 impl ShardQueue {
@@ -206,6 +374,34 @@ impl ShardQueue {
         cache: Arc<crate::block_cache::BlockCache>,
         window: Option<Arc<crate::durability::DurabilityWindow>>,
     ) -> io::Result<Arc<Self>> {
+        Self::spawn_in(
+            &IoPool::start(1)?,
+            root,
+            index,
+            preloaded,
+            capacity,
+            interval,
+            seal_claims,
+            seal_bytes,
+            cache,
+            window,
+        )
+    }
+
+    /// [`Self::spawn_with`], run by `pool`'s threads (D-050-55).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_in(
+        pool: &Arc<IoPool>,
+        root: &Path,
+        index: usize,
+        preloaded: Vec<Claim>,
+        capacity: usize,
+        interval: Duration,
+        seal_claims: usize,
+        seal_bytes: usize,
+        cache: Arc<crate::block_cache::BlockCache>,
+        window: Option<Arc<crate::durability::DurabilityWindow>>,
+    ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
         if file.metadata()?.len() == 0 {
@@ -228,13 +424,24 @@ impl ShardQueue {
         )?;
         state.set_window(window);
         let (tx, rx) = sync_channel(capacity.max(1));
-        let join = std::thread::Builder::new()
-            .name(format!("shard-{index}"))
-            .spawn(move || worker(rx, state, file, interval))?;
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let slot = Arc::new(Slot {
+            actor: Mutex::new(Some(Actor {
+                rx,
+                state,
+                file,
+                interval,
+                carried: None,
+            })),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+            stopped: Mutex::new(Some(stopped_tx)),
+        });
         Ok(Arc::new(Self {
             tx,
             view,
-            join: Mutex::new(Some(join)),
+            slot,
+            pool: Arc::clone(pool),
+            stopped: Mutex::new(Some(stopped_rx)),
         }))
     }
 
@@ -274,8 +481,7 @@ impl ShardQueue {
     /// Fsync the tail. Returns its length and the next block number.
     pub fn sync(&self) -> io::Result<(u64, u64)> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        self.tx
-            .send(IoCommand::Sync { done: done_tx })
+        self.send(IoCommand::Sync { done: done_tx })
             .map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
     }
@@ -317,7 +523,7 @@ impl ShardQueue {
     ) -> io::Result<Pending> {
         note_lock(LockSite::ShardQueue);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        self.tx.send(command(done_tx)).map_err(|_| broken())?;
+        self.send(command(done_tx)).map_err(|_| broken())?;
         Ok(Pending(done_rx))
     }
 
@@ -331,15 +537,21 @@ impl ShardQueue {
     ) -> io::Result<CommitOneResult> {
         note_lock(LockSite::ShardQueue);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        self.tx
-            .send(IoCommand::CommitOne {
-                token,
-                claims,
-                sync,
-                done: done_tx,
-            })
-            .map_err(|_| broken())?;
+        self.send(IoCommand::CommitOne {
+            token,
+            claims,
+            sync,
+            done: done_tx,
+        })
+        .map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())
+    }
+
+    /// Queue `command` and make sure a pool thread will run this shard.
+    fn send(&self, command: IoCommand) -> Result<(), ()> {
+        self.tx.send(command).map_err(drop)?;
+        self.pool.schedule(&self.slot);
+        Ok(())
     }
 
     fn call(
@@ -348,7 +560,7 @@ impl ShardQueue {
     ) -> io::Result<()> {
         note_lock(LockSite::ShardQueue);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        self.tx.send(command(done_tx)).map_err(|_| broken())?;
+        self.send(command(done_tx)).map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
     }
 
@@ -373,27 +585,43 @@ impl ShardQueue {
 
 impl Drop for ShardQueue {
     fn drop(&mut self) {
-        let _ = self.tx.send(IoCommand::Shutdown);
-        if let Some(handle) = unwrap_lock(&self.join).take() {
-            let _ = handle.join();
+        let _ = self.send(IoCommand::Shutdown);
+        if let Some(stopped) = unwrap_lock(&self.stopped).take() {
+            // Closed once the actor has run its last command.
+            let _ = stopped.recv();
         }
     }
 }
 
-fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interval: Duration) {
-    // A hold or seal command that ends a write group is handled on the
-    // next turn instead of stopping the worker.
-    let mut carried: Option<IoCommand> = None;
+/// Run up to `budget` commands of one shard (D-050-55). A pool thread
+/// calls this while it holds the shard, so one shard's commands still run
+/// one at a time and in order.
+fn turn(actor: &mut Actor, budget: usize) -> Turn {
+    let Actor {
+        rx,
+        state,
+        file,
+        interval,
+        carried,
+    } = actor;
+    let interval = *interval;
+    let mut done_count = 0usize;
     loop {
+        if done_count >= budget {
+            return Turn::More;
+        }
+        done_count += 1;
+        // A hold or seal command that ended a write group runs first.
         let cmd = match carried.take() {
             Some(cmd) => cmd,
-            None => match rx.recv() {
+            None => match rx.try_recv() {
                 Ok(cmd) => cmd,
-                Err(_) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Turn::Idle,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Turn::Stopped,
             },
         };
         if matches!(cmd, IoCommand::Shutdown) {
-            break;
+            return Turn::Stopped;
         }
         match cmd {
             IoCommand::WriteHold {
@@ -406,7 +634,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 continue;
             }
             IoCommand::FlushHold { token, sync, done } => {
-                let _ = done.send(state.flush_held(token, &mut file, sync));
+                let _ = done.send(state.flush_held(token, file, sync));
                 continue;
             }
             IoCommand::PublishHold { token, done } => {
@@ -418,7 +646,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
             }
             IoCommand::MaybeSeal { done } => {
                 let result = if state.should_seal() {
-                    state.seal(&mut file)
+                    state.seal(file)
                 } else {
                     Ok(())
                 };
@@ -432,7 +660,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 done,
             } => {
                 state.hold(token, claims);
-                let published = state.flush_held(token, &mut file, sync);
+                let published = state.flush_held(token, file, sync);
                 if published.is_err() {
                     state.abort_held(token);
                     let _ = done.send(CommitOneResult {
@@ -445,7 +673,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 // can see half of it, and no publish gate is needed.
                 state.publish_held(token);
                 let seal_error = if state.should_seal() {
-                    state.seal(&mut file).err()
+                    state.seal(file).err()
                 } else {
                     None
                 };
@@ -462,11 +690,11 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
             }
             other => {
                 let (group, barrier) =
-                    drain_write_group(&rx, other, interval, MAX_GROUP_FRAMES, MAX_GROUP_BYTES);
+                    drain_write_group(rx, other, interval, MAX_GROUP_FRAMES, MAX_GROUP_BYTES);
                 let mut failed: Option<io::Error> = None;
                 let mut accepted = Vec::with_capacity(group.claims.len());
                 for claim in group.claims {
-                    if let Err(err) = write_claim(&mut file, &claim) {
+                    if let Err(err) = write_claim(file, &claim) {
                         failed = Some(err);
                         break;
                     }
@@ -476,7 +704,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     state.push_all(accepted);
                 }
                 if failed.is_none() && state.should_seal() {
-                    if let Err(err) = state.seal(&mut file) {
+                    if let Err(err) = state.seal(file) {
                         failed = Some(err);
                     }
                 }
@@ -495,7 +723,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     Some(IoCommand::Seal { done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => state.seal(&mut file),
+                            None => state.seal(file),
                         };
                         let _ = done.send(result);
                         false
@@ -503,7 +731,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     Some(IoCommand::Compact { policy, done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => state.compact(policy, &mut file),
+                            None => state.compact(policy, file),
                         };
                         let _ = done.send(result);
                         false
@@ -520,12 +748,12 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                         | IoCommand::CommitOne { .. }
                         | IoCommand::AbortHold { .. }),
                     ) => {
-                        carried = Some(cmd);
+                        *carried = Some(cmd);
                         failed.is_some()
                     }
                 };
                 if stop {
-                    break;
+                    return Turn::Stopped;
                 }
             }
         }
@@ -574,9 +802,8 @@ mod tests {
         // Queue the write and the hold back to back: the worker usually
         // drains the hold as the barrier that ends the write's group.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        queue.tx.send(IoCommand::Write(Box::new(claim(1)))).unwrap();
+        queue.send(IoCommand::Write(Box::new(claim(1)))).unwrap();
         queue
-            .tx
             .send(IoCommand::WriteHold {
                 token: 7,
                 claims: vec![claim(2)],

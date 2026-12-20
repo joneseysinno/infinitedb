@@ -1124,3 +1124,56 @@ Measured with `examples/ses_feedback_bench` (4 vCPU Linux): a session
 per apply went from 761 µs to 229-267 µs p50 and from 7.69 to 2.17
 fsyncs per apply. The remaining extra fsync is the directory of the new
 log, a no-op on Windows.
+
+### D-050-55 — Shards share I/O threads; ingest streams within a budget
+
+Phase 5 of the splittable-shards plan. Three pieces, each sized from the
+device and the load rather than a constant.
+
+1. **Shards share a pool of I/O threads.** A shard used to own a thread
+   for life, so a split added a thread and a thousand shards would be a
+   thousand threads. Now each shard is an actor (its queue, state and
+   file) run by `IoPool`: a thread takes a ready shard, runs up to
+   `TURN_BUDGET` (64) of its commands, and puts it back if more are
+   queued. One thread runs a shard at a time, so its commands keep their
+   order and nothing about a shard's state changes. A send marks the
+   shard ready only if it was not already, so a busy shard costs one
+   queue push per turn, not per command. `OpenOptions::io_threads`
+   (default 0) means one per CPU but at least one per shard the database
+   opened with, so a default open runs as before and later splits add
+   shards, not threads. Not stored.
+2. **`OpenOptions::memory_budget`.** `Some(b)` gives half of `b` to the
+   block cache (unless `block_cache_bytes` names its own size) and a
+   quarter to claims in flight in `Database::ingest`. The indexes are not
+   counted: they hold most of a large load's memory and leave memory in
+   Phase 6 (indexes as graph nodes). Not stored.
+3. **`Database::ingest(claims, IngestOptions)`** takes any iterator, so
+   the input is never whole in memory. The calling thread fills batches;
+   any free lane (a thread with its own session) takes the next one.
+   - *Backpressure:* bytes of claims handed out and not yet committed
+     count against `in_flight_bytes` (default a quarter of
+     `memory_budget`, else 256 MiB). The producer waits when they reach
+     it, and a batch is sent early once it holds a fair share, so memory
+     stays flat however large the input.
+   - *Self-sized batches:* each commit's cost per claim, smoothed over
+     recent commits, sets the next batch to as many claims as fit in
+     `target_commit` (default 250 ms), within `1..=max_batch_claims`.
+   - *Order:* revisions of one id commit in the order the iterator gave
+     them. The producer keeps the ids of batches in flight; a claim whose
+     id is among them waits until that batch commits.
+   - *Failure:* each batch is one intent. If a lane fails, committed
+     batches stay, nothing more is written, and the first error is
+     returned.
+
+Measured on HITOS (1.1M claims, 4 vCPU, 4 lanes): `target_commit` trades
+speed for memory, because larger batches commit faster per claim but
+derive more index work at once.
+
+| `target_commit` | ingest | peak RSS | in flight |
+| --- | --- | --- | --- |
+| 50 ms | 23-28 s | 3.71 GiB | 9 MiB |
+| 250 ms (default) | 20.3 s | 3.98 GiB | 47 MiB |
+| 1 s | 14.3 s | 4.69 GiB | 72 MiB |
+
+The same file through four writer sessions at a fixed 1,000 claims per
+commit takes 20.7-23 s and peaks at 3.79 GiB with `--stream`.

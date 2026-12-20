@@ -323,3 +323,42 @@ Notes:
   about 2 µs per claim, so a miss costs 150 to 200 µs; with 64 KiB pages
   it was 650 µs. Faster claim decode is the next lever for small budgets.
 >>>>>>> origin/main
+
+## Streaming the input (2026-12-20)
+
+`bench --cuts all --no-reads`, 4 vCPU, main after PR 17. Before writing,
+the bench holds the parsed file (0.31 GiB) and the full converted claim
+list (0.68 GiB more). `--stream` converts each batch in its writer just
+before writing it, so the list never exists whole while the database
+fills.
+
+| mode | ingest | peak RSS | DB growth |
+| --- | --- | --- | --- |
+| whole list (default) | 26.2 s | 4.28 GiB | 3.29 GiB |
+| `--stream` | 26.2 s | 3.81 GiB | 3.50 GiB |
+
+The database itself then holds most of the peak, and it grows with every
+claim: indexes and revision rows, not blocks. A 64 MiB block cache only
+takes the default run's peak to 4.09 GiB. Memory that stays flat as the
+file grows needs the indexes on disk (phase 6 of the splittable-shards
+plan).
+
+## `Database::ingest` (2026-12-20, D-050-55)
+
+`--ingest` loads through `Database::ingest`: one producer converts batch by
+batch, any free lane takes the next batch, and batch sizes come from the
+smoothed commit cost per claim and `--ingest-target MS`. Full HITOS, 4 lanes,
+4 vCPU, `--no-reads`:
+
+| Mode | ingest | peak RSS | commits | in flight |
+| --- | --- | --- | --- | --- |
+| `--stream`, 4 sessions, batch 1,000 | 20.7 s | 3.79 GiB | 1,101 | n/a |
+| `--ingest --ingest-target 50` | 23-28 s | 3.71 GiB | 1,845 | 9 MiB |
+| `--ingest` (250 ms, default) | 20.3 s | 3.98 GiB | 274 | 47 MiB |
+| `--ingest --ingest-target 1000` | 14.3 s | 4.69 GiB | 76 | 72 MiB |
+
+With one lane, `--ingest` beats one `--stream` session (25.4 s vs 29.3 s),
+because the producer converts while the lane commits. The first version
+pinned each id to a lane and the slowest lane held up the rest (27 s at 4
+lanes); letting any free lane take the next batch fixed that. Reopen
+verified every claim in each run. Run-to-run noise here is about 10%.

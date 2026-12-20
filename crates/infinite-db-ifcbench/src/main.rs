@@ -49,6 +49,13 @@ BENCH OPTIONS:
   --read-threads N    threads for the parallel read test; default 4
   --workdir DIR       where the temporary databases go (default: system temp)
   --no-reads          time writes, close and reopen only
+  --io-threads N       shard I/O threads; default 0 = the engine's default
+  --stream            convert each batch just before writing it, so the
+                      claim list is never held whole while the db fills
+  --ingest            load through Database::ingest (one lane per session,
+                      self-sized batches, byte backpressure); implies --stream
+  --ingest-target MS  commit time --ingest sizes batches for (default 250)
+  --memory-budget SIZE  OpenOptions::memory_budget (e.g. 512m)
   --ids MODE          ids for instances without a GlobalId: hashed (default)
                       or sequential (file-hash prefix + #n, keeps locality)
   --reverse-index R   all (default) or rooted: node -> claim rows only for
@@ -99,7 +106,7 @@ impl Flags {
             if let Some(name) = a.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
                     named.push((k.to_string(), Some(v.to_string())));
-                } else if matches!(name, "no-reads") {
+                } else if matches!(name, "no-reads" | "stream" | "ingest") {
                     named.push((name.to_string(), None));
                 } else {
                     named.push((name.to_string(), args.get(i + 1).cloned()));
@@ -148,6 +155,14 @@ impl Flags {
             read_threads: self.num("read-threads", 4)?,
             workdir: self.get("workdir").map(PathBuf::from),
             skip_reads: self.has("no-reads"),
+            stream: self.has("stream") || self.has("ingest"),
+            ingest: self.has("ingest"),
+            ingest_target_ms: self.num("ingest-target", 250)?,
+            memory_budget: match self.get("memory-budget") {
+                Some(v) => Some(parse_bytes(v)?),
+                None => None,
+            },
+            io_threads: self.num("io-threads", 0)?,
             reverse_index: infinite_db::ReverseIndex::All,
             block_cache: match self.get("block-cache") {
                 Some(v) => Some(parse_bytes(v)?),
