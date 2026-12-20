@@ -27,6 +27,12 @@ pub struct CollisionEvaluation {
 pub struct IntentCommitOutcome {
     pub checkpoint: IntentCheckpoint,
     pub collisions: Vec<CollisionEvaluation>,
+    /// Ids where a revision newer than this commit's is already visible, so
+    /// latest-live reads do not return this commit's value (D-050-33).
+    /// "Latest" is stamp order, and a claim is stamped when it is asserted:
+    /// a session that asserted earlier and commits later loses to one that
+    /// asserted later. Sorted, each id once.
+    pub superseded: Vec<NodeId>,
     /// Version vector after this commit became visible.
     pub vector: crate::session::VersionVector,
 }

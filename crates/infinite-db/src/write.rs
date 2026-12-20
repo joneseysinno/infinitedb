@@ -487,9 +487,18 @@ impl Database {
         checkpoint: crate::intent::IntentCheckpoint,
         claims: Vec<Claim>,
     ) -> Result<IntentCommitOutcome, EngineError> {
+        self.publish_intent(&claims)?;
+        self.note_commit_stage(CommitStage::AfterPublish);
+        // Collisions read the view after this intent is visible (M8). Of
+        // two commits racing on one id, the one that publishes second then
+        // always sees the first; computed before publish, both could see
+        // neither. This intent's own revisions are not prior writes.
+        let ours: std::collections::HashSet<(NodeId, RevisionId)> =
+            claims.iter().map(Claim::residence_key).collect();
+        let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
             let index = shard_index(id, self.shards.len());
-            self.shards[index]
+            let rows: Vec<(SessionId, RevisionId)> = self.shards[index]
                 .view()
                 .revisions
                 .get(&id)
@@ -498,10 +507,22 @@ impl Database {
                         .map(|meta| (meta.session, meta.revision))
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let newest_ours = claims
+                .iter()
+                .filter(|claim| claim.id() == id)
+                .map(Claim::revision)
+                .max();
+            if rows
+                .iter()
+                .any(|(_, revision)| Some(*revision) > newest_ours)
+            {
+                superseded.push(id);
+            }
+            rows.into_iter()
+                .filter(|(_, revision)| !ours.contains(&(id, *revision)))
+                .collect()
         });
-        self.publish_intent(&claims)?;
-        self.note_commit_stage(CommitStage::AfterPublish);
         for claim in &claims {
             session.retire(claim.revision());
         }
@@ -530,9 +551,12 @@ impl Database {
                 session.truncate_committed_wal()?;
             }
         }
+        superseded.sort();
+        superseded.dedup();
         Ok(IntentCommitOutcome {
             checkpoint,
             collisions,
+            superseded,
             vector: self.watermarks.capture_version_vector(),
         })
     }
