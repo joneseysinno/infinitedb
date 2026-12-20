@@ -12,6 +12,7 @@ $B inspect model.ifc                     # types, storeys, cut sizes
 $B bench   model.ifc --json results.json # every default cut
 $B bench   model.ifc --cuts pct:25 --sessions 1,2,4 --no-reads
 $B bench   model.ifc --cuts all --sessions 4 --reverse-index rooted  # reverse rows for rooted kinds only
+$B bench   model.ifc --cuts all --sessions 4 --index-partitions 8 --no-reads  # index threads
 $B convert model.ifc ./db --cut storey:largest   # keep a database
 $B export  ./db rebuilt.ifc                       # STEP text back out of it
 ```

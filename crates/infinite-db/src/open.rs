@@ -60,6 +60,11 @@ pub struct OpenOptions {
     /// Which kinds get reverse-indexed (node → claims) rows. Not stored:
     /// the index is rebuilt under this policy at every open (D-050-46).
     pub reverse_index: crate::options::ReverseIndex,
+    /// Incidence partitions to derive into, each on its own thread. Zero
+    /// (the default) means one per available CPU. Clamped to
+    /// `1..=MAX_INDEX_PARTITIONS` (64). Not stored and independent of
+    /// `shard_count`: the index is rebuilt at every open (D-050-47).
+    pub index_partitions: usize,
 }
 
 impl Default for OpenOptions {
@@ -72,6 +77,7 @@ impl Default for OpenOptions {
             checkpoint_commits: 64,
             capacity_bytes: None,
             reverse_index: crate::options::ReverseIndex::All,
+            index_partitions: 0,
         }
     }
 }
