@@ -999,3 +999,22 @@ Open still decodes every block once, to derive the in-memory indexes. Until
 indexes are stored on disk, memory at steady state is bounded only for
 claim bodies, not for the per-revision rows and index entries.
 
+
+### D-050-50 — A session opened after a commit stamps after it
+
+Every session has its own hybrid logical clock, and stamps order by
+(physical ms, logical, session, sequence). Clocks shared nothing, so a
+session opened after another session's commit could stamp *before* it:
+inside one millisecond, where a fresh clock's logical counter starts at 0
+while the older clock's had climbed, or when the older clock had received
+a stamp ahead of the wall clock. "Latest" then picked the older claim. The
+faster small commits of D-050-49 made the same-millisecond case common; it
+showed up as a flaky reader test (`the_three_sources_agree_and_follow_revisions`).
+
+The database now keeps the newest stamp any commit in this process has
+published, and `open_session` hydrates the new session's clock past it
+(`receive`). So commit happens-before open implies stamp order. Sessions
+that are open at the same time still race, as before: concurrent writes
+have no causal order and the stamp decides. The seed is per process; a
+reopen starts from zero, which is safe while the wall clock moves forward
+across the restart.
