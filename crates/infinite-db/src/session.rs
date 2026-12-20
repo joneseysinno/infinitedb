@@ -311,9 +311,29 @@ impl VersionVector {
 /// memory, follow the open sessions rather than every session ever opened.
 pub struct SessionWatermarks {
     registry: RwLock<Registry>,
+    /// In-memory counters. `next_session` is the real mint cursor; the file
+    /// may name a higher one (see [`SessionLease`]).
     counters: Mutex<PersistedCounters>,
+    /// Changed only while `counters` is held.
+    lease: Mutex<SessionLease>,
     counters_root: PathBuf,
 }
+
+/// Session ids handed out without a `counters.bin` write (feedback F-1 and
+/// F-11 together). `counters.bin` names `end` as the next session, so a
+/// crash can never mint an id twice; it only skips the unused rest of the
+/// lease, which never held a claim and is folded at reopen. Before, every
+/// `open_session` rewrote `counters.bin` with two fsyncs and a rename, so a
+/// session per command paid them on every command.
+#[derive(Debug, Clone, Copy)]
+struct SessionLease {
+    /// Ids in `start..end` may be minted without persisting.
+    start: u32,
+    end: u32,
+}
+
+/// Session ids reserved per `counters.bin` write.
+pub const SESSION_ID_LEASE: u32 = 64;
 
 /// Open sessions and the folded boundary, under one lock so a captured
 /// vector never sees a minted session as folded.
@@ -353,9 +373,24 @@ impl SessionWatermarks {
                 folded_failures: std::collections::VecDeque::new(),
                 closing: std::collections::BTreeSet::new(),
             }),
+            lease: Mutex::new(SessionLease {
+                start: counters.next_session,
+                end: counters.next_session,
+            }),
             counters: Mutex::new(counters),
             counters_root: root.to_path_buf(),
         }))
+    }
+
+    /// Persist `counters` with the session cursor raised to the lease end.
+    /// The caller holds the `counters` lock.
+    fn save_locked(&self, counters: &PersistedCounters) -> std::io::Result<()> {
+        let lease = *unwrap_lock(&self.lease);
+        let mut on_disk = *counters;
+        if lease.start <= counters.next_session && counters.next_session <= lease.end {
+            on_disk.next_session = lease.end;
+        }
+        persisted_counters::save_counters(&self.counters_root, &on_disk)
     }
 
     pub fn counters(&self) -> PersistedCounters {
@@ -535,8 +570,9 @@ impl SessionWatermarks {
         }
     }
 
-    /// Mint a session id, open its watermark, and persist the next counter
-    /// before returning.
+    /// Mint a session id and open its watermark. `counters.bin` is written
+    /// once per [`SESSION_ID_LEASE`] ids, before the first id of the lease
+    /// is returned.
     ///
     /// The counter mutex is held only here. Claim append does not take it.
     /// The watermark is inserted before the folded boundary moves past the
@@ -553,7 +589,25 @@ impl SessionWatermarks {
                 break id;
             }
         };
-        persisted_counters::save_counters(&self.counters_root, &counters)?;
+        {
+            let mut lease = unwrap_lock(&self.lease);
+            let next = counters.next_session;
+            if !(lease.start < next && next <= lease.end) {
+                // Near the top of the id space take no lease, so the file
+                // never names an id the wrapping cursor skips back past.
+                let end = next.checked_add(SESSION_ID_LEASE).unwrap_or(next);
+                *lease = SessionLease { start: id, end };
+                drop(lease);
+                if let Err(err) = self.save_locked(&counters) {
+                    // Nothing past `next` is reserved on disk.
+                    *unwrap_lock(&self.lease) = SessionLease {
+                        start: next,
+                        end: next,
+                    };
+                    return Err(err);
+                }
+            }
+        }
         let watermark = Arc::new(RevisionWatermark::new(0));
         let mut registry = unwrap_write(&self.registry);
         let waiting: Vec<u32> = registry.closing.iter().copied().collect();
@@ -579,7 +633,7 @@ impl SessionWatermarks {
         let seq = rev.legacy_sequence();
         if seq > counters.revision {
             counters.revision = seq;
-            persisted_counters::save_counters(&self.counters_root, &counters)?;
+            self.save_locked(&counters)?;
         }
         Ok(())
     }
@@ -589,7 +643,7 @@ impl SessionWatermarks {
         let mut counters = unwrap_lock(&self.counters);
         if next > counters.next_session {
             counters.next_session = next;
-            persisted_counters::save_counters(&self.counters_root, &counters)?;
+            self.save_locked(&counters)?;
         }
         Ok(())
     }

@@ -40,14 +40,108 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.1` (feature
 | R-4 | reader | Keyed lookup: (owner, key) to node | Value sync stops scanning every value of a project per save | P3 | 0.1.1, not used yet |
 | R-5 | reader | Per-node staleness closure over `calc.input` with versions | "What is stale because f′c moved?" becomes one reader call | P2 | 0.1.1, not used yet |
 | R-6 | reader | A typed-link check: endpoint must denote concept X | The f′c-only-from-f′c rule moves from SES code into a reader profile | P3 | 0.1.1, not used yet |
-| R-7 | reader | Let a profile orient an end by role even when the stored polarity is set | `ses-graph/src/lens.rs` stops rebuilding claims before the reader sees them | P2 | 0.1.1, not used yet |
-| R-8 | reader | Several containment kinds (and membership kinds with their region) in one profile | `code.contains` and `code.interior` nest without being renamed to `place` | P2 | 0.1.1, not used yet |
-| R-9 | reader | A source that loads relationships by the scope of their ends | The code higraph reads ~5k claims however big the project ledger grows | P2 | 0.1.1, not used yet |
-| R-10 | reader | `Admitted` from claims the caller re-read, with the cut it came from | No `admit` pass over claims that were just loaded at that cut | P3 | 0.1.1, not used yet |
+| R-7 | reader | Let a profile orient an end by role even when the stored polarity is set | `ses-graph/src/lens.rs` stops rebuilding claims before the reader sees them | P2 | 0.1.1, cannot use yet (R-11) |
+| R-8 | reader | Several containment kinds (and membership kinds with their region) in one profile | `code.contains` and `code.interior` nest without being renamed to `place` | P2 | 0.1.1, used |
+| R-9 | reader | A source that loads relationships by the scope of their ends | The code higraph reads ~5k claims however big the project ledger grows | P2 | 0.1.1, used |
+| R-10 | reader | `Admitted` from claims the caller re-read, with the cut it came from | No `admit` pass over claims that were just loaded at that cut | P3 | 0.1.1, used |
 | R-11 | reader | Role polarity per (kind, role), not one map for every kind | `lens.rs` stops rebuilding nest and membership claims | P2 | 0.1.2 |
 | F-11 | core | One sync per commit, and one buffered write per claim batch | `apply` drops from about 7 fsyncs to 1 or 2; on Windows 34 ms to an estimated 5 to 10 ms | P1 | 0.5.2 |
 | F-12 | core | `incident` filtered by kind | `edges_at(node, Some(kind))` on a hub reads only that kind | P2 | 0.5.2 |
 | F-13 | core | `live_ids` and `find_by_tag` that cost the scope, not the ledger | `list` of a small space stays µs as drafting and the code library grow | P1 | 0.5.2 |
+
+## 0.6.0 review (2026-12-20)
+
+aj asked for a review of every entry before the jump to 0.6.0, against
+`main` after PRs 9 to 17 (lazy indexes, endpoint routing, shard splits,
+evictable blocks, paced checkpoints, the durability window). Every entry
+still has its engine or reader change and a test on `main`. Two things are
+not done yet:
+
+* **Nothing past 0.5.1 / 0.1.1 is on crates.io.** SES pins crates.io, so
+  F-11, F-12, F-13 and R-11 are shipped here but not usable by SES. `main`
+  also holds breaking changes (`VersionVector` is no longer a tuple struct,
+  commit log v3, format 7 after a split), so the next release is 0.6.0,
+  not 0.5.2.
+* **F-1 and F-11 did not hold together.** F-11 measured a long-lived
+  session. SES opens one session per apply (F-1), and that path still made
+  about 7.7 fsyncs per apply on `main`: `counters.bin` rewritten on every
+  `open_session` (two fsyncs and a rename), a new WAL fsynced and its
+  directory synced at create, and a `.retire` marker written, synced,
+  renamed and deleted for each session at the next checkpoint. That is
+  SES's Windows "one-session put p50 8.18 ms" against "long-lived commit
+  p50 1.04 ms". D-050-54 fixes it: 2.2 fsyncs per apply on Linux (the WAL
+  and, for a new file, its directory) and 1 on Windows, where the
+  directory sync is a no-op.
+
+`cargo run -p infinite-db --release --example ses_feedback_bench` runs
+SES's `ledger_bench` rows in this tree, one session per apply as SES does.
+4 vCPU Linux container, 2026-12-20, p50:
+
+| Operation | `main` (85d8714) | with D-050-54 |
+| --- | --- | --- |
+| open empty ledger | 7.1 ms | 5.7 to 6.1 ms |
+| apply: put one node (session per apply) | 761 µs | 229 to 267 µs |
+| apply: link a 3-way hyperedge | 772 µs | 225 to 236 µs |
+| apply: expect + put, 400+ revisions | 742 µs | 264 to 338 µs |
+| commit in a long-lived session | 152 µs | 126 to 133 µs |
+| get (`fetch_latest`, 400+ revisions) | 0.78 µs | 0.71 µs |
+| version (`revision_count`) | 1.9 µs | 1.7 µs |
+| `incident`, hub with 200 edges | 8.8 µs | 8.4 µs |
+| `incident`, one of 4 kinds on a 2,300-edge hub (F-12) | 33 µs | 30 µs |
+| `incident`, all kinds on that hub | 187 µs | 171 µs |
+| list 300 (`live_ids` + `fetch_latest`) | 78 µs | 70 µs |
+| list of one record in ~10,000 claims (F-13) | 0.46 µs | 0.42 µs |
+| `find_by_tag` (F-6, F-13) | 0.39 µs | 0.36 µs |
+| sealed `live_ids` of one record (F-13) | 0.41 µs | 0.37 µs |
+| sealed `fetch_latest`, 400+ revisions (F-13) | 0.85 µs | 0.81 µs |
+| apply: 5,000 puts in one command | 24 ms | 19 ms |
+| reopen, 10,205 live ids | 40 ms | 35 ms |
+
+Syscalls per apply (strace, 100 applies, one claim each):
+
+| | fsync | open | rename |
+| --- | --- | --- | --- |
+| session per apply, `main` | 7.69 | 7.22 | 1.65 |
+| session per apply, D-050-54 | 2.17 | 2.70 | 0.02 |
+| long-lived session | 1.15 | 0.07 | 0.01 |
+
+Per entry, on `main` with D-050-54:
+
+| Id | Holds on main? | Guarded by |
+| --- | --- | --- |
+| F-1 | Yes; no files left in `sessions/` after the bench. Cheap since D-050-54 | `write_path.rs`, `session_per_apply.rs` |
+| F-2 | Yes, as amended by D-050-46: commit does not wait for indexes, a read waits for its own cut | `reads.rs::live_incident_sees_every_returned_link_commit`, `lazy_index.rs` |
+| F-3 | Yes; `query` is latest-live | `reads.rs::delete_does_not_resurrect_old_revisions_in_query` |
+| F-4 | Yes; under 1 µs at 400 revisions | `reads.rs::fetch_latest_and_revision_count_match_full_history` |
+| F-5 | Yes (D-050-21) | `reads.rs` C3 tests, `commit_sync_failure.rs` |
+| F-6 | Yes | `reads.rs::find_by_tag_*` |
+| F-7 | Yes | `reads.rs::discard_drops_pending_claims_and_keeps_the_session` |
+| F-8 | Yes; reopen of 10k live ids 35 ms | `reads.rs::reopen_rebuilds_latest_live_and_tag_maps` |
+| F-9 | Yes | `reads.rs::history_stops_at_the_last_tombstone` |
+| F-10 | Yes | `reads.rs::as_of_hides_later_surface_revisions` |
+| F-11 | Long-lived: yes (1 WAL fsync). Session per apply: only with D-050-54 | `fsync_count.rs`, `session_per_apply.rs` |
+| F-12 | Yes; one kind of four is 5.7x cheaper than all | `reads.rs::incident_kind_filter_reads_only_that_kind` |
+| F-13 | Yes; scope reads stay under 0.5 µs at 10k claims, live and sealed | `reads.rs::live_ids_of_one_scope_ignores_other_scopes`, `f13_scope_and_commit_cost` (ignored bench) |
+| R-1 | Yes | `source.rs::apply_chunk_matches_a_cold_visible_rebuild` |
+| R-2, R-4 | Yes (`Projection`) | `projection.rs::apply_matches_rebuild_and_tombstone_drops_keys` |
+| R-3 | Yes; ids below `TagRegistry::APP_TAG_END` are the application's | `registry.rs::a_kit_range_cannot_straddle_the_application_band` |
+| R-5 | Yes | `rules.rs::a_missing_source_is_stale_and_staleness_closes` |
+| R-6 | Yes | `typed_endpoint` tests |
+| R-7, R-11 | Yes (reader 0.1.2, unpublished) | `role_polarity_by_kind` tests |
+| R-8, R-9, R-10 | Yes, used by SES | `code_shape.rs`, `source.rs::end_scope_source_keeps_links_whose_ends_stay_inside` |
+
+Open for 0.6.0:
+
+* Publish infinite-db 0.6.0 and infinite-db-reader 0.2.0 (the reader's
+  public types carry the core's breaking `VersionVector`), then SES pins
+  them, deletes `reoriented` in `lens.rs` (R-11) and reruns
+  `ledger_bench` on Windows.
+* With `durability_window` set, dropping a session flushes the window, so
+  a session per apply gets none of its benefit (measured 877 µs against
+  761 µs without it). Handing the unsynced log to the window instead would
+  let SES's applies share one fsync.
+* The directory fsync for a new WAL remains on Linux. Recycling finished
+  WAL files would make a session per apply exactly one fsync there.
 
 ## Core (infinite-db)
 
