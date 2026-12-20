@@ -151,6 +151,15 @@ fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "shard I/O thread stopped")
 }
 
+/// A shard command that has been sent; [`Pending::wait`] takes its answer.
+pub struct Pending(std::sync::mpsc::Receiver<io::Result<()>>);
+
+impl Pending {
+    pub fn wait(self) -> io::Result<()> {
+        self.0.recv().map_err(|_| broken())?
+    }
+}
+
 pub struct ShardQueue {
     tx: SyncSender<IoCommand>,
     view: Arc<ShardViewHandle>,
@@ -245,6 +254,39 @@ impl ShardQueue {
 
     pub fn compact(&self, policy: crate::catalog::CompactionPolicy) -> io::Result<()> {
         self.call(|done| IoCommand::Compact { policy, done })
+    }
+
+    /// Send a hold without waiting for it. A commit sends one command to
+    /// every shard it touches, then waits for all of them, so the shards'
+    /// I/O threads work at the same time instead of one after another.
+    pub fn start_hold(&self, token: u64, claims: Vec<Claim>) -> io::Result<Pending> {
+        self.start(|done| IoCommand::WriteHold {
+            token,
+            claims,
+            done,
+        })
+    }
+
+    pub fn start_flush(&self, token: u64, sync: bool) -> io::Result<Pending> {
+        self.start(|done| IoCommand::FlushHold { token, sync, done })
+    }
+
+    pub fn start_publish(&self, token: u64) -> io::Result<Pending> {
+        self.start(|done| IoCommand::PublishHold { token, done })
+    }
+
+    pub fn start_maybe_seal(&self) -> io::Result<Pending> {
+        self.start(|done| IoCommand::MaybeSeal { done })
+    }
+
+    fn start(
+        &self,
+        command: impl FnOnce(std::sync::mpsc::Sender<io::Result<()>>) -> IoCommand,
+    ) -> io::Result<Pending> {
+        note_lock(LockSite::ShardQueue);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.tx.send(command(done_tx)).map_err(|_| broken())?;
+        Ok(Pending(done_rx))
     }
 
     fn call(

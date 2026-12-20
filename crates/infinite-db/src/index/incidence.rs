@@ -55,6 +55,33 @@ impl IncidenceIndex {
             .push_back(row);
     }
 
+    /// [`Self::from_claims`] under a reverse-index policy.
+    pub fn from_claims_with(claims: &[Claim], policy: &crate::options::ReverseIndex) -> Self {
+        let mut index = Self::default();
+        let mut ordered: Vec<&Claim> = claims.iter().collect();
+        ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
+        for claim in ordered {
+            index.admit_one_with(claim, policy);
+        }
+        index
+    }
+
+    /// Admit `claim` if its kind is indexed. A claim of a kind that is not
+    /// indexed still records its revision when an earlier revision of the
+    /// same id left rows, so those rows stop being live; otherwise it is
+    /// skipped entirely.
+    pub fn admit_one_with(&mut self, claim: &Claim, policy: &crate::options::ReverseIndex) {
+        if policy.indexes(claim.kind().as_str()) {
+            self.admit_one(claim);
+        } else if self.by_claim.contains_key(&claim.id()) {
+            self.revisions.entry(claim.id()).or_default().push((
+                claim.revision(),
+                claim.session(),
+                claim.tombstone(),
+            ));
+        }
+    }
+
     pub fn admit_one(&mut self, claim: &Claim) {
         self.revisions.entry(claim.id()).or_default().push((
             claim.revision(),

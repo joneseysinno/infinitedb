@@ -48,6 +48,8 @@ BENCH OPTIONS:
   --no-reads          time writes, close and reopen only
   --ids MODE          ids for instances without a GlobalId: hashed (default)
                       or sequential (file-hash prefix + #n, keeps locality)
+  --reverse-index R   all (default) or rooted: node -> claim rows only for
+                      types with a GlobalId, not geometry
   --json PATH         also write the results as JSON
 ";
 
@@ -136,7 +138,26 @@ impl Flags {
             read_threads: self.num("read-threads", 4)?,
             workdir: self.get("workdir").map(PathBuf::from),
             skip_reads: self.has("no-reads"),
+            reverse_index: infinite_db::ReverseIndex::All,
         })
+    }
+
+    /// `--reverse-index all` (default) or `rooted`: reverse rows only for
+    /// the IFC types that have a GlobalId (objects and relationships), not
+    /// for geometry and other resources.
+    fn reverse_index(&self, model: &Model) -> Result<infinite_db::ReverseIndex, String> {
+        match self.get("reverse-index").unwrap_or("all") {
+            "all" => Ok(infinite_db::ReverseIndex::All),
+            "rooted" => Ok(infinite_db::ReverseIndex::only(
+                model
+                    .entities()
+                    .iter()
+                    .filter(|e| e.guid.is_some())
+                    .map(|e| e.kind.clone())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )),
+            other => Err(format!("unknown --reverse-index {other:?} (all | rooted)")),
+        }
     }
 }
 
@@ -233,7 +254,19 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         .map(|s| s.parse().map_err(|_| format!("bad --sessions value {s}")))
         .collect::<Result<_, _>>()?;
     let model = load(path, flags.ids()?)?;
-    println!("ids={:?}", model.id_mode);
+    let base = Options {
+        reverse_index: flags.reverse_index(&model)?,
+        ..base
+    };
+    println!(
+        "ids={:?} reverse_index={}",
+        model.id_mode,
+        match &base.reverse_index {
+            infinite_db::ReverseIndex::All => "all".to_string(),
+            infinite_db::ReverseIndex::Only(k) => format!("only {} kinds", k.len()),
+            infinite_db::ReverseIndex::Except(k) => format!("except {} kinds", k.len()),
+        }
+    );
     println!(
         "options: batch={} shards={} checkpoint={} samples={} read_threads={} cpus={}",
         base.batch,
@@ -322,6 +355,10 @@ fn convert(args: &[String]) -> Result<(), String> {
     let cut = Cut::parse(flags.get("cut").unwrap_or("all"))?;
     let opts = flags.options()?;
     let model = load(path, flags.ids()?)?;
+    let opts = Options {
+        reverse_index: flags.reverse_index(&model)?,
+        ..opts
+    };
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
     let (n, took) = bench::convert_into(&model, &cut, out.as_ref(), &opts)?;
     println!(

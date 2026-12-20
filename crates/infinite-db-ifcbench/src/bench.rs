@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use infinite_db::kind::Polarity;
-use infinite_db::{Claim, InfiniteDb, Kind, NodeId, OpenOptions, ReadView};
+use infinite_db::{Claim, InfiniteDb, Kind, NodeId, OpenOptions, ReadView, ReverseIndex};
 
 use crate::model::{Converter, Cut, Model, SCOPE_RESOURCE, SCOPE_ROOTED, TAG_STEP, TAG_STOREY};
 use crate::stats::{
@@ -24,6 +24,7 @@ pub struct Options {
     pub read_threads: usize,
     pub workdir: Option<PathBuf>,
     pub skip_reads: bool,
+    pub reverse_index: ReverseIndex,
 }
 
 impl Options {
@@ -31,6 +32,7 @@ impl Options {
         OpenOptions {
             shard_count: self.shards.max(1),
             checkpoint_commits: self.checkpoint_commits,
+            reverse_index: self.reverse_index.clone(),
             ..OpenOptions::default()
         }
     }
@@ -273,7 +275,10 @@ fn read_suite(
     });
 
     // 2. Reverse references: who points at x?
-    let with_refs: Vec<&Claim> = claims.iter().filter(|c| c.endpoints().len() > 1).collect();
+    let with_refs: Vec<&Claim> = claims
+        .iter()
+        .filter(|c| c.endpoints().len() > 1 && opts.reverse_index.indexes(c.kind().as_str()))
+        .collect();
     if !with_refs.is_empty() {
         let mut lat = Vec::with_capacity(n);
         let mut misses = 0;

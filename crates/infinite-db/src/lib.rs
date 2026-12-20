@@ -114,7 +114,7 @@ pub use intent::{IntentCheckpoint, IntentOperationKind};
 pub use judgment::{ArbiterId, JudgmentRecord, JudgmentVerdict, RESERVED_ARBITER_ID_THRESHOLD};
 pub use kind::Kind;
 pub use lock_audit::{local_acquisitions, reset_lock_audit, shared_acquisitions};
-pub use options::OpenOptions;
+pub use options::{OpenOptions, ReverseIndex};
 #[allow(deprecated)]
 pub use presence::VoidOr;
 pub use presence::{Presence, SilencePolicy, SilentOr, SilentState, Standing};
