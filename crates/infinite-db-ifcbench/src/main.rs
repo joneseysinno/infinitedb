@@ -49,6 +49,8 @@ BENCH OPTIONS:
   --read-threads N    threads for the parallel read test; default 4
   --workdir DIR       where the temporary databases go (default: system temp)
   --no-reads          time writes, close and reopen only
+  --stream            convert each batch just before writing it, so the
+                      claim list is never held whole while the db fills
   --ids MODE          ids for instances without a GlobalId: hashed (default)
                       or sequential (file-hash prefix + #n, keeps locality)
   --reverse-index R   all (default) or rooted: node -> claim rows only for
@@ -148,6 +150,7 @@ impl Flags {
             read_threads: self.num("read-threads", 4)?,
             workdir: self.get("workdir").map(PathBuf::from),
             skip_reads: self.has("no-reads"),
+            stream: self.has("stream"),
             reverse_index: infinite_db::ReverseIndex::All,
             block_cache: match self.get("block-cache") {
                 Some(v) => Some(parse_bytes(v)?),

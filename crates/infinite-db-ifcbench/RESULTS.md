@@ -323,3 +323,22 @@ Notes:
   about 2 µs per claim, so a miss costs 150 to 200 µs; with 64 KiB pages
   it was 650 µs. Faster claim decode is the next lever for small budgets.
 >>>>>>> origin/main
+
+## Streaming the input (2026-12-20)
+
+`bench --cuts all --no-reads`, 4 vCPU, main after PR 17. Before writing,
+the bench holds the parsed file (0.31 GiB) and the full converted claim
+list (0.68 GiB more). `--stream` converts each batch in its writer just
+before writing it, so the list never exists whole while the database
+fills.
+
+| mode | ingest | peak RSS | DB growth |
+| --- | --- | --- | --- |
+| whole list (default) | 26.2 s | 4.28 GiB | 3.29 GiB |
+| `--stream` | 26.2 s | 3.81 GiB | 3.50 GiB |
+
+The database itself then holds most of the peak, and it grows with every
+claim: indexes and revision rows, not blocks. A 64 MiB block cache only
+takes the default run's peak to 4.09 GiB. Memory that stays flat as the
+file grows needs the indexes on disk (phase 6 of the splittable-shards
+plan).

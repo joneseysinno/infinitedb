@@ -24,6 +24,8 @@ pub struct Options {
     pub read_threads: usize,
     pub workdir: Option<PathBuf>,
     pub skip_reads: bool,
+    /// Convert each batch just before it is written (`--stream`).
+    pub stream: bool,
     pub reverse_index: ReverseIndex,
     /// Decoded sealed-block budget in bytes; `None` keeps every block.
     pub block_cache: Option<u64>,
@@ -89,14 +91,18 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
         return Err(format!("cut {} selects nothing", cut.label()));
     }
     let started = Instant::now();
-    let claims = Converter::new(model).claims(&indices);
+    // Streamed: each writer converts its own chunk just before it writes,
+    // so no full claim list exists while the database fills.
+    let mut claims = if opts.stream {
+        Vec::new()
+    } else {
+        Converter::new(model).claims(&indices)
+    };
     let convert = started.elapsed();
     let source_bytes: u64 = indices
         .iter()
         .map(|&i| model.entities()[i].source_bytes() as u64)
         .sum();
-    let payload_bytes: u64 = claims.iter().map(|c| c.payload().len() as u64).sum();
-    let endpoints: usize = claims.iter().map(|c| c.endpoints().len()).sum();
 
     let dir = match &opts.workdir {
         Some(root) => tempfile::tempdir_in(root),
@@ -111,6 +117,7 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
 
     // ---- writes ----
     let chunks: Vec<&[Claim]> = claims.chunks(opts.batch.max(1)).collect();
+    let index_chunks: Vec<&[usize]> = indices.chunks(opts.batch.max(1)).collect();
     let next = AtomicUsize::new(0);
     let wall = Instant::now();
     let per_thread: Vec<Result<WriterTimes, String>> = std::thread::scope(|scope| {
@@ -118,11 +125,20 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
             .map(|_| {
                 scope.spawn(|| {
                     let session = db.open_session().map_err(|e| format!("{e:?}"))?;
+                    let mut converter = Converter::new(model);
                     let mut asserts = Vec::new();
                     let mut commits = Vec::new();
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(chunk) = chunks.get(k) else { break };
+                        let streamed;
+                        let chunk: &[Claim] = if opts.stream {
+                            let Some(at) = index_chunks.get(k) else { break };
+                            streamed = converter.claims(at);
+                            &streamed
+                        } else {
+                            let Some(chunk) = chunks.get(k) else { break };
+                            chunk
+                        };
                         let t = Instant::now();
                         for claim in chunk.iter() {
                             db.assert_claim(&session, claim.clone())
@@ -155,6 +171,12 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
         .map_err(|e| format!("wait_indexes: {e:?}"))?;
     let index_catch_up = t.elapsed();
     let (rss_after, peak_rss) = rss();
+    if opts.stream {
+        // Reads and verification need the list; build it after measuring.
+        claims = Converter::new(model).claims(&indices);
+    }
+    let payload_bytes: u64 = claims.iter().map(|c| c.payload().len() as u64).sum();
+    let endpoints: usize = claims.iter().map(|c| c.endpoints().len()).sum();
 
     // ---- reads ----
     let mut reads = Vec::new();
