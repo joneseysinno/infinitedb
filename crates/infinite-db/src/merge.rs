@@ -160,7 +160,14 @@ fn combine(
         donor.scope(),
         Kind::new(donor.kind().as_str()),
     )
-    .with_session(donor.session())
+    // The merged claim carries the winning side's revision, so its writer
+    // is that revision's session (CF4). Only a legacy global-stream
+    // revision carries no session of its own and keeps the donor's.
+    .with_session(if revision.is_global_legacy() {
+        donor.session()
+    } else {
+        crate::hlc::SessionId(revision.session())
+    })
     .with_directionality(donor.directionality())
     .with_endpoints(donor.endpoints().to_vec())
     .with_tombstone(donor.tombstone())

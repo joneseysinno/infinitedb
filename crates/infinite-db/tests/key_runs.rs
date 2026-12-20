@@ -1,4 +1,4 @@
-//! D-050-59: the tag index and scope sets past a memory budget go to sorted
+//! D-050-60: the tag index and scope sets past a memory budget go to sorted
 //! run files. Reads answer the same as with everything in memory: live, at
 //! a cut, across tag rewrites, scope moves and tombstones, after a plan
 //! change, a live split and a reopen.

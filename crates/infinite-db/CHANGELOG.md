@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The tag index and scope sets spill to sorted run files too (D-050-59).
+The tag index and scope sets spill to sorted run files too (D-050-60).
 Past their share of `index_memory_bytes` (half of it, split across the
 shards), each shard writes its tag and scope entries to sorted runs and
 checks each run entry against the id's latest revision on read, so the
@@ -11,6 +11,23 @@ answers stay the same. On HITOS a 128 MiB index budget took peak RSS from
 
 - `IndexRuns` gains `key_runs` and `key_entries`.
 - `ShardView::live_in`, `ids_in` and the new `tag_ids` return owned `Vec<NodeId>`.
+
+Claim format guards (D-050-59), phase 0 of the claim format audit. The
+bytes the encoder writes do not change.
+
+- `merge_claims` refuses a different claim under a stored `(id, revision)`
+  with `EngineError::TwinRevision` and skips one stored byte for byte. Two
+  different claims under one key could be stored before, and one was lost
+  on reopen.
+- Session ids and per-session sequences end instead of wrapping:
+  `EngineError::IdSpaceExhausted`, `ClockSkewError::SequenceExhausted`.
+- Strict decoding: `ClaimCodecError::BadFlag`, `NonCanonical`,
+  `BadProvenanceFlags`.
+- New validation: `SessionMismatch`, `TooLarge` (payload 1 GiB, labels
+  64 KiB), `LabelNotNormalized` (kinds and roles must be NFC, no outer
+  whitespace). `validate::check_envelope` also runs on imports.
+- Golden corpus `tests/fixtures/claims_golden.txt`.
+- New dependency: `unicode-normalization`.
 
 Incidence rows past a memory budget go to sorted run files (D-050-58).
 `OpenOptions::index_memory_bytes` (default: an eighth of `memory_budget`,

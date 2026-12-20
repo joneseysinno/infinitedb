@@ -1290,7 +1290,43 @@ peak RSS 3.78 to 2.93 GiB with a 64 MiB budget. Ingest got slightly
 faster, and `incident` p50 went from 5 to 11 µs. See the ifcbench RESULTS
 section "Incidence runs".
 
-### D-050-59 — The tag index and scope sets spill to sorted runs too
+### D-050-59 — Claim format guards: one claim per key, no wrapping, one spelling
+
+Phase 0 of the claim format audit (Dec 2026, findings CF1, CF2, CF4, CF6,
+CF7, CF12). None of it changes the bytes the encoder writes; the golden
+corpus in `tests/fixtures/claims_golden.txt` pins them.
+
+1. **A key names one claim forever (CF1).** Before this, `merge_claims` could
+   store two different claims under one `(id, revision)`; reopen without a
+   seal then kept one and dropped the other. `merge_claims` now refuses a
+   different claim under a stored key, or two under one key in a batch, with
+   `EngineError::TwinRevision`, and writes nothing. A claim stored byte for
+   byte already is skipped, so a re-sent import is a no-op. Imports serialize
+   on an import gate for the check.
+2. **Writer counters end instead of wrapping (CF2).** The session cursor stops
+   at `u32::MAX - 1`; one more mint is `EngineError::IdSpaceExhausted`. A
+   session that has issued `u32::MAX` sequences refuses the next stamp with
+   `ClockSkewError::SequenceExhausted`. Wider writer ids are the v3 envelope's
+   job.
+3. **One spelling per claim (CF4).** Flag bytes must be 0 or 1
+   (`ClaimCodecError::BadFlag`, also the `valid_to` flag that used to report
+   `Truncated`), unknown provenance flags are refused, and a version 2 claim
+   whose extension is all defaults is `NonCanonical`. The encoder never wrote
+   any of these. Validation ties `session` to the revision's session
+   (`ValidateError::SessionMismatch`) unless the revision is a legacy
+   global-stream one, and three-way merge takes the winning revision's
+   session.
+4. **Lengths fit the format (CF6).** `validate::check_envelope` caps the
+   payload at 1 GiB, kinds and roles at 64 KiB, reasons at 1 MiB, and
+   endpoints and input pins at 2^20 (`ValidateError::TooLarge`). It runs in
+   `validate_claim` and in `merge_claims`. The encoder no longer casts a
+   length to `u32`; a field past `u32::MAX` panics instead of writing a
+   wrong length.
+5. **Labels compare as typed (CF7).** A kind or role must be Unicode NFC
+   with no leading or trailing whitespace (`ValidateError::LabelNotNormalized`).
+   Imports are not re-checked, so older data still merges.
+
+### D-050-60 — The tag index and scope sets spill to sorted runs too
 
 Phase 6, fourth slice. Each shard view holds its tag index
 (`(scope, tag, value) → live ids`) and scope sets (live ids, and every id

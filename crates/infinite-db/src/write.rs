@@ -5,7 +5,7 @@
 //! and to no other shard. Nothing on this path takes a lock shared with writers
 //! of unrelated ids.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -95,6 +95,9 @@ pub struct Database {
     /// Seal and compact share it; an online split takes it exclusive, so
     /// neither runs on a shard the split is retiring (D-050-53).
     split_gate: RwLock<()>,
+    /// `merge_claims` holds it from the twin check through publish, so two
+    /// imports cannot both admit a different claim under one key (CF1).
+    import_gate: Mutex<()>,
     /// The threads every shard's I/O runs on (D-050-55).
     io_pool: Arc<crate::write_queue::IoPool>,
     /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
@@ -191,7 +194,7 @@ impl Database {
             n => n,
         };
         // Index rows past the memory budget go to sorted runs: half of it
-        // for incidence (D-050-58), half for tags and scopes (D-050-59).
+        // for incidence (D-050-58), half for tags and scopes (D-050-60).
         let (spill, key_spill) = crate::index::spill_for(
             &recovered.root,
             recovered
@@ -263,6 +266,7 @@ impl Database {
             replication: recovered.options.replication,
             commit_gate: Arc::new(RwLock::new(())),
             split_gate: RwLock::new(()),
+            import_gate: Mutex::new(()),
             io_pool,
             memory_budget: recovered.options.memory_budget,
             index_plan: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -583,11 +587,21 @@ impl Database {
     ///
     /// Each call checkpoints once, so pass a large batch rather than calling
     /// it per claim. An empty batch does nothing.
+    ///
+    /// `(id, revision)` names one claim forever (CF1). A claim whose key is
+    /// already stored with the same bytes is skipped, so a re-sent import is
+    /// a no-op. A different claim under a stored key, or two different
+    /// claims under one key in the batch, is `EngineError::TwinRevision` and
+    /// nothing is written.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
         if claims.is_empty() {
             return Ok(());
         }
-        let admitted = claims;
+        let _import = self.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let admitted = self.without_twins(claims)?;
+        if admitted.is_empty() {
+            return Ok(());
+        }
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
         let mut spans: BTreeMap<SessionId, (RevisionId, RevisionId)> = BTreeMap::new();
@@ -609,6 +623,52 @@ impl Database {
             self.checkpoint()?;
         }
         self.after_commit()
+    }
+
+    /// Drop claims already stored byte for byte; refuse a twin (CF1).
+    fn without_twins(&self, claims: Vec<Claim>) -> Result<Vec<Claim>, EngineError> {
+        let mut batch: HashMap<(NodeId, RevisionId), Claim> = HashMap::new();
+        let mut out = Vec::with_capacity(claims.len());
+        for claim in &claims {
+            crate::validate::check_envelope(claim)?;
+        }
+        for claim in claims {
+            let key = claim.residence_key();
+            if let Some(earlier) = batch.get(&key) {
+                if *earlier != claim {
+                    return Err(EngineError::TwinRevision {
+                        id: key.0,
+                        revision: key.1,
+                    });
+                }
+                continue;
+            }
+            batch.insert(key, claim.clone());
+            out.push(claim);
+        }
+        let mut by_id: BTreeMap<NodeId, Vec<RevisionId>> = BTreeMap::new();
+        for claim in &out {
+            by_id.entry(claim.id()).or_default().push(claim.revision());
+        }
+        let mut known: std::collections::HashSet<(NodeId, RevisionId)> =
+            std::collections::HashSet::new();
+        for id in by_id.keys() {
+            for stored in self.claims_for(*id) {
+                let key = stored.residence_key();
+                let Some(incoming) = batch.get(&key) else {
+                    continue;
+                };
+                if *incoming != stored {
+                    return Err(EngineError::TwinRevision {
+                        id: key.0,
+                        revision: key.1,
+                    });
+                }
+                known.insert(key);
+            }
+        }
+        out.retain(|claim| !known.contains(&claim.residence_key()));
+        Ok(out)
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {

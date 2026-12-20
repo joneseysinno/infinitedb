@@ -418,7 +418,7 @@ pub struct ShardView {
     /// Ids written while this view's filters lag the database's, so a
     /// reindex built off the shard thread can catch up on them (D-050-57).
     touched: Arc<ImblVector<NodeId>>,
-    /// Older tag and scope entries, spilled to sorted runs (D-050-59). The
+    /// Older tag and scope entries, spilled to sorted runs (D-050-60). The
     /// maps above hold only what was added since the last spill.
     key_runs: KeyRuns,
     /// Entries added to the maps since the last spill.
@@ -542,7 +542,7 @@ impl ShardView {
         ids
     }
 
-    /// Key runs and the entries in them (D-050-59).
+    /// Key runs and the entries in them (D-050-60).
     pub(crate) fn key_run_stats(&self) -> (usize, u64) {
         (
             self.key_runs.len(),
@@ -588,7 +588,7 @@ impl IndexFilters {
 
 /// What every shard of a database reads to build its maps: the filters, so
 /// a plan change reaches all of them at once, and where the tag index and
-/// scope sets spill to runs, if they do (D-050-59).
+/// scope sets spill to runs, if they do (D-050-60).
 #[derive(Debug)]
 pub struct ViewConfig {
     filters: ArcSwap<IndexFilters>,
@@ -1008,7 +1008,7 @@ struct DerivedMaps {
     live_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
     ids_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
     revisions: ImblMap<NodeId, RevisionList>,
-    /// Entries already spilled, and where more go (D-050-59).
+    /// Entries already spilled, and where more go (D-050-60).
     runs: KeyRuns,
     entries: usize,
     spill: Option<Arc<KeySpill>>,

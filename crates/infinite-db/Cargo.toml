@@ -30,6 +30,7 @@ getrandom = "0.3"
 imbl = "6"
 infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.6.0" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 # The integration tests drive the fault-injection hooks.

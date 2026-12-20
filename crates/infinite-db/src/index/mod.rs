@@ -399,7 +399,7 @@ const ROW_MEMORY: u64 = 400;
 
 /// Memory one tag or scope set entry costs in a shard view's maps: the id
 /// in an imbl set and its share of the map nodes. Measured on HITOS: 0.66
-/// GiB for about 4.4M entries (D-050-59).
+/// GiB for about 4.4M entries (D-050-60).
 const ENTRY_MEMORY: u64 = 160;
 
 /// Where incidence rows and tag and scope entries spill, if they do.
@@ -407,7 +407,7 @@ pub(crate) type Spills = (Option<Arc<runs::Spill>>, Option<Arc<runs::KeySpill>>)
 
 /// The spill targets for a database at `root`, given the bytes its index
 /// rows may hold: half for incidence rows across `partitions` (D-050-58),
-/// half for the tag index and scope sets across `shards` (D-050-59).
+/// half for the tag index and scope sets across `shards` (D-050-60).
 /// `None` keeps everything in memory.
 pub(crate) fn spill_for(
     root: &std::path::Path,
@@ -434,7 +434,7 @@ pub(crate) fn spill_for(
     Ok((Some(spill), Some(keys)))
 }
 
-/// Index rows held in sorted run files on disk (D-050-58, D-050-59).
+/// Index rows held in sorted run files on disk (D-050-58, D-050-60).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexRuns {
     /// Run files, across every partition.
@@ -443,7 +443,7 @@ pub struct IndexRuns {
     pub rows: u64,
     /// Spills that failed to write; their rows stayed in memory.
     pub failed_spills: u64,
-    /// Tag index and scope set run files, across every shard (D-050-59).
+    /// Tag index and scope set run files, across every shard (D-050-60).
     pub key_runs: usize,
     /// Entries in them.
     pub key_entries: u64,

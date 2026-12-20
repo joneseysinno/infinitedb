@@ -424,7 +424,7 @@ Spilling frees about 430 bytes per row. The p99 (22 ms, on hubs with
 thousands of rows) is the same either way. What remains in memory is
 mostly the claim revision lists, the tag and scope indexes, and the feed.
 
-## Tag and scope runs (2026-12-20, D-050-59)
+## Tag and scope runs (2026-12-20, D-050-60)
 
 `--index-memory` now covers the tag index and scope sets too: half for
 incidence rows, half for tag and scope entries. Full HITOS, nothing declared

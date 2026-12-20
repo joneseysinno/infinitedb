@@ -459,7 +459,7 @@ impl Runs {
 }
 
 // ---------------------------------------------------------------------------
-// Key runs: the shard views' tag index and scope sets (D-050-59).
+// Key runs: the shard views' tag index and scope sets (D-050-60).
 // ---------------------------------------------------------------------------
 
 /// Bytes of an entry's key: a family byte, then the scope, tag and value,
