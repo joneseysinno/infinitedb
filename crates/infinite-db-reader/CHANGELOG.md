@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Graph walks are iterative: `dfs`, strongly connected components, union
+  find, place depths, and cycle finding no longer overflow the stack on
+  deep chains (audit M1). A 200k-deep place chain builds and answers depths.
+- `EndScopeSource` admits a link whose endpoint is another admitted link,
+  whatever the two ids' order (audit M10).
+
 - `FeedSource::bootstrap`, and any `apply_chunk` that changes more than 1/16
   of the visible claims, rebuild `claims` from the join in one pass. A
   bootstrap was O(n²): 80k claims took 16 s and now take 0.14 s (audit H6).
