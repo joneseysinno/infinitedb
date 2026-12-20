@@ -1289,3 +1289,39 @@ Measured on HITOS (1.1M claims, 2.2M rows, 4 writers, nothing declared):
 peak RSS 3.78 to 2.93 GiB with a 64 MiB budget. Ingest got slightly
 faster, and `incident` p50 went from 5 to 11 µs. See the ifcbench RESULTS
 section "Incidence runs".
+
+### D-050-59 — The tag index and scope sets spill to sorted runs too
+
+Phase 6, fourth slice. Each shard view holds its tag index
+(`(scope, tag, value) → live ids`) and scope sets (live ids, and every id
+ever written, per scope) in memory until they pass an entry budget. Then it
+writes their entries, sorted by `(family, scope, tag, value, id)`, to an
+immutable key run under `index_runs/` and empties the maps. A view keeps
+its runs, oldest first, and a sparse fence of their keys.
+
+- **An entry is a candidate, not a fact.** It was true when written. A read
+  takes the ids in memory, adds each run's ids under the key, and keeps a
+  run entry only if it still holds for the id's latest revision row: live,
+  in that scope, and (for a tag) with that tag value. The revision rows stay
+  in memory (they are the core's thin latest map), so the check is a map
+  lookup. Ever-written entries never go stale. Duplicates are dropped. So
+  the answers are the same as with everything in memory.
+- **Merges drop stale entries.** After a spill, the newest two runs merge
+  while the older one is at most twice the size of the newer, keeping only
+  entries that still hold. An entry dropped this way can only become true
+  again through a new revision, and that adds it to memory.
+- **Everywhere maps are built.** Open (`publish_full`), a plan change
+  (`PreparedIndex`, D-050-57) and each commit's publish all spill as they
+  pass the budget, so a rebuild never holds every entry either. A seal and a
+  live split carry the runs along with the maps.
+- **Budget.** `OpenOptions::index_memory_bytes` now splits in half: one half
+  for incidence rows (D-050-58), one for tag and scope entries, divided
+  across the shards at about 160 bytes an entry. The default stays an eighth
+  of `memory_budget`, and everything stays in memory when neither is set.
+- **Crash safety** is the same as for incidence runs: scratch, rebuilt at
+  open, never fsynced. A failed spill keeps its entries in memory.
+
+Measured on HITOS (1.1M claims, nothing declared, 4 writers) with a 128 MiB
+index budget: peak RSS 3.80 to 2.27 GiB, and ingest 20.1 to 18.1 s.
+`find_by_tag` p50 went from 5 to 18 µs, and a whole-scope `live_ids` from
+0.37 to 0.74 s. See the ifcbench RESULTS section "Tag and scope runs".

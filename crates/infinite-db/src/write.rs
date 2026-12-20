@@ -186,9 +186,25 @@ impl Database {
         let io_pool = crate::write_queue::IoPool::start(io_threads)?;
         // Shards load under the tag filter the last open settled on, so an
         // unchanged plan builds the tag index once (D-050-56).
+        let partitions = match recovered.options.index_partitions {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
+        // Index rows past the memory budget go to sorted runs: half of it
+        // for incidence (D-050-58), half for tags and scopes (D-050-59).
+        let (spill, key_spill) = crate::index::spill_for(
+            &recovered.root,
+            recovered
+                .options
+                .index_memory_bytes
+                .or(recovered.options.memory_budget.map(|b| b / 8)),
+            partitions,
+            recovered.tails.len(),
+        )?;
         let view_filters: crate::shard_view::ViewFilters =
-            Arc::new(arc_swap::ArcSwap::from_pointee(
+            Arc::new(crate::shard_view::ViewConfig::new(
                 crate::index_recipe::read_cached_filters(&recovered.root),
+                key_spill,
             ));
         let mut shards = Vec::with_capacity(recovered.tails.len());
         for (index, tail) in recovered.tails.into_iter().enumerate() {
@@ -209,18 +225,6 @@ impl Database {
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open(&recovered.root)?;
         let floor = crate::index::read_floor(&recovered.root);
-        let partitions = match recovered.options.index_partitions {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
-        };
-        let spill = crate::index::spill_for(
-            &recovered.root,
-            recovered
-                .options
-                .index_memory_bytes
-                .or(recovered.options.memory_budget.map(|b| b / 8)),
-            partitions,
-        )?;
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),
@@ -1580,7 +1584,7 @@ impl Database {
                 for shard in &layout.shards {
                     let loaded = shard.view();
                     let set = loaded.ids_in(scope);
-                    for id in set {
+                    for id in &set {
                         let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
                             cut.admits_revision(session, revision)
                         }) else {
@@ -1617,7 +1621,7 @@ impl Database {
                 for shard in &layout.shards {
                     let loaded = shard.view();
                     let set = loaded.ids_in(scope);
-                    for id in set {
+                    for id in &set {
                         let Some(meta) = latest_admitted_meta(&loaded, *id, |session, revision| {
                             cut.admits_revision(session, revision)
                         }) else {
@@ -1672,7 +1676,7 @@ impl Database {
             let loaded = shard.view();
             let set = loaded.ids_in(scope);
             let mut keys = Vec::new();
-            for id in set {
+            for id in &set {
                 let Some(meta) = latest_admitted_meta(&loaded, *id, &admit) else {
                     continue;
                 };
@@ -2002,7 +2006,7 @@ impl LiveView {
         let mut ids = Vec::new();
         for loaded in &self.shards {
             let set = loaded.live_in(scope);
-            for id in set {
+            for id in &set {
                 if kind.is_none_or(|wanted| {
                     loaded
                         .latest_meta(*id)
@@ -2031,7 +2035,7 @@ impl LiveView {
             if !loaded.filters.tags.contains(&tag) {
                 // No declared index has rows for this tag: the revision
                 // rows carry each id's tags, so scan them (D-050-56).
-                for id in loaded.live_in(scope) {
+                for id in &loaded.live_in(scope) {
                     let Some(meta) = loaded.latest_meta(*id) else {
                         continue;
                     };
@@ -2048,10 +2052,7 @@ impl LiveView {
                 }
                 continue;
             }
-            let Some(set) = loaded.tags.get(&key) else {
-                continue;
-            };
-            for id in set {
+            for id in &loaded.tag_ids(&key) {
                 if kind.is_none_or(|wanted| {
                     loaded
                         .latest_meta(*id)
@@ -2072,6 +2073,7 @@ impl LiveView {
         for loaded in &self.shards {
             let keys: Vec<(NodeId, RevisionId)> = loaded
                 .live_in(scope)
+                .iter()
                 .filter_map(|id| {
                     let meta = loaded.latest_meta(*id)?;
                     (!meta.tombstone).then_some((*id, meta.revision))
@@ -2320,7 +2322,10 @@ impl PlanWorker {
                     .iter()
                     .map(|view| {
                         let filters = Arc::clone(&filters);
-                        scope.spawn(move || crate::shard_view::PreparedIndex::build(view, filters))
+                        let spill = self.view_filters.spill();
+                        scope.spawn(move || {
+                            crate::shard_view::PreparedIndex::build(view, filters, spill)
+                        })
                     })
                     .collect();
                 builds

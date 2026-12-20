@@ -423,3 +423,26 @@ The `disk` column now includes the runs, about 140 MiB (67 bytes a row).
 Spilling frees about 430 bytes per row. The p99 (22 ms, on hubs with
 thousands of rows) is the same either way. What remains in memory is
 mostly the claim revision lists, the tag and scope indexes, and the feed.
+
+## Tag and scope runs (2026-12-20, D-050-59)
+
+`--index-memory` now covers the tag index and scope sets too: half for
+incidence rows, half for tag and scope entries. Full HITOS, nothing declared
+(every tag, scope and kind indexed), 4 sessions, `--stream`, 4 vCPU:
+
+| `--index-memory` | ingest | commit p50 | peak RSS | runs at the end |
+| --- | --- | --- | --- | --- |
+| unset (all in memory) | 20.1 s | 49.9 ms | 3.80 GiB | none |
+| 128m | 18.1 s | 38.1 ms | 2.27 GiB | incidence 8 files, 2.15M rows; tags and scopes 16 files, 2.95M entries |
+
+Reads, 2,000 samples each:
+
+| | unset | 128m |
+| --- | --- | --- |
+| `fetch_latest` p50 | 4.4 µs | 5.0 µs |
+| `incident` Head p50 | 4.8 µs | 7.7 µs |
+| `find_by_tag` #n p50 | 4.9 µs | 18.4 µs |
+| `live_ids` of a whole scope (with a kind filter) | 0.37 s | 0.74 s |
+
+The runs take about 330 MiB on disk while the database is open. They are
+deleted at close and rebuilt at open.
