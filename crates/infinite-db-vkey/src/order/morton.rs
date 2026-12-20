@@ -16,8 +16,8 @@ pub fn rank(key: &VectorKey) -> u128 {
     let dims = key.lanes.len().min(4);
     let mut out = 0u128;
     for bit in 0..bits {
-        for dim in 0..dims {
-            if key.lanes[dim].bit(bit as u16) {
+        for (dim, lane) in key.lanes.iter().take(dims).enumerate() {
+            if lane.bit(bit as u16) {
                 let pos = bit * dims + dim;
                 if pos < 128 {
                     out |= 1u128 << pos;
