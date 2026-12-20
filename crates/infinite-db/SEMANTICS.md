@@ -845,3 +845,34 @@ sealed cut sees them and a newer one does not.
 The policy is not stored. Reopening under another policy rebuilds the
 index under the new one. Changing it is a read-side decision, never a
 migration.
+
+### D-050-49 — Small commits pay for what they touch
+
+A stream of one-claim commits from several sessions is a first-class way
+to write. Three costs that did not depend on the commit's size now do.
+
+**One round trip for one shard.** An intent whose claims all route to one
+shard is held, flushed, published and seal-checked by one command to that
+shard's I/O thread, instead of four. One shard's publish is one view swap,
+so it needs no publish gate (D-050-21 already exempted it). A failed flush
+publishes nothing; a seal that fails after the publish is reported through
+`checkpoint_health`, as before.
+
+**Queued commit records.** In embedded mode `commits.bin` is unsynced and
+recovery rebuilds it from the WALs (D-050-23), so a commit no longer waits
+for its record to be written. Records reach the log's worker in send
+order, so a later `cut_for_revision`, `sync` or checkpoint sees them. A
+failed queued append is picked up by the next checkpoint, which rebuilds
+the log from the WALs, the same path a failed synchronous append took.
+
+**Paced checkpoints.** A checkpoint fsyncs every shard and every live WAL
+and holds the commit gate, so its cost grows with shards and sessions,
+not with the commits it covers. A fixed count of 64 one-claim commits from
+8 sessions spent most of the time checkpointing: 1.7k commits/s. With
+`OpenOptions::checkpoint_overhead` (default `Some(0.05)`), a
+count-triggered checkpoint waits until the time since the last one is at
+least 20 times that one's measured cost, and still runs at 64 times the
+count, which bounds WAL replay. The same probe then runs 11.6k commits/s.
+`None` restores the count alone. Checkpoints on seal, compact, close and
+drop are not paced.
+

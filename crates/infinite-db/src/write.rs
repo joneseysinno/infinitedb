@@ -66,6 +66,12 @@ pub struct Database {
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
     checkpoint_commits: u64,
+    /// Adaptive checkpoint pacing (D-050-49): how long the last checkpoint
+    /// took, and when it ended, in nanoseconds since `opened`.
+    checkpoint_pacing: Option<f64>,
+    opened: std::time::Instant,
+    last_checkpoint_cost_ns: AtomicU64,
+    last_checkpoint_end_ns: AtomicU64,
     capacity_bytes: Option<u64>,
     replication: ReplicationGatePolicy,
     /// Embedded commits hold this shared from WAL append through publish and
@@ -151,6 +157,10 @@ impl Database {
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
             checkpoint_commits: recovered.options.checkpoint_commits,
+            checkpoint_pacing: recovered.options.checkpoint_overhead,
+            opened: std::time::Instant::now(),
+            last_checkpoint_cost_ns: AtomicU64::new(0),
+            last_checkpoint_end_ns: AtomicU64::new(0),
             capacity_bytes: recovered.options.capacity_bytes,
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
@@ -631,16 +641,48 @@ impl Database {
 
     fn maybe_checkpoint(&self) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits {
+        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits && self.checkpoint_due(n) {
             if let Err(err) = self.checkpoint() {
                 self.note_checkpoint_error(err);
             }
         }
     }
 
+    /// Whether a count-triggered checkpoint should run now (D-050-49).
+    ///
+    /// A checkpoint fsyncs every shard and every live WAL and holds the
+    /// commit gate, so its cost grows with shards and sessions, not with
+    /// the commits it covers. A fixed count of small commits can then spend
+    /// most of the time checkpointing. With pacing on, a checkpoint waits
+    /// until the time since the last one is at least its measured cost
+    /// divided by the overhead share. A ceiling of 64 times the count still
+    /// bounds how much WAL recovery may replay.
+    fn checkpoint_due(&self, since: u64) -> bool {
+        let Some(share) = self.checkpoint_pacing else {
+            return true;
+        };
+        if since >= self.checkpoint_commits.saturating_mul(64) {
+            return true;
+        }
+        let cost = self.last_checkpoint_cost_ns.load(Ordering::Relaxed) as f64;
+        let end = self.last_checkpoint_end_ns.load(Ordering::Relaxed);
+        let now = self.opened.elapsed().as_nanos() as u64;
+        (now.saturating_sub(end) as f64) * share >= cost
+    }
+
     /// Fsync shards and `commits.bin`, persist retirement markers, then
     /// truncate live WALs and delete idle finished logs.
     pub fn checkpoint(&self) -> Result<(), EngineError> {
+        let started = self.opened.elapsed().as_nanos() as u64;
+        let result = self.checkpoint_inner();
+        let ended = self.opened.elapsed().as_nanos() as u64;
+        self.last_checkpoint_cost_ns
+            .store(ended.saturating_sub(started), Ordering::Relaxed);
+        self.last_checkpoint_end_ns.store(ended, Ordering::Relaxed);
+        result
+    }
+
+    fn checkpoint_inner(&self) -> Result<(), EngineError> {
         if !self.embedded() {
             return Ok(());
         }
@@ -660,6 +702,13 @@ impl Database {
             let (len, next_block) = shard.sync()?;
             shards.push((index as u16, len));
             blocks.push((index as u16, next_block));
+        }
+        // `sync` is queued behind every append sent before the gate, so
+        // the failure flag is settled once it returns.
+        self.commits.sync()?;
+        if self.commits.take_queued_failure() {
+            self.note_checkpoint_error("a queued commits.bin append failed");
+            self.rewrite_commits.store(true, Ordering::SeqCst);
         }
         if self.rewrite_commits.load(Ordering::SeqCst) {
             self.rebuild_commits_from_wals()?;
@@ -815,6 +864,18 @@ impl Database {
                 .push(claim.clone());
         }
         let token = self.next_hold.fetch_add(1, Ordering::Relaxed);
+        if by_shard.len() == 1 && !self.fail_shard_hold.load(Ordering::SeqCst) {
+            // Independent claims in one shard: one round trip to its I/O
+            // thread instead of four, and no publish gate (D-050-49).
+            let (index, batch) = by_shard.into_iter().next().expect("one shard");
+            let result = self.shards[index].commit_one(token, batch, !self.embedded())?;
+            result.published?;
+            if let Some(err) = result.seal_error {
+                self.note_checkpoint_error(err);
+            }
+            self.note_indexed(claims)?;
+            return Ok(());
+        }
         // Each phase goes to every shard at once, and the next phase starts
         // only when every shard has answered, so the shards' I/O threads
         // work in parallel and the phases keep their order.
@@ -914,15 +975,21 @@ impl Database {
         last: RevisionId,
     ) -> Result<(), EngineError> {
         let vector = self.watermarks.capture_version_vector();
-        self.commits.append_sync(
-            CommitRecord {
-                session,
-                first,
-                last,
-                vector,
-            },
-            !self.embedded(),
-        )?;
+        let record = CommitRecord {
+            session,
+            first,
+            last,
+            vector,
+        };
+        if self.embedded() {
+            // The WAL is the durability boundary and recovery rebuilds a
+            // lagging commits.bin, so an embedded commit does not wait for
+            // the unsynced append (D-050-49). A failure is picked up at the
+            // next checkpoint, as a failed synchronous append was.
+            self.commits.append_queued(record)?;
+        } else {
+            self.commits.append_sync(record, true)?;
+        }
         Ok(())
     }
 
