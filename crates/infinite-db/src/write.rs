@@ -95,6 +95,10 @@ pub struct Database {
     /// Seal and compact share it; an online split takes it exclusive, so
     /// neither runs on a shard the split is retiring (D-050-53).
     split_gate: RwLock<()>,
+    /// The threads every shard's I/O runs on (D-050-55).
+    io_pool: Arc<crate::write_queue::IoPool>,
+    /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
+    pub(crate) memory_budget: Option<u64>,
     /// A commit that spans shards publishes its shard views while holding
     /// this exclusive; [`Database::live_view`] loads every shard view while
     /// holding it shared. A reader of more than one shard then sees all of
@@ -131,7 +135,10 @@ impl Database {
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
         let recovered = open::recover(path.as_ref(), options)?;
         let block_cache = Arc::new(crate::block_cache::BlockCache::new(
-            recovered.options.block_cache_bytes,
+            recovered
+                .options
+                .block_cache_bytes
+                .or(recovered.options.memory_budget.map(|b| b / 2)),
         ));
         let window = match recovered.options.durability_window {
             Some(window)
@@ -149,9 +156,20 @@ impl Database {
                 None
             }
         };
+        // Zero means one thread per CPU, but never fewer than the shards the
+        // database opened with, so a default open runs no slower than one
+        // thread per shard did. Splits later add shards, not threads.
+        let io_threads = match recovered.options.io_threads {
+            0 => std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .max(recovered.tails.len()),
+            n => n,
+        };
+        let io_pool = crate::write_queue::IoPool::start(io_threads)?;
         let mut shards = Vec::with_capacity(recovered.tails.len());
         for (index, tail) in recovered.tails.into_iter().enumerate() {
-            shards.push(ShardQueue::spawn_with(
+            shards.push(ShardQueue::spawn_in(
+                &io_pool,
                 &recovered.root,
                 usize::from(recovered.router.shard_id(index)),
                 tail,
@@ -208,6 +226,8 @@ impl Database {
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
             split_gate: RwLock::new(()),
+            io_pool,
+            memory_budget: recovered.options.memory_budget,
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
@@ -392,7 +412,8 @@ impl Database {
         // The children load the copied blocks now, still outside the pause.
         let mut children = Vec::with_capacity(2);
         for child in [low, high] {
-            children.push(ShardQueue::spawn_with(
+            children.push(ShardQueue::spawn_in(
+                &self.io_pool,
                 &self.root,
                 usize::from(child),
                 Vec::new(),

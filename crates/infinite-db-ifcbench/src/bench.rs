@@ -26,6 +26,14 @@ pub struct Options {
     pub skip_reads: bool,
     /// Convert each batch just before it is written (`--stream`).
     pub stream: bool,
+    /// Load through `Database::ingest` (`--ingest`).
+    pub ingest: bool,
+    /// `IngestOptions::target_commit` in ms (`--ingest-target`).
+    pub ingest_target_ms: u64,
+    /// `OpenOptions::memory_budget` (`--memory-budget`).
+    pub memory_budget: Option<u64>,
+    /// Shard I/O threads; 0 = the engine's default.
+    pub io_threads: usize,
     pub reverse_index: ReverseIndex,
     /// Decoded sealed-block budget in bytes; `None` keeps every block.
     pub block_cache: Option<u64>,
@@ -44,6 +52,8 @@ impl Options {
             block_cache_bytes: self.block_cache,
             index_partitions: self.index_partitions,
             durability_window: self.durability_window_ms.map(Duration::from_millis),
+            io_threads: self.io_threads,
+            memory_budget: self.memory_budget,
             ..OpenOptions::default()
         }
     }
@@ -120,41 +130,67 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
     let index_chunks: Vec<&[usize]> = indices.chunks(opts.batch.max(1)).collect();
     let next = AtomicUsize::new(0);
     let wall = Instant::now();
-    let per_thread: Vec<Result<WriterTimes, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..opts.sessions.max(1))
-            .map(|_| {
-                scope.spawn(|| {
-                    let session = db.open_session().map_err(|e| format!("{e:?}"))?;
-                    let mut converter = Converter::new(model);
-                    let mut asserts = Vec::new();
-                    let mut commits = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        let streamed;
-                        let chunk: &[Claim] = if opts.stream {
-                            let Some(at) = index_chunks.get(k) else { break };
-                            streamed = converter.claims(at);
-                            &streamed
-                        } else {
-                            let Some(chunk) = chunks.get(k) else { break };
-                            chunk
-                        };
-                        let t = Instant::now();
-                        for claim in chunk.iter() {
-                            db.assert_claim(&session, claim.clone())
-                                .map_err(|e| format!("assert: {e:?}"))?;
+    let per_thread: Vec<Result<WriterTimes, String>> = if opts.ingest {
+        // One producer converts batch by batch; the engine sizes the commits.
+        let mut converter = Converter::new(model);
+        let stream = index_chunks.iter().flat_map(|at| converter.claims(at));
+        let report = db
+            .inner()
+            .ingest(
+                stream,
+                infinite_db::IngestOptions {
+                    lanes: opts.sessions.max(1),
+                    target_commit: Duration::from_millis(opts.ingest_target_ms),
+                    ..infinite_db::IngestOptions::default()
+                },
+            )
+            .map_err(|e| format!("ingest: {e:?}"))?;
+        println!(
+            "  ingest: {} claims, {} commits, {} lanes, final batch {}, peak in flight {:.1} MiB",
+            report.claims,
+            report.commits,
+            report.lanes,
+            report.final_batch_claims,
+            report.peak_in_flight_bytes as f64 / (1 << 20) as f64
+        );
+        vec![Ok((Vec::new(), Vec::new()))]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..opts.sessions.max(1))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let session = db.open_session().map_err(|e| format!("{e:?}"))?;
+                        let mut converter = Converter::new(model);
+                        let mut asserts = Vec::new();
+                        let mut commits = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let streamed;
+                            let chunk: &[Claim] = if opts.stream {
+                                let Some(at) = index_chunks.get(k) else { break };
+                                streamed = converter.claims(at);
+                                &streamed
+                            } else {
+                                let Some(chunk) = chunks.get(k) else { break };
+                                chunk
+                            };
+                            let t = Instant::now();
+                            for claim in chunk.iter() {
+                                db.assert_claim(&session, claim.clone())
+                                    .map_err(|e| format!("assert: {e:?}"))?;
+                            }
+                            asserts.push(t.elapsed());
+                            let t = Instant::now();
+                            db.commit(&session).map_err(|e| format!("commit: {e:?}"))?;
+                            commits.push((t, t.elapsed()));
                         }
-                        asserts.push(t.elapsed());
-                        let t = Instant::now();
-                        db.commit(&session).map_err(|e| format!("commit: {e:?}"))?;
-                        commits.push((t, t.elapsed()));
-                    }
-                    Ok((asserts, commits))
+                        Ok((asserts, commits))
+                    })
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
     let ingest_wall = wall.elapsed();
     let mut asserts = Vec::new();
     let mut commits = Vec::new();
