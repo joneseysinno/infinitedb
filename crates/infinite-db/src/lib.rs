@@ -126,7 +126,7 @@ pub use storage_error::StorageError;
 pub use tags::{TagId, TagSet};
 pub use traversal::{TraversalArrival, TraversalDirection, TraversalMode, TraversalSpec};
 pub use validate::encode_place_lanes;
-pub use write::{CommitStage, Database, LiveView, ReadTxn};
+pub use write::{CommitStage, Database, LiveView, ReadTxn, SpaceReport};
 
 #[cfg(feature = "server")]
 pub use server::{

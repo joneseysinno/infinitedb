@@ -163,6 +163,11 @@ impl InfiniteDb {
         self.inner.fetch_latest(id, view)
     }
 
+    /// Allotted, used and void bytes (D-050-44).
+    pub fn space(&self) -> Result<crate::SpaceReport, EngineError> {
+        self.inner.space()
+    }
+
     /// Silent, buried or present for `id` under `view`, live or sealed.
     pub fn presence_in(&self, id: NodeId, view: ReadView<'_>) -> Presence {
         self.inner.presence_in(id, view)

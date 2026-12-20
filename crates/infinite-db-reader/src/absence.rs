@@ -2,14 +2,15 @@
 //!
 //! Storage records what was said. These lenses compute two states that are
 //! not stored: a template slot nobody has filled yet (empty by expectation),
-//! and a subject that sources disagree about (contested).
+//! a subject that sources disagree about (contested), and the void share of
+//! a declared logical space (infinite-db D-050-44).
 
 use std::collections::BTreeMap;
 
 use infinite_db::claim::Claim;
 use infinite_db::frame_engine::judgments_by_subject;
 use infinite_db::judgment::{JudgmentRecord, JudgmentVerdict, SubjectPin};
-use infinite_db::{NodeId, Presence, RevisionId};
+use infinite_db::{NodeId, Presence, RevisionId, SilentOr};
 
 /// The slots a template expects, pinned to one revision of the template.
 ///
@@ -87,6 +88,17 @@ fn slot(presence: Presence) -> Slot {
     }
 }
 
+/// Logical void in a declared, bounded space: the share of its slots that
+/// nothing has claimed (silent). A buried slot is not void: it keeps its
+/// history. An empty space has no ratio, so the answer is silent.
+pub fn void_ratio(space: &[NodeId], presence: impl Fn(NodeId) -> Presence) -> SilentOr<f64> {
+    if space.is_empty() {
+        return SilentOr::Silent;
+    }
+    let void = space.iter().filter(|id| presence(**id).is_silent()).count();
+    SilentOr::Known(void as f64 / space.len() as f64)
+}
+
 /// Subjects that at least one judgment in `claims` marks as a conflict,
 /// with those judgments. A subject is a pinned `(node, revision)`.
 pub fn contested(claims: &[Claim]) -> BTreeMap<SubjectPin, Vec<JudgmentRecord>> {
@@ -148,6 +160,20 @@ mod tests {
             empty_slots(&template, presence),
             vec![NodeId::from_raw(1), NodeId::from_raw(2)]
         );
+    }
+
+    #[test]
+    fn void_ratio_counts_only_silent_slots() {
+        let space: Vec<NodeId> = (1..=4).map(NodeId::from_raw).collect();
+        let presence = |id: NodeId| match id.raw() {
+            1 | 2 => Presence::Silent,
+            3 => Presence::Buried {
+                last: RevisionId::legacy(2),
+            },
+            _ => Presence::Present(Box::new(claim(4))),
+        };
+        assert_eq!(void_ratio(&space, presence), SilentOr::Known(0.5));
+        assert!(void_ratio(&[], presence).is_silent());
     }
 
     fn judgment(id: u128, subject: u128, verdict: JudgmentVerdict) -> Claim {

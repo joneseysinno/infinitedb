@@ -187,3 +187,82 @@ fn the_facade_buries_and_exhumes() {
         first
     );
 }
+
+#[test]
+fn a_capacity_budget_reports_void_and_refuses_when_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let unbounded = Database::open(dir.path()).unwrap();
+    let report = unbounded.space().unwrap();
+    assert_eq!(report.allotted, None);
+    assert_eq!(report.void(), None);
+    drop(unbounded);
+    let used = {
+        let db = Database::open(dir.path()).unwrap();
+        db.space().unwrap().used
+    };
+    let options = infinite_db::open::OpenOptions {
+        capacity_bytes: Some(used + 64 * 1024 * 1024),
+        ..Default::default()
+    };
+    let db = Database::open_with(dir.path(), options).unwrap();
+    let report = db.space().unwrap();
+    assert!(report.void().unwrap() > 0);
+    assert!(report.fill_ratio().unwrap() < 1.0);
+    write(&db, member(11).with_payload(vec![1]));
+    drop(db);
+    let tight = infinite_db::open::OpenOptions {
+        capacity_bytes: Some(1),
+        ..Default::default()
+    };
+    let db = Database::open_with(dir.path(), tight).unwrap();
+    assert_eq!(db.space().unwrap().void(), Some(0));
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(12).with_payload(vec![1]))
+        .unwrap();
+    let err = db.commit(&session).unwrap_err();
+    assert!(
+        matches!(err, infinite_db::EngineError::CapacityFull { .. }),
+        "{err}"
+    );
+    assert!(!err.is_committed());
+}
+
+#[test]
+fn an_exclusive_scope_refuses_a_held_slot_until_it_is_buried() {
+    use infinite_db::catalog::{Allocation, CompactionPolicy, ScopeEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    db.catalog().publish_scope(
+        SpaceId(1),
+        ScopeEntry {
+            scope_node: NodeId::from_raw(1000),
+            compaction: CompactionPolicy::KeepAll,
+            allocation: Allocation::Exclusive,
+            error_scope: None,
+            chart: None,
+        },
+    );
+    let holder = db.open_session().unwrap();
+    db.assert_claim(&holder, member(13).with_payload(vec![1]))
+        .unwrap();
+    db.commit(&holder).unwrap();
+    // The holder may revise its own slot.
+    db.assert_claim(&holder, member(13).with_payload(vec![2]))
+        .unwrap();
+    db.commit(&holder).unwrap();
+    let other = db.open_session().unwrap();
+    let err = db
+        .assert_claim(&other, member(13).with_payload(vec![3]))
+        .unwrap_err();
+    assert!(matches!(err, infinite_db::EngineError::SlotOccupied { .. }));
+    db.assert_claim(
+        &holder,
+        member(13).with_burial(BurialReason::Withdrawn, None),
+    )
+    .unwrap();
+    db.commit(&holder).unwrap();
+    db.assert_claim(&other, member(13).with_payload(vec![3]))
+        .unwrap();
+    db.commit(&other).unwrap();
+    assert_eq!(db.claims_for(NodeId::from_raw(13)).len(), 4);
+}

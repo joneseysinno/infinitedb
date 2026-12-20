@@ -24,6 +24,10 @@ Absence vocabulary (D-050-36 to D-050-38).
 - New `ValidateError` variants for the absence fields.
 - `SilentOr<bool>` gains Kleene `and`, `or` and `not`; `SilencePolicy` and
   `presence::aggregate` fold with a named silence policy (D-050-43).
+- `OpenOptions::capacity_bytes`, `Database::space` and `SpaceReport`
+  (allotted, used, void); `EngineError::CapacityFull` (D-050-44).
+- `catalog::Allocation` (`Shared` or `Exclusive`) on `ScopeEntry`;
+  `EngineError::SlotOccupied` (D-050-44).
 
 - `CompactionPolicy::LatestOnly` is removed and the enum is
   `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).

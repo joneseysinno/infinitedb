@@ -51,6 +51,10 @@ pub struct OpenOptions {
     /// Embedded commits between checkpoints. Zero means checkpoint only on
     /// seal, compact, close, and drop.
     pub checkpoint_commits: u64,
+    /// Allotted bytes for the whole database directory, for embedded
+    /// targets. `None` (the default) means unbounded. Once used bytes reach
+    /// it, commits fail with `EngineError::CapacityFull` (D-050-44).
+    pub capacity_bytes: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -61,6 +65,7 @@ impl Default for OpenOptions {
             io: IoThreadConfig::default(),
             fast_path: TimedFastPathPolicy::default(),
             checkpoint_commits: 64,
+            capacity_bytes: None,
         }
     }
 }

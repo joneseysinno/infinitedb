@@ -67,10 +67,23 @@ impl ChartSpec {
     }
 }
 
+/// How claims in a scope take up its slots (D-050-44).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    /// Testimony: several sessions may speak about one id, and a collision
+    /// is reported, not refused. The default.
+    #[default]
+    Shared,
+    /// Allocation: an id is a slot. Once one session holds it live, a claim
+    /// on it from another session is refused until the slot is buried.
+    Exclusive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeEntry {
     pub scope_node: NodeId,
     pub compaction: CompactionPolicy,
+    pub allocation: Allocation,
     pub error_scope: Option<SpaceId>,
     pub chart: Option<NodeId>,
 }
@@ -198,6 +211,7 @@ mod tests {
                 ScopeEntry {
                     scope_node: NodeId::from_raw(i as u128),
                     compaction: CompactionPolicy::KeepAll,
+                    allocation: Allocation::Shared,
                     error_scope: None,
                     chart: None,
                 },

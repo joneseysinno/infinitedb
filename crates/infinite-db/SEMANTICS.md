@@ -722,3 +722,28 @@ the silent input stays known, so `false AND silent` is false and
 Contested is a reader lens: `infinite_db_reader::absence::contested` lists
 subjects that a `Conflict` judgment pins, with those judgments.
 
+### D-050-44 — Physical void, logical void, and exclusive slots
+
+Void is space, never a ledger state. Physically, `OpenOptions::capacity_bytes`
+gives a database an allotment for embedded targets; `None`, the default, is
+unbounded and costs nothing. `Database::space` (and `InfiniteDb::space`)
+returns a `SpaceReport`: allotted bytes, used bytes (every file under the
+database directory) and `void()`, the allotted bytes that hold nothing yet.
+Once used reaches allotted, `commit` and `sync_session_wal` fail with
+`EngineError::CapacityFull` before anything is written; the commit is not
+admitted. Compaction never frees space by dropping history (D-050-36), so a
+full database needs a larger allotment or archival, not deletion.
+
+Logically, void is the unclaimed part of a declared, bounded space. The
+reader's `absence::void_ratio` gives the silent share of a list of slots; a
+buried slot is not void.
+
+A scope's `Allocation` is `Shared` (testimony, the default: collisions are
+reported and both claims kept) or `Exclusive` (allocation: an id is a slot).
+In an exclusive scope, a claim on an id that another session holds live is
+refused with `EngineError::SlotOccupied` when it is asserted. The holder
+may revise its own slot, and a tombstone always passes, so burying frees
+the slot for another session. The check runs at assert time against the
+live view, so two sessions that both assert into the same void slot before
+either commits are still both admitted and reported as a collision.
+
