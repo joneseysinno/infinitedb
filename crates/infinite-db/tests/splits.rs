@@ -147,8 +147,13 @@ fn a_split_that_crashed_before_its_commit_is_ignored_and_cleared() {
         assert_eq!(db.routing().len(), 4, "unnamed files are not shards");
         assert_all_present(&db, 500, 1);
     }
+    // Open removes files the router does not name (D-050-53).
+    assert!(
+        !shards.join("4").exists(),
+        "open clears a crashed split's child"
+    );
     let (low, high) = Database::split_shard(dir.path(), base(4), 2).unwrap();
-    assert!(low > 4 && high > 4, "fresh ids skip leftover files");
+    assert!(low >= 4 && high > low);
     let db = Database::open_with(dir.path(), base(4)).unwrap();
     assert_all_present(&db, 500, 1);
 }

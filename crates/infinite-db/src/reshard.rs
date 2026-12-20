@@ -23,7 +23,7 @@ use crate::routing::{self, Router};
 use crate::write_queue::shard_path;
 
 /// Claims per child block written by a split.
-const SPLIT_BLOCK_CLAIMS: usize = 65_536;
+pub(crate) const SPLIT_BLOCK_CLAIMS: usize = 65_536;
 
 /// Split shard `shard` of the closed database at `root` into two shards.
 /// Returns the two new shard ids: the one that keeps the parent's residue,
@@ -101,7 +101,7 @@ pub fn split_shard(
 }
 
 /// Two shard ids above every live leaf and every file under `shards/`.
-fn fresh_ids(root: &Path, router: &Router) -> io::Result<(u16, u16)> {
+pub(crate) fn fresh_ids(root: &Path, router: &Router) -> io::Result<(u16, u16)> {
     let mut top = router
         .leaves()
         .iter()
@@ -129,7 +129,7 @@ fn fresh_ids(root: &Path, router: &Router) -> io::Result<(u16, u16)> {
 }
 
 /// Remove a shard's tail log and block directory, if they exist.
-fn clear_shard_files(root: &Path, shard: u16) -> io::Result<()> {
+pub(crate) fn clear_shard_files(root: &Path, shard: u16) -> io::Result<()> {
     let log = shard_path(root, usize::from(shard));
     if log.exists() {
         fs::remove_file(&log)?;

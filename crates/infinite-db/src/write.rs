@@ -48,8 +48,9 @@ pub struct Database {
     watermarks: Arc<SessionWatermarks>,
     store: Arc<SessionWalStore>,
     /// Which shard holds an id (D-050-48). `shards[i]` is `router.leaves()[i]`.
-    router: Arc<Router>,
-    shards: Vec<Arc<ShardQueue>>,
+    /// Router and shard queues, swapped together by an online split
+    /// (D-050-53). Load it once per operation.
+    layout: Arc<arc_swap::ArcSwap<Layout>>,
     pub(crate) branches: crate::branch_overlay::BranchStore,
     pub(crate) indexes: Indexes,
     io: IoThreadConfig,
@@ -91,6 +92,9 @@ pub struct Database {
     /// the gate then each writer in `truncate_live_wals`; commit takes the
     /// gate then its own writer. `assert_claim` takes only the writer mutex.
     commit_gate: RwLock<()>,
+    /// Seal and compact share it; an online split takes it exclusive, so
+    /// neither runs on a shard the split is retiring (D-050-53).
+    split_gate: RwLock<()>,
     /// A commit that spans shards publishes its shard views while holding
     /// this exclusive; [`Database::live_view`] loads every shard view while
     /// holding it shared. A reader of more than one shard then sees all of
@@ -171,10 +175,12 @@ impl Database {
             catalog: ScopeCatalog::new(),
             watermarks: recovered.watermarks,
             store: recovered.store,
-            router: Arc::new(recovered.router),
+            layout: Arc::new(arc_swap::ArcSwap::from_pointee(Layout {
+                router: Arc::new(recovered.router),
+                shards,
+            })),
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             block_cache,
-            shards,
             branches,
             indexes: Indexes::new(partitions, recovered.options.reverse_index.clone()),
             io: recovered.options.io,
@@ -201,6 +207,7 @@ impl Database {
             capacity_bytes: recovered.options.capacity_bytes,
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
+            split_gate: RwLock::new(()),
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
@@ -322,8 +329,13 @@ impl Database {
 
     /// Which shard holds which ids (D-050-48). `occupancy()[i]` and the
     /// shard at `routing().leaves()[i]` are the same shard.
-    pub fn routing(&self) -> &Router {
-        &self.router
+    pub fn routing(&self) -> Arc<Router> {
+        Arc::clone(&self.layout.load().router)
+    }
+
+    /// The current router and shard queues, loaded together.
+    fn layout(&self) -> Arc<Layout> {
+        self.layout.load_full()
     }
 
     /// Split shard `shard` of the closed database at `path` into two
@@ -336,12 +348,144 @@ impl Database {
         crate::reshard::split_shard(path.as_ref(), options, shard)
     }
 
+    /// Split live shard `shard` into two while the database stays open
+    /// (D-050-53). Returns the two new shard ids, low then high.
+    ///
+    /// The parent's sealed blocks are copied into the children first,
+    /// with commits running. Then commits pause for the rest: blocks the
+    /// parent sealed meanwhile and its unsealed tail. `meta/routing.bin` is
+    /// renamed (the commit point), the children start, and the router and
+    /// shards swap in one step. Readers holding an older view keep reading
+    /// the parent; its files are removed at the next open. Embedded mode
+    /// only.
+    pub fn split_live(&self, shard: u16) -> Result<(u16, u16), EngineError> {
+        if !self.embedded() {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "online splits need embedded mode",
+            )));
+        }
+        let _split = unwrap_write(&self.split_gate);
+        let before = self.layout();
+        let position = before.router.position(shard).ok_or_else(|| {
+            EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("shard {shard} is not a live shard"),
+            ))
+        })?;
+        let (low, high) = crate::reshard::fresh_ids(&self.root, &before.router)?;
+        let next = before.router.split(shard, low, high)?;
+        let low_at = next.position(low).expect("split names its child");
+        let parent = Arc::clone(&before.shards[position]);
+        let mut writer = SplitWriter::new(&self.root, low, high)?;
+
+        // Copy what is sealed now, with commits running.
+        let mut copied = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let first = parent.view();
+        for block in first.blocks.iter().rev() {
+            copied.insert(block.id());
+            writer.add_block(block, &mut seen, |id| next.route(id) != low_at)?;
+        }
+        writer.finish_chunks()?;
+        crate::fsio::sync_dir(&self.root.join("shards"))?;
+        // The children load the copied blocks now, still outside the pause.
+        let mut children = Vec::with_capacity(2);
+        for child in [low, high] {
+            children.push(ShardQueue::spawn_with(
+                &self.root,
+                usize::from(child),
+                Vec::new(),
+                self.io.write_queue_capacity,
+                self.io.wal_group_commit_interval,
+                self.io.hot_segment_seal_threshold,
+                self.io.hot_segment_seal_bytes,
+                Arc::clone(&self.block_cache),
+                self.window.clone(),
+            )?);
+        }
+
+        // Commits pause for the rest.
+        let _gate = unwrap_write(&self.commit_gate);
+        // No window flush is needed: the checkpoint below makes every
+        // published claim durable at once, in every shard (D-050-52).
+        parent.sync()?;
+        let last = parent.view();
+        // Oldest first, so each id's revisions arrive in order.
+        let mut delta: [Vec<Claim>; 2] = [Vec::new(), Vec::new()];
+        let rest = last
+            .blocks
+            .iter()
+            .filter(|block| !copied.contains(&block.id()))
+            .flat_map(|block| block.decoded().claims().to_vec())
+            .chain(
+                last.segments
+                    .iter()
+                    .flat_map(|segment| segment.iter().cloned()),
+            );
+        for claim in rest {
+            if seen.insert(claim.residence_key()) {
+                delta[usize::from(next.route(claim.id()) != low_at)].push(claim);
+            }
+        }
+        for (child, claims) in children.iter().zip(delta) {
+            if claims.is_empty() {
+                continue;
+            }
+            let token = self.next_hold.fetch_add(1, Ordering::SeqCst);
+            child.hold_batch(token, claims)?;
+            child.flush_held_sync(token, true)?;
+            child.publish_held(token)?;
+        }
+        // One record names the old shards and the children, so recovery
+        // finds every tail's floor on either side of the rename below.
+        let mut queues: Vec<(u16, &ShardQueue)> = before
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(index, queue)| (before.router.shard_id(index), queue.as_ref()))
+            .collect();
+        queues.push((low, children[0].as_ref()));
+        queues.push((high, children[1].as_ref()));
+        self.write_checkpoint(&queues)?;
+        crate::format::ensure_v7(&self.root)?;
+        crate::routing::write(&self.root, &next)?;
+
+        let mut shards = Vec::with_capacity(next.len());
+        for leaf in next.leaves() {
+            let queue = if leaf.shard == low {
+                Arc::clone(&children[0])
+            } else if leaf.shard == high {
+                Arc::clone(&children[1])
+            } else {
+                let at = before
+                    .router
+                    .position(leaf.shard)
+                    .expect("every other leaf is unchanged");
+                Arc::clone(&before.shards[at])
+            };
+            shards.push(queue);
+        }
+        self.layout.store(Arc::new(Layout {
+            router: Arc::new(next),
+            shards,
+        }));
+        Ok((low, high))
+    }
+
     pub fn occupancy(&self) -> Vec<usize> {
-        self.shards.iter().map(|shard| shard.occupancy()).collect()
+        let layout = self.layout();
+        layout
+            .shards
+            .iter()
+            .map(|shard| shard.occupancy())
+            .collect()
     }
 
     pub fn seal(&self) -> Result<(), EngineError> {
-        for shard in &self.shards {
+        let _split = unwrap_read(&self.split_gate);
+        let layout = self.layout();
+        for shard in &layout.shards {
             shard.seal()?;
         }
         if self.embedded() {
@@ -351,7 +495,9 @@ impl Database {
     }
 
     pub fn compact(&self, policy: CompactionPolicy) -> Result<(), EngineError> {
-        for shard in &self.shards {
+        let _split = unwrap_read(&self.split_gate);
+        let layout = self.layout();
+        for shard in &layout.shards {
             shard.compact(policy)?;
         }
         if self.embedded() {
@@ -398,8 +544,9 @@ impl Database {
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {
-        let index = self.router.route(id);
-        let mut out = self.shards[index].claims_for(id);
+        let layout = self.layout();
+        let index = layout.router.route(id);
+        let mut out = layout.shards[index].claims_for(id);
         out.sort_by_key(|claim| claim.revision());
         out
     }
@@ -665,6 +812,7 @@ impl Database {
         checkpoint: crate::intent::IntentCheckpoint,
         claims: Vec<Claim>,
     ) -> Result<IntentCommitOutcome, EngineError> {
+        let layout = self.layout();
         self.publish_intent(&claims)?;
         self.note_commit_stage(CommitStage::AfterPublish);
         // Collisions read the view after this intent is visible (M8). Of
@@ -683,8 +831,8 @@ impl Database {
         }
         let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
-            let index = self.router.route(id);
-            let rows: Vec<(SessionId, RevisionId)> = self.shards[index]
+            let index = layout.router.route(id);
+            let rows: Vec<(SessionId, RevisionId)> = layout.shards[index]
                 .view()
                 .revisions
                 .get(&id)
@@ -800,6 +948,8 @@ impl Database {
             return Ok(());
         }
         let _gate = unwrap_write(&self.commit_gate);
+        // After the gate: a split swaps the layout only while holding it.
+        let layout = self.layout();
         self.watermarks.sweep_closing();
         if self.fail_checkpoint.load(Ordering::SeqCst) {
             return Ok(());
@@ -809,13 +959,24 @@ impl Database {
                 "injected checkpoint failure",
             )));
         }
-        let mut shards = Vec::with_capacity(self.shards.len());
-        let mut blocks = Vec::with_capacity(self.shards.len());
-        for (index, shard) in self.shards.iter().enumerate() {
+        let queues: Vec<(u16, &ShardQueue)> = layout
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(index, shard)| (layout.router.shard_id(index), shard.as_ref()))
+            .collect();
+        self.write_checkpoint(&queues)
+    }
+
+    /// The body of a checkpoint, with the commit gate held: sync `queues`,
+    /// record their lengths, then shrink the logs.
+    fn write_checkpoint(&self, queues: &[(u16, &ShardQueue)]) -> Result<(), EngineError> {
+        let mut shards = Vec::with_capacity(queues.len());
+        let mut blocks = Vec::with_capacity(queues.len());
+        for (id, shard) in queues {
             let (len, next_block) = shard.sync()?;
-            let id = self.router.shard_id(index);
-            shards.push((id, len));
-            blocks.push((id, next_block));
+            shards.push((*id, len));
+            blocks.push((*id, next_block));
         }
         // `sync` is queued behind every append sent before the gate, so
         // the failure flag is settled once it returns.
@@ -972,13 +1133,14 @@ impl Database {
 
     /// Write every shard unpublished, then publish every view together.
     fn publish_intent(&self, claims: &[Claim]) -> Result<(), EngineError> {
+        let layout = self.layout();
         if claims.is_empty() {
             return Ok(());
         }
         let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
         for claim in claims {
             by_shard
-                .entry(self.router.route(claim.id()))
+                .entry(layout.router.route(claim.id()))
                 .or_default()
                 .push(claim.clone());
         }
@@ -987,7 +1149,7 @@ impl Database {
             // Independent claims in one shard: one round trip to its I/O
             // thread instead of four, and no publish gate (D-050-49).
             let (index, batch) = by_shard.into_iter().next().expect("one shard");
-            let result = self.shards[index].commit_one(token, batch, !self.embedded())?;
+            let result = layout.shards[index].commit_one(token, batch, !self.embedded())?;
             result.published?;
             if let Some(err) = result.seal_error {
                 self.note_checkpoint_error(err);
@@ -1002,7 +1164,7 @@ impl Database {
         let mut failed: Option<std::io::Error> = None;
         let started: Vec<(usize, std::io::Result<crate::write_queue::Pending>)> = by_shard
             .into_iter()
-            .map(|(index, batch)| (index, self.shards[index].start_hold(token, batch)))
+            .map(|(index, batch)| (index, layout.shards[index].start_hold(token, batch)))
             .collect();
         for (index, pending) in started {
             match pending.and_then(crate::write_queue::Pending::wait) {
@@ -1056,9 +1218,10 @@ impl Database {
         shards: &[usize],
         start: impl Fn(&ShardQueue) -> std::io::Result<crate::write_queue::Pending>,
     ) -> std::io::Result<()> {
+        let layout = self.layout();
         let started: Vec<_> = shards
             .iter()
-            .map(|index| start(&self.shards[*index]))
+            .map(|index| start(&layout.shards[*index]))
             .collect();
         let mut failed = None;
         for pending in started {
@@ -1075,16 +1238,18 @@ impl Database {
     /// even across shards, and see the same state for as long as it is held.
     /// Separate `Database` calls each take their own picture.
     pub fn live_view(&self) -> LiveView {
+        let layout = self.layout();
         let _gate = unwrap_read(&self.publish_gate);
         LiveView {
-            router: Arc::clone(&self.router),
-            shards: self.shards.iter().map(|shard| shard.view()).collect(),
+            router: Arc::clone(&layout.router),
+            shards: layout.shards.iter().map(|shard| shard.view()).collect(),
         }
     }
 
     fn abort_held(&self, token: u64, held: &[usize]) {
+        let layout = self.layout();
         for index in held {
-            let _ = self.shards[*index].abort_held(token);
+            let _ = layout.shards[*index].abort_held(token);
         }
     }
 
@@ -1156,8 +1321,9 @@ impl Database {
 
     /// Every non-tombstone revision in `scope`, including superseded ones.
     pub fn query_revisions(&self, scope: SpaceId) -> Vec<Claim> {
+        let layout = self.layout();
         let mut out = Vec::new();
-        for shard in &self.shards {
+        for shard in &layout.shards {
             for claim in shard.snapshot() {
                 if claim.scope() == scope && !claim.tombstone() {
                     out.push(claim);
@@ -1178,15 +1344,16 @@ impl Database {
     }
 
     pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
+        let layout = self.layout();
         match view {
             ReadView::Live => {
-                let index = self.router.route(id);
-                let (total, since) = self.shards[index].view().revision_counts(id);
+                let index = layout.router.route(id);
+                let (total, since) = layout.shards[index].view().revision_counts(id);
                 if since_tombstone { since } else { total }
             }
             ReadView::Sealed(cut) => {
-                let index = self.router.route(id);
-                let shard = self.shards[index].view();
+                let index = layout.router.route(id);
+                let shard = layout.shards[index].view();
                 let Some(history) = shard.revisions.get(&id) else {
                     return 0;
                 };
@@ -1208,11 +1375,12 @@ impl Database {
     }
 
     pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>, view: ReadView<'_>) -> Vec<NodeId> {
+        let layout = self.layout();
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().live_ids(scope, kind),
             ReadView::Sealed(cut) => {
-                for shard in &self.shards {
+                for shard in &layout.shards {
                     let loaded = shard.view();
                     let Some(set) = loaded.ids_by_scope.get(&scope) else {
                         continue;
@@ -1246,11 +1414,12 @@ impl Database {
         value: u64,
         view: ReadView<'_>,
     ) -> Vec<NodeId> {
+        let layout = self.layout();
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().find_by_tag(scope, kind, tag, value),
             ReadView::Sealed(cut) => {
-                for shard in &self.shards {
+                for shard in &layout.shards {
                     let loaded = shard.view();
                     let Some(set) = loaded.ids_by_scope.get(&scope) else {
                         continue;
@@ -1304,8 +1473,9 @@ impl Database {
         scope: SpaceId,
         admit: impl Fn(SessionId, RevisionId) -> bool,
     ) -> Vec<Claim> {
+        let layout = self.layout();
         let mut out = Vec::new();
-        for shard in &self.shards {
+        for shard in &layout.shards {
             let loaded = shard.view();
             let Some(set) = loaded.ids_by_scope.get(&scope) else {
                 continue;
@@ -1328,8 +1498,9 @@ impl Database {
     }
 
     fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
-        let index = self.router.route(id);
-        let loaded = self.shards[index].view();
+        let layout = self.layout();
+        let index = layout.router.route(id);
+        let loaded = layout.shards[index].view();
         match view {
             ReadView::Live => latest_claim(&loaded, id),
             ReadView::Sealed(cut) => {
@@ -1342,8 +1513,9 @@ impl Database {
     }
 
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
+        let layout = self.layout();
         let mut latest: BTreeMap<NodeId, Claim> = BTreeMap::new();
-        for shard in &self.shards {
+        for shard in &layout.shards {
             for claim in shard.snapshot() {
                 if claim.kind().as_str() != KIND_ERROR {
                     continue;
@@ -1460,29 +1632,109 @@ impl Database {
     /// index, which keeps keys only (D-050-51).
     pub(crate) fn feed_resolver(&self) -> FeedResolver {
         FeedResolver {
-            shards: self.shards.clone(),
-            router: Arc::clone(&self.router),
+            layout: Arc::clone(&self.layout),
         }
     }
 
     /// Every shard's published view, loaded one after another.
     pub(crate) fn shard_views(&self) -> Vec<Arc<crate::shard_view::ShardView>> {
-        self.shards.iter().map(|shard| shard.view()).collect()
+        let layout = self.layout();
+        layout.shards.iter().map(|shard| shard.view()).collect()
     }
 
     fn all_claims(&self) -> Vec<Claim> {
-        self.shards
+        let layout = self.layout();
+        layout
+            .shards
             .iter()
             .flat_map(|shard| shard.snapshot())
             .collect()
     }
 }
 
+/// Writes a split's two children as sealed blocks, newest claims first.
+struct SplitWriter {
+    root: std::path::PathBuf,
+    ids: [u16; 2],
+    next_local: [u64; 2],
+    pending: [Vec<Claim>; 2],
+}
+
+impl SplitWriter {
+    fn new(root: &Path, low: u16, high: u16) -> std::io::Result<Self> {
+        for child in [low, high] {
+            // Left over from a split that crashed before its commit.
+            crate::reshard::clear_shard_files(root, child)?;
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            ids: [low, high],
+            next_local: [1, 1],
+            pending: [Vec::new(), Vec::new()],
+        })
+    }
+
+    fn add(
+        &mut self,
+        claim: &Claim,
+        seen: &mut std::collections::HashSet<(NodeId, RevisionId)>,
+        high: impl Fn(NodeId) -> bool,
+    ) {
+        // Newest first, so a claim a crashed compaction left twice is
+        // taken once (D-050-30).
+        if seen.insert(claim.residence_key()) {
+            self.pending[usize::from(high(claim.id()))].push(claim.clone());
+        }
+    }
+
+    fn add_block(
+        &mut self,
+        block: &crate::block::SealedBlock,
+        seen: &mut std::collections::HashSet<(NodeId, RevisionId)>,
+        high: impl Fn(NodeId) -> bool,
+    ) -> std::io::Result<()> {
+        let decoded = block.decoded();
+        for claim in decoded.claims() {
+            self.add(claim, seen, &high);
+        }
+        for side in 0..2 {
+            if self.pending[side].len() >= crate::reshard::SPLIT_BLOCK_CLAIMS {
+                self.write(side)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, side: usize) -> std::io::Result<()> {
+        let claims = std::mem::take(&mut self.pending[side]);
+        if claims.is_empty() {
+            return Ok(());
+        }
+        let block = crate::block::SealedBlock::seal(self.ids[side], self.next_local[side], claims);
+        self.next_local[side] += 1;
+        crate::block_codec::write_block(
+            &crate::block_codec::block_path(&self.root, block.id()),
+            &block,
+        )?;
+        Ok(())
+    }
+
+    fn finish_chunks(&mut self) -> std::io::Result<()> {
+        self.write(0)?;
+        self.write(1)
+    }
+}
+
+/// Which shard holds which ids, and the shard queues in router order.
+pub(crate) struct Layout {
+    pub(crate) router: Arc<Router>,
+    pub(crate) shards: Vec<Arc<ShardQueue>>,
+}
+
 /// Resolves feed keys to claims. Cheap to clone; a feed stream keeps one.
 #[derive(Clone)]
 pub(crate) struct FeedResolver {
-    shards: Vec<Arc<ShardQueue>>,
-    router: Arc<Router>,
+    layout: Arc<arc_swap::ArcSwap<Layout>>,
 }
 
 impl FeedResolver {
@@ -1490,13 +1742,14 @@ impl FeedResolver {
     /// feed order. Each shard's keys are read in one pass, so a block is
     /// decoded once however many of its claims the keys name.
     pub(crate) fn resolve(&self, keys: &[crate::index::feed::FeedEntry]) -> Vec<Claim> {
-        let count = self.shards.len();
+        let layout = self.layout.load_full();
+        let count = layout.shards.len();
         let mut by_shard: Vec<Vec<(NodeId, RevisionId)>> = vec![Vec::new(); count];
         for key in keys {
-            by_shard[self.router.route(key.id)].push((key.id, key.revision));
+            by_shard[layout.router.route(key.id)].push((key.id, key.revision));
         }
         let mut out = Vec::with_capacity(keys.len());
-        for (shard, keys) in self.shards.iter().zip(by_shard) {
+        for (shard, keys) in layout.shards.iter().zip(by_shard) {
             if !keys.is_empty() {
                 out.extend(claims_at(&shard.view(), &keys));
             }
