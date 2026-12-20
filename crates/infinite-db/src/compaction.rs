@@ -1,15 +1,11 @@
 //! Block-granular compaction (D-ID7).
 //!
-//! A block is kept or dropped whole. `KeepAll` rewrites every claim into new
-//! blocks. `LatestOnly` drops a block only when every claim in it has a newer
-//! revision of the same id in some other block.
+//! Compaction rewrites every claim into new blocks and drops none (D-050-36).
+//! A tombstone buries a claim; it never erases one, and neither does compaction.
 
 use crate::block::SealedBlock;
 use crate::catalog::CompactionPolicy;
 use crate::claim::Claim;
-use crate::ids::{NodeId, RevisionId};
-
-use std::collections::BTreeMap;
 
 pub struct Rewritten {
     pub blocks: Vec<SealedBlock>,
@@ -31,13 +27,6 @@ pub fn rewrite(
     }
     let kept: Vec<&SealedBlock> = match policy {
         CompactionPolicy::KeepAll => blocks.iter().collect(),
-        CompactionPolicy::LatestOnly => {
-            let newest = newest_revision(blocks);
-            blocks
-                .iter()
-                .filter(|block| !entirely_superseded(block, &newest))
-                .collect()
-        }
     };
     let dropped = blocks.iter().map(|block| block.id).collect();
     let mut claims = Vec::new();
@@ -57,31 +46,6 @@ pub fn rewrite(
     }
 }
 
-fn newest_revision(blocks: &[SealedBlock]) -> BTreeMap<NodeId, RevisionId> {
-    let mut newest = BTreeMap::new();
-    for block in blocks {
-        for claim in block.claims.iter() {
-            newest
-                .entry(claim.id())
-                .and_modify(|current: &mut RevisionId| {
-                    if claim.revision() > *current {
-                        *current = claim.revision();
-                    }
-                })
-                .or_insert(claim.revision());
-        }
-    }
-    newest
-}
-
-fn entirely_superseded(block: &SealedBlock, newest: &BTreeMap<NodeId, RevisionId>) -> bool {
-    block.claims.iter().all(|claim| {
-        newest
-            .get(&claim.id())
-            .is_some_and(|max| claim.revision() < *max)
-    })
-}
-
 /// Claims in `before` are still present, byte for byte, after a `KeepAll` rewrite.
 pub fn same_claims(before: &[Claim], after: &[SealedBlock]) -> bool {
     let mut left = before.to_vec();
@@ -97,7 +61,7 @@ pub fn same_claims(before: &[Claim], after: &[SealedBlock]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::SpaceId;
+    use crate::ids::{NodeId, RevisionId, SpaceId};
     use crate::kind::Kind;
 
     fn claim(id: u128, seq: u64) -> Claim {
@@ -127,31 +91,17 @@ mod tests {
     }
 
     #[test]
-    fn latest_only_drops_a_block_whose_every_claim_is_superseded() {
+    fn a_superseded_block_is_kept() {
         let older = SealedBlock::seal(0, 1, vec![claim(1, 1)]);
         let newer = SealedBlock::seal(0, 2, vec![claim(1, 2)]);
         let mut next = 3;
-        let rewritten = rewrite(&[older, newer], CompactionPolicy::LatestOnly, 0, &mut next);
-        assert_eq!(rewritten.blocks[0].claims.len(), 1);
-        assert_eq!(
-            rewritten.blocks[0].claims[0].revision(),
-            RevisionId::legacy(2)
-        );
-        assert_eq!(rewritten.dropped.len(), 2);
-    }
-
-    #[test]
-    fn latest_only_keeps_a_block_that_still_holds_a_live_revision() {
-        let mixed = SealedBlock::seal(0, 1, vec![claim(1, 1), claim(2, 1)]);
-        let newer = SealedBlock::seal(0, 2, vec![claim(1, 2)]);
-        let mut next = 3;
-        let rewritten = rewrite(&[mixed, newer], CompactionPolicy::LatestOnly, 0, &mut next);
-        let ids: Vec<_> = rewritten
+        let rewritten = rewrite(&[older, newer], CompactionPolicy::KeepAll, 0, &mut next);
+        let revisions: Vec<_> = rewritten
             .blocks
             .iter()
-            .flat_map(|block| block.claims.iter().map(Claim::residence_key))
+            .flat_map(|block| block.claims.iter().map(Claim::revision))
             .collect();
-        assert!(ids.contains(&(NodeId::from_raw(2), RevisionId::legacy(1))));
-        assert!(ids.contains(&(NodeId::from_raw(1), RevisionId::legacy(1))));
+        assert!(revisions.contains(&RevisionId::legacy(1)));
+        assert!(revisions.contains(&RevisionId::legacy(2)));
     }
 }

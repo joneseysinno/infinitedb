@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Absence vocabulary, phase 0: history is locked.
+
+- `CompactionPolicy::LatestOnly` is removed and the enum is
+  `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).
+- Storage keeps a tombstone's history while indexes may prune emptied
+  cells; presence questions go to storage (D-050-37).
+
 Fixes from audit M6 to M9.
 
 - Blocks end with a blake3 checksum trailer, and every count in a block is

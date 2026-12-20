@@ -525,18 +525,55 @@ fn as_of_survives_auto_compaction_with_keep_all() {
 }
 
 #[test]
-fn latest_only_compaction_drops_history() {
+fn compaction_keeps_superseded_revisions() {
     let (_dir, db) = open();
     commit(&db, vec![member(1, 1, vec![1])]);
     db.seal().unwrap();
     commit(&db, vec![member(1, 1, vec![2])]);
     db.seal().unwrap();
-    db.compact(CompactionPolicy::LatestOnly).unwrap();
-    assert!(
-        db.claims_for(NodeId::from_raw(1))
-            .iter()
-            .any(|claim| claim.payload() == [2])
-    );
+    db.compact(CompactionPolicy::KeepAll).unwrap();
+    let payloads: Vec<Vec<u8>> = db
+        .claims_for(NodeId::from_raw(1))
+        .iter()
+        .map(|claim| claim.payload().to_vec())
+        .collect();
+    assert!(payloads.contains(&vec![1]));
+    assert!(payloads.contains(&vec![2]));
+    assert_eq!(db.query(SpaceId(1))[0].payload(), &[2]);
+}
+
+/// D-050-36: a sealed cut gives the same answer forever. A cut that read
+/// Present before a tombstone still reads Present after the tombstone, a
+/// compaction and a reopen, and never reads as never-written.
+#[test]
+fn a_sealed_cut_keeps_its_answer_after_burial_and_compaction() {
+    let (dir, db) = open();
+    commit(&db, vec![member(1, 1, vec![1])]);
+    let written = match current(&db, 1) {
+        Presence::Present(claim) => claim.revision(),
+        other => panic!("expected present, got {other:?}"),
+    };
+    db.seal().unwrap();
+    commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
+    let buried = match current(&db, 1) {
+        Presence::Tombstoned { last } => last,
+        other => panic!("expected buried, got {other:?}"),
+    };
+    db.seal().unwrap();
+    db.compact(CompactionPolicy::KeepAll).unwrap();
+    drop(db);
+    let db = Database::open(dir.path()).unwrap();
+    db.wait_indexes().unwrap();
+    let id = NodeId::from_raw(1);
+    assert!(matches!(
+        db.presence(id, &SealedCut::at_ceiling(written)).unwrap(),
+        Presence::Present(_)
+    ));
+    assert!(matches!(
+        db.presence(id, &SealedCut::at_ceiling(buried)).unwrap(),
+        Presence::Tombstoned { .. }
+    ));
+    assert_eq!(db.claims_for(id).len(), 2);
 }
 
 #[test]
@@ -552,17 +589,6 @@ fn branch_base_blocks_survive_main_compaction() {
         db.merge_branch(id, infinite_db::merge::MergeStrategy::PreferTarget)
             .is_ok()
     );
-}
-
-#[test]
-fn compaction_removes_superseded_blocks_without_branches() {
-    let (_dir, db) = open();
-    commit(&db, vec![member(1, 1, vec![1])]);
-    db.seal().unwrap();
-    commit(&db, vec![member(1, 1, vec![2])]);
-    db.seal().unwrap();
-    db.compact(CompactionPolicy::LatestOnly).unwrap();
-    assert_eq!(db.query(SpaceId(1))[0].payload(), &[2]);
 }
 
 #[test]

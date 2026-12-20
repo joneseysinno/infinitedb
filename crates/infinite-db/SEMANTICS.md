@@ -549,9 +549,9 @@ Compaction writes the merged block, then deletes the blocks it replaced, so
 a crash between the two leaves a claim in two blocks. Opening a shard keeps
 each `(id, revision)` from its newest block. An older block whose every
 claim a newer block holds is deleted, since those claims are durable in the
-newer block. After a crash mid-`LatestOnly` compaction, a block that
-compaction dropped as fully superseded can come back; it adds only older
-revisions and never a duplicate (audit H2).
+newer block (audit H2). Compaction no longer drops superseded blocks
+(D-050-36), so a crash mid-compaction can only leave a claim twice, never
+lose one.
 
 ### D-050-31 — An error after the WAL fsync says it committed
 
@@ -611,3 +611,23 @@ that session's revision span. Imported claims are not re-validated against
 the target's charts: they were valid where they were written, and a
 re-check would reject claims whose charts the import has not created yet
 (audit M7).
+
+### D-050-36 — History is testimony and is never dropped
+
+`CompactionPolicy::LatestOnly` is retired. Compaction rewrites every claim
+and drops none, so `KeepAll` is the only policy; the enum is
+`#[non_exhaustive]` so an archival tier that moves blocks without dropping
+them can join it later. A tombstone buries a claim and never erases it. A
+sealed cut gives the same answer forever: a cut that read a claim as present
+still reads it as present after a later tombstone, a compaction and a
+reopen. A read below an in-memory index floor returns an error and never
+answers as if the id had never been written.
+
+### D-050-37 — Indexes may prune; storage never does
+
+The vkey trie removes a cell once its last item is removed, so an emptied
+region of key space goes back to having no cell at all. That is correct for
+an index, which only answers "what is here now". Storage keeps the scar: an
+id whose history ends in a tombstone is buried, not silent. Code that needs
+to tell the two apart asks storage (`Database::presence`), never an index.
+

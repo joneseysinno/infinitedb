@@ -9,11 +9,13 @@ use arc_swap::ArcSwap;
 use crate::ids::{NodeId, SpaceId};
 use crate::kind_catalog::{KindCatalog, UnknownKindPolicy};
 
-/// How long a scope keeps history. Retention is still block-granular (D-ID7).
+/// How compaction treats history. History is testimony and is never dropped
+/// (D-050-36): `KeepAll` is the only policy. The enum is non-exhaustive so a
+/// policy that moves blocks without dropping them (archival tiers) can join it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CompactionPolicy {
     KeepAll,
-    LatestOnly,
 }
 
 /// One axis of a chart. Storage does not interpret the axis type.
