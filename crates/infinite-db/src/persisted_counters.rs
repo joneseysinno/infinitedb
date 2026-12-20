@@ -45,7 +45,7 @@ pub fn load_counters(root: &Path) -> io::Result<PersistedCounters> {
 }
 
 pub fn save_counters(root: &Path, counters: &PersistedCounters) -> io::Result<()> {
-    fs::write(counters_path(root), encode_counters(counters))
+    crate::fsio::write_atomic(&counters_path(root), &encode_counters(counters))
 }
 
 pub fn encode_counters(counters: &PersistedCounters) -> Vec<u8> {

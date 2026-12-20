@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `FeedSource::bootstrap`, and any `apply_chunk` that changes more than 1/16
+  of the visible claims, rebuild `claims` from the join in one pass. A
+  bootstrap was O(n²): 80k claims took 16 s and now take 0.14 s (audit H6).
+
 ## 0.1.2
 
 Reader answers for feedback R-11. Additive for callers on 0.1.1, except stored profiles are now written as encoding version 3. Versions 1 and 2 still decode.

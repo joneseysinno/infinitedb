@@ -530,9 +530,10 @@ pub(crate) fn read_floor(root: &Path) -> VersionVector {
 }
 
 fn write_floor(root: &Path, floor: &VersionVector) -> io::Result<()> {
-    let dir = root.join("indexes");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("layout.bin"), encode_floor(floor))
+    crate::fsio::write_atomic(
+        &root.join("indexes").join("layout.bin"),
+        &encode_floor(floor),
+    )
 }
 
 fn encode_floor(floor: &VersionVector) -> Vec<u8> {

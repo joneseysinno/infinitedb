@@ -205,3 +205,73 @@ fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Ve
         }
     }
 }
+
+fn with_shards(shard_count: usize) -> OpenOptions {
+    OpenOptions {
+        shard_count,
+        ..OpenOptions::default()
+    }
+}
+
+fn shard_mismatch(opened: Result<Database, EngineError>) -> (usize, usize) {
+    match opened {
+        Err(EngineError::Storage(StorageError::ShardCountMismatch { stored, requested })) => {
+            (stored, requested)
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("a different shard count must not open"),
+    }
+}
+
+// H1: ids route by `hash % shard_count`, so a reopen with another count
+// used to hide half the claims without an error.
+#[test]
+fn reopening_with_another_shard_count_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open_with(dir.path(), with_shards(8)).unwrap();
+        commit_all(&db, (0..100u128).map(|id| member(id, 1)).collect());
+    }
+    assert_eq!(
+        shard_mismatch(Database::open_with(dir.path(), with_shards(4))),
+        (8, 4)
+    );
+    assert_eq!(
+        shard_mismatch(Database::open_with(dir.path(), with_shards(16))),
+        (8, 16)
+    );
+    let db = Database::open_with(dir.path(), with_shards(8)).unwrap();
+    assert_eq!(db.query(SpaceId(1)).len(), 100);
+}
+
+#[test]
+fn a_database_without_a_recorded_shard_count_is_checked_against_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open_with(dir.path(), with_shards(8)).unwrap();
+        commit_all(&db, (0..100u128).map(|id| member(id, 1)).collect());
+    }
+    // A database written before the count was recorded.
+    let marker = dir.path().join("meta").join("shard_count.bin");
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(
+        shard_mismatch(Database::open_with(dir.path(), with_shards(4))),
+        (8, 4)
+    );
+    assert!(!marker.exists(), "a refused open records nothing");
+    let db = Database::open_with(dir.path(), with_shards(8)).unwrap();
+    assert_eq!(db.query(SpaceId(1)).len(), 100);
+    drop(db);
+    assert_eq!(std::fs::read(&marker).unwrap(), 8u32.to_le_bytes());
+}
+
+#[test]
+fn a_new_database_records_its_shard_count() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Database::open_with(dir.path(), with_shards(3)).unwrap());
+    assert_eq!(
+        infinite_db::format::read_shard_count(dir.path()).unwrap(),
+        Some(3)
+    );
+    drop(Database::open_with(dir.path(), with_shards(3)).unwrap());
+}

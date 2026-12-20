@@ -8,7 +8,8 @@ use infinite_db::claim::Endpoint;
 use infinite_db::kind::{Directionality, Polarity, Role};
 use infinite_db::write_queue::shard_index;
 use infinite_db::{
-    Claim, Database, InfiniteDb, Kind, NodeId, ReadView, RevisionId, SpaceId, TagId, TagSet,
+    Claim, Database, EngineError, InfiniteDb, Kind, NodeId, ReadView, RevisionId, SpaceId, TagId,
+    TagSet,
 };
 
 fn member(id: u128, payload: Vec<u8>) -> Claim {
@@ -806,4 +807,56 @@ fn a_held_live_view_keeps_its_picture() {
     );
     assert_eq!(after.history(NodeId::from_raw(1)).len(), 2);
     assert_eq!(after.query(SpaceId(1)).len(), 2);
+}
+
+// H3: a failure after the WAL fsync used to look like any other `Err`,
+// though reopen admits the intent. A caller that retried wrote it twice.
+#[test]
+fn a_failure_after_the_wal_fsync_says_the_intent_is_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = two_shard_ids();
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, member(left, vec![1])).unwrap();
+        db.assert_claim(&session, member(right, vec![1])).unwrap();
+        db.testing_fail_next_shard_hold();
+        let err = match db.commit(&session) {
+            Err(err) => err,
+            Ok(_) => panic!("the injected hold failure must fail the commit"),
+        };
+        assert!(err.is_committed(), "{err}");
+        assert!(matches!(err, EngineError::CommittedWithError(_)));
+        // The shards that held the batch released it: later commits on the
+        // same shards publish, seal, and checkpoint as usual.
+        db.assert_claim(&session, member(left, vec![2])).unwrap();
+        db.assert_claim(&session, member(right, vec![2])).unwrap();
+        db.commit(&session).unwrap();
+        db.seal().unwrap();
+        db.checkpoint().unwrap();
+    }
+    let db = Database::open(dir.path()).unwrap();
+    for id in [left, right] {
+        let history = db.history(NodeId::from_raw(id), ReadView::Live);
+        let payloads: Vec<_> = history
+            .iter()
+            .map(|claim| claim.payload().to_vec())
+            .collect();
+        assert_eq!(payloads, vec![vec![1], vec![2]], "id {id}");
+    }
+}
+
+#[test]
+fn a_validation_error_is_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let err = match db.commit_session_intent(
+        &session,
+        &db.sync_session_wal(&db.open_session().unwrap()).unwrap(),
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("a token from another session must be refused"),
+    };
+    assert!(!err.is_committed());
 }

@@ -64,7 +64,9 @@ reads. `incident(node, polarity, kind, view)` with `Some(kind)` returns only
 that relationship kind. `cut_for_revision` pins those reads to one commit.
 On the embedded profile a commit fsyncs the session WAL once; shard logs
 and `commits.bin` are checkpointed. A commit that returns `Ok` survives
-power loss, and a commit that returns `Err` is not admitted later.
+power loss. A commit that returns `Err` is not admitted later, unless the
+error is `EngineError::CommittedWithError` (`err.is_committed()`): the WAL
+fsync landed, reopen admits the intent, and a retry would write it twice.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

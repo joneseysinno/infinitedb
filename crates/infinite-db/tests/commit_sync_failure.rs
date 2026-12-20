@@ -73,7 +73,10 @@ fn failed_commit_does_not_come_back(arm: fn(), disarm: fn()) {
     arm();
     let failed = db.commit(&session);
     disarm();
-    assert!(failed.is_err(), "injected WAL sync must fail the commit");
+    match failed {
+        Err(err) => assert!(!err.is_committed(), "a failed WAL sync is not committed"),
+        Ok(_) => panic!("injected WAL sync must fail the commit"),
+    }
     assert!(
         db.fetch_latest(NodeId::from_raw(1), ReadView::Live)
             .is_none()

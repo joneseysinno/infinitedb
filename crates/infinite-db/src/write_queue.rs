@@ -4,7 +4,7 @@
 //! its sealed blocks. Writers only send on this shard's channel. Readers load
 //! the published view and do not take the queue.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -122,17 +122,12 @@ pub(crate) fn append_claims(path: &Path, claims: &[Claim]) -> io::Result<()> {
     if claims.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
+    let (mut file, created) = crate::fsio::open_or_create(path)?;
     if file.metadata()?.len() == 0 {
         file.write_all(SHARD_MAGIC)?;
+    }
+    if created {
+        crate::fsio::sync_parent(path)?;
     }
     file.seek(SeekFrom::End(0))?;
     for claim in claims {
@@ -172,18 +167,13 @@ impl ShardQueue {
         seal_bytes: usize,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let (mut file, created) = crate::fsio::open_or_create(&path)?;
         if file.metadata()?.len() == 0 {
             file.write_all(SHARD_MAGIC)?;
             file.sync_all()?;
+        }
+        if created {
+            crate::fsio::sync_parent(&path)?;
         }
         file.seek(SeekFrom::End(0))?;
         let view = Arc::new(ShardViewHandle::new());

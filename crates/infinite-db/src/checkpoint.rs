@@ -153,21 +153,13 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> 
 }
 
 fn fsync_meta_dir(root: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(root.join("meta"))?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-    }
-    Ok(())
+    crate::fsio::sync_dir(&root.join("meta"))
 }
 
 /// Write `checkpoint.bin` atomically: tmp, fsync, rename.
 pub fn write(root: &Path, record: &CheckpointRecord) -> io::Result<()> {
     let dir = root.join("meta");
-    fs::create_dir_all(&dir)?;
+    crate::fsio::create_dir_all(&dir)?;
     let tmp = tmp_path(root);
     let bytes = encode(record);
     {

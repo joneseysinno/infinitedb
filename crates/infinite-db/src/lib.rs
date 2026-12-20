@@ -38,6 +38,7 @@ pub mod frame;
 pub mod frame_codec;
 pub mod frame_engine;
 pub mod frame_query;
+pub(crate) mod fsio;
 pub mod gc;
 pub mod group_commit;
 pub mod hlc;
