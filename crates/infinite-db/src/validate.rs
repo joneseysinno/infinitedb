@@ -39,6 +39,23 @@ pub enum ValidateError {
     },
     JudgmentShape,
     JudgmentVerdictEmpty,
+    /// A headstone on a claim that is not a tombstone.
+    HeadstoneWithoutTombstone,
+    /// A tombstone cannot also restore a claim.
+    ExhumationOnTombstone,
+    /// An exhumation must say why it restores the claim.
+    ExhumationReasonEmpty,
+    /// `BurialReason::Other` must say something.
+    BurialReasonEmpty,
+    /// A pending (empty) or blank claim carries no payload bytes.
+    PayloadStateWithBytes,
+    /// A tombstone has no body to deny, and a denial has no pending value.
+    DeniedShape,
+    /// World validity ends before it starts.
+    InvalidWorldValidity {
+        from_ms: u64,
+        to_ms: u64,
+    },
     Computation(crate::computation::ComputationValidationError),
     Kind(CatalogError),
 }
@@ -71,6 +88,7 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
             });
         }
     }
+    validate_absence(claim)?;
     if let Some(computation) = &claim.provenance().computation {
         computation
             .validate_local()
@@ -87,6 +105,43 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
         KIND_JUDGMENT => validate_judgment(claim),
         _ => validate_generic(claim),
     }
+}
+
+/// Absence fields (D-050-40 to D-050-42). Local, like every other check.
+fn validate_absence(claim: &Claim) -> Result<(), ValidateError> {
+    use crate::claim::{BurialReason, PayloadState};
+    if let Some(headstone) = claim.headstone() {
+        if !claim.tombstone() {
+            return Err(ValidateError::HeadstoneWithoutTombstone);
+        }
+        if let BurialReason::Other(text) = &headstone.reason {
+            if text.trim().is_empty() {
+                return Err(ValidateError::BurialReasonEmpty);
+            }
+        }
+    }
+    if let Some(exhumation) = claim.exhumation() {
+        if claim.tombstone() {
+            return Err(ValidateError::ExhumationOnTombstone);
+        }
+        if exhumation.reason.trim().is_empty() {
+            return Err(ValidateError::ExhumationReasonEmpty);
+        }
+    }
+    if claim.payload_state() != PayloadState::Value && !claim.payload().is_empty() {
+        return Err(ValidateError::PayloadStateWithBytes);
+    }
+    if claim.denied() && (claim.tombstone() || claim.is_pending()) {
+        return Err(ValidateError::DeniedShape);
+    }
+    if let Some(world) = claim.world_validity() {
+        if let (Some(from_ms), Some(to_ms)) = (world.from_ms, world.to_ms) {
+            if to_ms < from_ms {
+                return Err(ValidateError::InvalidWorldValidity { from_ms, to_ms });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_generic(claim: &Claim) -> Result<(), ValidateError> {
@@ -249,6 +304,68 @@ mod tests {
             SpaceId(1),
             Kind::new("member"),
         )
+    }
+
+    #[test]
+    fn absence_fields_are_checked_locally() {
+        use crate::claim::{BurialReason, Exhumation, Headstone, PayloadState, WorldValidity};
+        let catalog = ScopeCatalog::new().snapshot();
+        let check = |claim: Claim| validate_claim(&claim, &catalog);
+        check(content().with_burial(BurialReason::RecordedInError, None)).unwrap();
+        assert_eq!(
+            check(content().with_headstone(Some(Headstone {
+                reason: BurialReason::Withdrawn,
+                buries: None,
+            }))),
+            Err(ValidateError::HeadstoneWithoutTombstone)
+        );
+        assert_eq!(
+            check(content().with_burial(BurialReason::Other(" ".into()), None)),
+            Err(ValidateError::BurialReasonEmpty)
+        );
+        let exhumation = |reason: &str| {
+            Some(Exhumation {
+                restores: RevisionId::legacy(1),
+                reason: reason.into(),
+            })
+        };
+        check(content().with_exhumation(exhumation("the error call was wrong"))).unwrap();
+        assert_eq!(
+            check(content().with_exhumation(exhumation(""))),
+            Err(ValidateError::ExhumationReasonEmpty)
+        );
+        assert_eq!(
+            check(
+                content()
+                    .with_tombstone(true)
+                    .with_exhumation(exhumation("x"))
+            ),
+            Err(ValidateError::ExhumationOnTombstone)
+        );
+        check(content().with_payload_state(PayloadState::Pending)).unwrap();
+        assert_eq!(
+            check(
+                content()
+                    .with_payload(vec![1])
+                    .with_payload_state(PayloadState::Blank)
+            ),
+            Err(ValidateError::PayloadStateWithBytes)
+        );
+        check(content().with_denied(true)).unwrap();
+        assert_eq!(
+            check(content().with_denied(true).with_tombstone(true)),
+            Err(ValidateError::DeniedShape)
+        );
+        assert_eq!(
+            check(content().with_world_validity(Some(WorldValidity {
+                from_ms: Some(10),
+                to_ms: Some(5),
+            }))),
+            Err(ValidateError::InvalidWorldValidity {
+                from_ms: 10,
+                to_ms: 5
+            })
+        );
     }
 
     #[test]

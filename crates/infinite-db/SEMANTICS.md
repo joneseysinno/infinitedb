@@ -549,9 +549,9 @@ Compaction writes the merged block, then deletes the blocks it replaced, so
 a crash between the two leaves a claim in two blocks. Opening a shard keeps
 each `(id, revision)` from its newest block. An older block whose every
 claim a newer block holds is deleted, since those claims are durable in the
-newer block. After a crash mid-`LatestOnly` compaction, a block that
-compaction dropped as fully superseded can come back; it adds only older
-revisions and never a duplicate (audit H2).
+newer block (audit H2). Compaction no longer drops superseded blocks
+(D-050-36), so a crash mid-compaction can only leave a claim twice, never
+lose one.
 
 ### D-050-31 — An error after the WAL fsync says it committed
 
@@ -611,3 +611,139 @@ that session's revision span. Imported claims are not re-validated against
 the target's charts: they were valid where they were written, and a
 re-check would reject claims whose charts the import has not created yet
 (audit M7).
+
+### D-050-36 — History is testimony and is never dropped
+
+`CompactionPolicy::LatestOnly` is retired. Compaction rewrites every claim
+and drops none, so `KeepAll` is the only policy; the enum is
+`#[non_exhaustive]` so an archival tier that moves blocks without dropping
+them can join it later. A tombstone buries a claim and never erases it. A
+sealed cut gives the same answer forever: a cut that read a claim as present
+still reads it as present after a later tombstone, a compaction and a
+reopen. A read below an in-memory index floor returns an error and never
+answers as if the id had never been written.
+
+### D-050-37 — Indexes may prune; storage never does
+
+The vkey trie removes a cell once its last item is removed, so an emptied
+region of key space goes back to having no cell at all. That is correct for
+an index, which only answers "what is here now". Storage keeps the scar: an
+id whose history ends in a tombstone is buried, not silent. Code that needs
+to tell the two apart asks storage (`Database::presence`), never an index.
+
+### D-050-38 — The absence vocabulary
+
+Every kind of absence has its own name, and no public answer merges two of
+them without saying so. Three anchor terms: **void** is a container with no
+occupant, **empty** is an occupant with no value, **present** is an
+occupant with a value.
+
+| Term | Meaning | Where it lives |
+| --- | --- | --- |
+| Void | Bounded, allotted capacity that holds nothing and is ready for use | Space (physical, virtual, logical); not a ledger state |
+| Silent | No claim about this id at the cut; open-world, never read as false | `Presence::Silent` |
+| Empty | The id and kind are claimed; the value is pending | Payload state |
+| Present | The id is claimed and has a value | `Presence::Present` |
+| Blank | Answered, and the answer is nothing, on purpose | Payload state |
+| Buried | The latest revision is a tombstone; history is kept | `Presence::Buried` |
+| Exhumed | A buried claim restored by a claim that names what it restores | Claim |
+| Ended | It was true and stopped being true, in world time | Claim validity |
+| Denied | A claim that its subject has none (known absent) | Claim flag |
+| Contested | Sources disagree | Reader lens |
+
+`Presence::Void` is renamed `Silent` and `Tombstoned` is renamed `Buried`;
+the wire tags (0, 1, 2) do not change. `VoidOr` is `SilentOr` and
+`VoidState::is_void` is `SilentState::is_silent`. The module `void` is
+`presence`; `void` and `VoidOr` stay as deprecated names for one release.
+`Presence` is `#[non_exhaustive]`, so later states can join it.
+
+### D-050-39 — No answer merges buried and silent without saying so
+
+`Database::presence_in(id, view)` and `LiveView::presence(id)` give the
+three-way answer under any `ReadView`, live or sealed. `fetch_latest` still
+returns `Option<Claim>` and its docs say that `None` merges silent and
+buried. Indexes answer with `Standing` (silent, buried at a revision, or
+live at a revision) rather than an `Option` of a revision. The reader's
+`FeedSource::presence` and `FeedSource::buried` expose the buried ids that
+its join already kept.
+
+### D-050-40 — A tombstone carries a headstone; exhumation names its grave
+
+A tombstone may carry a `Headstone`: a `BurialReason` (unstated, recorded
+in error, withdrawn, superseded, or other words) and the revision it buries.
+A tombstone written without one, including every tombstone written before
+this decision, reads as `BurialReason::Unstated`. `InfiniteDb::bury` writes
+one. Restoring a buried claim is an exhumation: a live revision that names
+the buried revision it restores and why (`InfiniteDb::exhume`). Presence
+reports the restored claim as present, and history shows the burial and the
+exhumation; nothing is removed. Exhumation is allowed whatever the burial
+reason. Restoring a claim buried as recorded in error must say why the
+error call was wrong; validation is local, so it checks that the reason is
+not empty and leaves its content to the writer. Validation refuses a
+headstone on a claim that is not a tombstone, an exhumation that is itself
+a tombstone, and an empty reason.
+
+### D-050-41 — Empty and blank are payload states
+
+A claim's `PayloadState` is `Value` (the bytes are the value; zero bytes is
+a zero-length value), `Pending` (empty: the idea is declared and its value
+is still to come) or `Blank` (answered with nothing, on purpose). Pending
+and blank carry no bytes. The latest revision being pending makes the id
+`Presence::Empty`; blank stays `Presence::Present`. A later revision with a
+value moves the id from empty to present. Template-driven empty, where a
+template expects a variable that a worksheet has not said, is computed by
+the reader, not stored (`infinite_db_reader::absence::expect`, with the
+template pinned to a revision).
+
+### D-050-42 — Denial and world validity
+
+A claim may be a denial (`Claim::with_denied`): it asserts that its subject
+has none, with its own provenance, and can be buried like any claim. The
+latest revision being a denial makes the id `Presence::Denied`. A tombstone
+or a pending claim cannot be a denial. `WorldValidity` gives when a claim
+holds in the world, in Unix milliseconds; `to_ms` set means it has ended.
+That is world time. Revisions and `valid_to` are ledger time, which says
+when the ledger vouched for the claim. An ended claim is still present.
+
+The claim codec has a version 2: version 1 followed by these fields. A
+claim that uses none of them is still written as version 1, byte for byte.
+The server wire keeps version 1 and adds presence tags 3 (empty) and 4
+(denied); an older client reading one of those gets "unknown presence".
+Merges carry the new fields from the donor claim.
+
+### D-050-43 — Silence in calculations, and contested subjects
+
+`SilentOr<bool>` follows Kleene logic: an answer that does not depend on
+the silent input stays known, so `false AND silent` is false and
+`true OR silent` is true. Aggregates name how they treat silence with
+`SilencePolicy`: `Strict` (any silent input makes the result silent) or
+`SkipSilent` (silent inputs are left out; no known input is silent).
+`presence::aggregate` folds under a named policy; there is no default.
+Contested is a reader lens: `infinite_db_reader::absence::contested` lists
+subjects that a `Conflict` judgment pins, with those judgments.
+
+### D-050-44 — Physical void, logical void, and exclusive slots
+
+Void is space, never a ledger state. Physically, `OpenOptions::capacity_bytes`
+gives a database an allotment for embedded targets; `None`, the default, is
+unbounded and costs nothing. `Database::space` (and `InfiniteDb::space`)
+returns a `SpaceReport`: allotted bytes, used bytes (every file under the
+database directory) and `void()`, the allotted bytes that hold nothing yet.
+Once used reaches allotted, `commit` and `sync_session_wal` fail with
+`EngineError::CapacityFull` before anything is written; the commit is not
+admitted. Compaction never frees space by dropping history (D-050-36), so a
+full database needs a larger allotment or archival, not deletion.
+
+Logically, void is the unclaimed part of a declared, bounded space. The
+reader's `absence::void_ratio` gives the silent share of a list of slots; a
+buried slot is not void.
+
+A scope's `Allocation` is `Shared` (testimony, the default: collisions are
+reported and both claims kept) or `Exclusive` (allocation: an id is a slot).
+In an exclusive scope, a claim on an id that another session holds live is
+refused with `EngineError::SlotOccupied` when it is asserted. The holder
+may revise its own slot, and a tombstone always passes, so burying frees
+the slot for another session. The check runs at assert time against the
+live view, so two sessions that both assert into the same void slot before
+either commits are still both admitted and reported as a collision.
+

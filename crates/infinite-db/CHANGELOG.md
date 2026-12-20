@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+Absence vocabulary (D-050-36 to D-050-38).
+
+- Renames, wire format unchanged (D-050-38): module `void` is `presence`;
+  `Presence::Void` is `Presence::Silent`, `Presence::Tombstoned` is
+  `Presence::Buried`; `VoidOr` is `SilentOr` (variant `Silent`);
+  `VoidState::is_void` is `SilentState::is_silent`. `void` and `VoidOr`
+  remain as deprecated names. `Presence` is `#[non_exhaustive]` and gains
+  `is_silent`, `is_buried`, `is_present` and `claim`.
+- `Database::presence_in` and `LiveView::presence` give silent, buried or
+  present under a `ReadView`. New `Standing` is presence without the claim;
+  the incidence index uses it instead of `Option<RevisionId>` (D-050-39).
+- Claim codec version 2 adds the absence extension; claims without it are
+  still version 1 (D-050-40 to D-050-42).
+- Headstones: `BurialReason`, `Headstone`, `Claim::with_burial`,
+  `Claim::burial_reason`, `InfiniteDb::bury`. Exhumation: `Exhumation`,
+  `Claim::with_exhumation`, `InfiniteDb::exhume` (D-050-40).
+- `PayloadState` (value, pending, blank) and `Presence::Empty` (D-050-41).
+- Denials (`Claim::with_denied`, `Presence::Denied`) and `WorldValidity`
+  with `Claim::ended_at_ms` (D-050-42). Server presence tags 3 and 4.
+- New `ValidateError` variants for the absence fields.
+- `SilentOr<bool>` gains Kleene `and`, `or` and `not`; `SilencePolicy` and
+  `presence::aggregate` fold with a named silence policy (D-050-43).
+- `OpenOptions::capacity_bytes`, `Database::space` and `SpaceReport`
+  (allotted, used, void); `EngineError::CapacityFull` (D-050-44).
+- `catalog::Allocation` (`Shared` or `Exclusive`) on `ScopeEntry`;
+  `EngineError::SlotOccupied` (D-050-44).
+
+- `CompactionPolicy::LatestOnly` is removed and the enum is
+  `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).
+- Storage keeps a tombstone's history while indexes may prune emptied
+  cells; presence questions go to storage (D-050-37).
+
 Fixes from audit M6 to M9.
 
 - Blocks end with a blake3 checksum trailer, and every count in a block is

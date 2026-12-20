@@ -37,9 +37,9 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | crcw_correctness | lazy_shard_provisioning | retired | R1 | D-SC3: hash shards are not lazily provisioned ranges |
 | crcw_correctness | branch_overlay_survives_reopen | core | W5 | watermarks, compaction, repeatable read |
 | crcw_correctness | as_of_survives_auto_compaction_with_keep_all | core | W5 | watermarks, compaction, repeatable read |
-| crcw_correctness | latest_only_compaction_drops_history | core | W5 | watermarks, compaction, repeatable read |
+| crcw_correctness | latest_only_compaction_drops_history | retired | W5 | D-050-36: LatestOnly is retired; history is never dropped |
 | crcw_correctness | branch_base_blocks_survive_main_compaction | core | W5 | watermarks, compaction, repeatable read |
-| crcw_correctness | compaction_removes_superseded_blocks_without_branches | core | W5 | watermarks, compaction, repeatable read |
+| crcw_correctness | compaction_removes_superseded_blocks_without_branches | retired | W5 | D-050-36: compaction keeps superseded blocks (see compaction_keeps_superseded_revisions) |
 | crcw_correctness | sync_barrier_publishes_enqueued_writes | core | W5 | watermarks, compaction, repeatable read |
 | crcw_correctness | origin_point_hilbert_key_cached_on_insert | retired | C1 | D-SC3: cached Hilbert key is not identity |
 | derivation_phase6 | per_session_watermark_independent_advance | core | F1 | internal derivation bus |
@@ -199,8 +199,8 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | universe_punchlist | transfer_resumes_from_injected_copying_phase | reader | READERS | universe module (D-050-7) |
 | universe_punchlist | universe_graph_rebuilds_are_byte_stable | reader | READERS | universe module (D-050-7) |
 | universe_punchlist | ephemeris_frame_queries_testimony | reader | READERS | universe module (D-050-7) |
-| void_presence | inv_void_decidable_never_written | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_tombstone_distinct_write_delete | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_polymorphic_container_levels | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_div_undefined_density_void | core | F2 | presence and void at a sealed cut |
-| void_presence | server_get_presence_round_trip | core | F2 | presence and void at a sealed cut |
+| void_presence | inv_void_decidable_never_written | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_tombstone_distinct_write_delete | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_polymorphic_container_levels | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_div_undefined_density_void | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | server_get_presence_round_trip | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |

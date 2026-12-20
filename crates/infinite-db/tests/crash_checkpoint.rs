@@ -416,22 +416,3 @@ fn a_crash_mid_compaction_does_not_duplicate_history() {
         .unwrap();
     assert_eq!(db.history(id, ReadView::Live).len(), 3);
 }
-
-#[test]
-fn a_crash_mid_latest_only_compaction_keeps_one_latest() {
-    let dir = tempfile::tempdir().unwrap();
-    compaction_crash(
-        dir.path(),
-        infinite_db::catalog::CompactionPolicy::LatestOnly,
-    );
-    let db = Database::open(dir.path()).unwrap();
-    let id = NodeId::from_raw(7);
-    let history = db.history(id, ReadView::Live);
-    let mut keys: Vec<_> = history.iter().map(|claim| claim.revision()).collect();
-    keys.dedup();
-    assert_eq!(keys.len(), history.len(), "no revision appears twice");
-    assert_eq!(
-        db.fetch_latest(id, ReadView::Live).unwrap().payload(),
-        &[2u8][..]
-    );
-}

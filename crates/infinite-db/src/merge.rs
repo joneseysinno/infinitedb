@@ -163,7 +163,12 @@ fn combine(
     .with_session(donor.session())
     .with_directionality(donor.directionality())
     .with_endpoints(donor.endpoints().to_vec())
-    .with_tombstone(donor.tombstone());
+    .with_tombstone(donor.tombstone())
+    .with_headstone(donor.headstone().cloned())
+    .with_exhumation(donor.exhumation().cloned())
+    .with_payload_state(donor.payload_state())
+    .with_denied(donor.denied())
+    .with_world_validity(donor.world_validity());
     if donor.kind().as_str() == KIND_PLACE {
         let payload = position.map(Claim::payload).unwrap_or_default();
         claim = claim.with_payload(payload.to_vec());

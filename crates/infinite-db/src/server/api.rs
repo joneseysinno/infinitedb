@@ -16,10 +16,10 @@ use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::MergeStrategy;
+use crate::presence::Presence;
 use crate::provenance::FrameId;
 use crate::sealed_cut::ReadView;
 use crate::session::VersionVector;
-use crate::void::Presence;
 
 use super::session::Session;
 

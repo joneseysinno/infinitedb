@@ -40,4 +40,4 @@ What moved:
 
 Writes of the same id from two sessions both commit. Storage does not pick a
 winner by rejecting one of them. Latest revision wins when a reader asks for
-presence. History stays until a `LatestOnly` compaction drops superseded blocks.
+presence. History is never dropped: compaction keeps every revision (D-050-36).

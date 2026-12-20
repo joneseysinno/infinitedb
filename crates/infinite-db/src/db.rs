@@ -14,10 +14,10 @@ use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::{MergeResult, MergeStrategy};
 use crate::open::OpenOptions;
+use crate::presence::Presence;
 use crate::provenance::FrameId;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{VersionVector, WriteSession};
-use crate::void::Presence;
 use crate::write::{Database, ReadTxn};
 
 /// The embedded database. Writes go through a [`WriteSession`]. Monotone reads
@@ -83,6 +83,44 @@ impl InfiniteDb {
         )
     }
 
+    /// Bury `id` with a headstone that says why (D-050-40). `buries` names
+    /// the revision being buried, when the caller knows it. History is kept.
+    pub fn bury(
+        &self,
+        session: &WriteSession,
+        id: NodeId,
+        scope: SpaceId,
+        kind: Kind,
+        reason: crate::claim::BurialReason,
+        buries: Option<crate::ids::RevisionId>,
+    ) -> Result<RevisionId, EngineError> {
+        self.inner.assert_claim(
+            session,
+            Claim::new(id, RevisionId::ZERO, scope, kind).with_burial(reason, buries),
+        )
+    }
+
+    /// Restore a buried claim: `claim` is the restored content, written as a
+    /// new revision that names the buried revision it restores and why.
+    pub fn exhume(
+        &self,
+        session: &WriteSession,
+        claim: Claim,
+        restores: crate::ids::RevisionId,
+        reason: impl Into<String>,
+    ) -> Result<RevisionId, EngineError> {
+        self.inner.assert_claim(
+            session,
+            claim
+                .with_tombstone(false)
+                .with_headstone(None)
+                .with_exhumation(Some(crate::claim::Exhumation {
+                    restores,
+                    reason: reason.into(),
+                })),
+        )
+    }
+
     /// Sync the session WAL once and publish the pending group.
     ///
     /// On the embedded profile the WAL is the durability boundary. Shard logs
@@ -116,9 +154,23 @@ impl InfiniteDb {
         self.inner.live_view()
     }
 
-    /// Latest revision of `id` admitted by `view`. A tombstone is absent.
+    /// Latest live revision of `id` admitted by `view`.
+    ///
+    /// `None` merges two states: the id is silent (never written) or buried
+    /// (its latest revision is a tombstone). Use [`Self::presence_in`] to
+    /// tell them apart (D-050-39).
     pub fn fetch_latest(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
         self.inner.fetch_latest(id, view)
+    }
+
+    /// Allotted, used and void bytes (D-050-44).
+    pub fn space(&self) -> Result<crate::SpaceReport, EngineError> {
+        self.inner.space()
+    }
+
+    /// Silent, buried or present for `id` under `view`, live or sealed.
+    pub fn presence_in(&self, id: NodeId, view: ReadView<'_>) -> Presence {
+        self.inner.presence_in(id, view)
     }
 
     /// How many revisions of `id` `view` admits.

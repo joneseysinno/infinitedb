@@ -66,6 +66,7 @@ pub struct Database {
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
     checkpoint_commits: u64,
+    capacity_bytes: Option<u64>,
     replication: ReplicationGatePolicy,
     /// Embedded commits hold this shared from WAL append through publish and
     /// commit-log append. A checkpoint holds it exclusive, so every commit it
@@ -149,6 +150,7 @@ impl Database {
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
             checkpoint_commits: recovered.options.checkpoint_commits,
+            capacity_bytes: recovered.options.capacity_bytes,
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
             publish_gate: RwLock::new(()),
@@ -381,6 +383,10 @@ impl Database {
             session.retire_failed(revision, err.to_string());
             return Err(err.into());
         }
+        if let Err(err) = self.check_slot(&claim, &snapshot) {
+            session.retire_failed(revision, err.to_string());
+            return Err(err);
+        }
         if let Err(err) = session.append_wal(&claim) {
             session.retire_failed(revision, err.to_string());
             return Err(err.into());
@@ -389,7 +395,50 @@ impl Database {
         Ok(revision)
     }
 
+    /// An exclusive scope refuses a claim on a slot another session holds
+    /// live (D-050-44). A tombstone always passes, so a holder can free it.
+    fn check_slot(
+        &self,
+        claim: &Claim,
+        snapshot: &crate::catalog::CatalogSnapshot,
+    ) -> Result<(), EngineError> {
+        let exclusive = snapshot
+            .scopes
+            .get(&claim.scope())
+            .is_some_and(|entry| entry.allocation == crate::catalog::Allocation::Exclusive);
+        if !exclusive || claim.tombstone() {
+            return Ok(());
+        }
+        match self.fetch_latest(claim.id(), ReadView::Live) {
+            Some(holder) if holder.session() != claim.session() => Err(EngineError::SlotOccupied {
+                id: claim.id(),
+                holder: holder.session(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Allotted, used and void bytes of the database directory (D-050-44).
+    pub fn space(&self) -> Result<SpaceReport, EngineError> {
+        Ok(SpaceReport {
+            allotted: self.capacity_bytes,
+            used: directory_bytes(&self.root)?,
+        })
+    }
+
+    fn check_capacity(&self) -> Result<(), EngineError> {
+        let Some(allotted) = self.capacity_bytes else {
+            return Ok(());
+        };
+        let used = directory_bytes(&self.root)?;
+        if used >= allotted {
+            return Err(EngineError::CapacityFull { allotted, used });
+        }
+        Ok(())
+    }
+
     pub fn sync_session_wal(&self, session: &WriteSession) -> Result<DurableIntent, EngineError> {
+        self.check_capacity()?;
         // The WAL fsync is the durability boundary either way. While shard
         // blocks do not exist yet, an enabled fast path records a seal and
         // still publishes through this same sync.
@@ -405,6 +454,7 @@ impl Database {
 
     /// One WAL sync of the pending claims and the intent, then publish.
     pub fn commit(&self, session: &WriteSession) -> Result<IntentCommitOutcome, EngineError> {
+        self.check_capacity()?;
         if self.fail_sync.swap(false, Ordering::SeqCst) {
             return Err(EngineError::Io(std::io::Error::other(
                 "injected sync failure",
@@ -858,6 +908,10 @@ impl Database {
         if claim.tombstone() { None } else { Some(claim) }
     }
 
+    pub fn presence_in(&self, id: NodeId, view: ReadView<'_>) -> crate::presence::Presence {
+        crate::presence::latest_presence(self.latest_admitted(id, view))
+    }
+
     pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
         match view {
             ReadView::Live => {
@@ -1153,13 +1207,19 @@ impl LiveView {
         &self.shards[shard_index(id, self.shards.len())]
     }
 
-    /// Latest revision of `id`. A tombstone is absent.
+    /// Latest live revision of `id`. `None` merges silent and buried; use
+    /// [`Self::presence`] to tell them apart.
     pub fn fetch_latest(&self, id: NodeId) -> Option<Claim> {
         self.shard(id)
             .latest
             .get(&id)
             .filter(|claim| !claim.tombstone())
             .cloned()
+    }
+
+    /// Silent, buried or present for `id` in this picture.
+    pub fn presence(&self, id: NodeId) -> crate::presence::Presence {
+        crate::presence::latest_presence(self.shard(id).latest.get(&id).cloned())
     }
 
     /// Every stored revision of `id`, revision order.
@@ -1266,4 +1326,56 @@ impl ReadTxn<'_> {
             .get(session)
             .is_some_and(|ceiling| revision <= ceiling)
     }
+}
+
+/// Physical space: what the database was allotted, what it uses, and the
+/// void left (D-050-44).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceReport {
+    /// `None` when the database has no capacity budget.
+    pub allotted: Option<u64>,
+    /// Bytes of every file under the database directory.
+    pub used: u64,
+}
+
+impl SpaceReport {
+    /// Allotted bytes that hold nothing yet. `None` when unbounded.
+    pub fn void(&self) -> Option<u64> {
+        self.allotted
+            .map(|allotted| allotted.saturating_sub(self.used))
+    }
+
+    /// Used share of the allotment, from 0.0. `None` when unbounded or
+    /// allotted is zero.
+    pub fn fill_ratio(&self) -> Option<f64> {
+        self.allotted
+            .filter(|allotted| *allotted > 0)
+            .map(|allotted| self.used as f64 / allotted as f64)
+    }
+}
+
+fn directory_bytes(root: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }

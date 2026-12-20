@@ -8,6 +8,7 @@ use std::io;
 
 use crate::hlc::SessionId;
 use crate::hlc_clock::ClockSkewError;
+use crate::ids::NodeId;
 use crate::session::VersionVector;
 use crate::storage_error::StorageError;
 use crate::validate::ValidateError;
@@ -34,6 +35,18 @@ pub enum EngineError {
     /// none, some, or all of it until reopen. Do not retry the commit: a
     /// retry writes the claims again under new revisions.
     CommittedWithError(Box<EngineError>),
+    /// The database has used its allotted capacity: no void is left
+    /// (D-050-44). Nothing was written.
+    CapacityFull {
+        allotted: u64,
+        used: u64,
+    },
+    /// An exclusive scope's slot is held live by another session
+    /// (D-050-44). Nothing was written.
+    SlotOccupied {
+        id: NodeId,
+        holder: SessionId,
+    },
 }
 
 impl EngineError {
@@ -72,6 +85,15 @@ impl std::fmt::Display for EngineError {
                 f,
                 "intent is durable and reopen admits it, but publishing it failed: {err}"
             ),
+            EngineError::CapacityFull { allotted, used } => write!(
+                f,
+                "no void left: {used} of {allotted} allotted bytes are used"
+            ),
+            EngineError::SlotOccupied { id, holder } => write!(
+                f,
+                "slot {id:?} is held by session {} in an exclusive scope",
+                holder.0
+            ),
         }
     }
 }
@@ -85,7 +107,9 @@ impl std::error::Error for EngineError {
             EngineError::Intent(_)
             | EngineError::CutNotSealed { .. }
             | EngineError::IndexLag
-            | EngineError::BehindRetention { .. } => None,
+            | EngineError::BehindRetention { .. }
+            | EngineError::CapacityFull { .. }
+            | EngineError::SlotOccupied { .. } => None,
             EngineError::Storage(err) => Some(err),
             EngineError::CommittedWithError(err) => Some(err.as_ref()),
         }

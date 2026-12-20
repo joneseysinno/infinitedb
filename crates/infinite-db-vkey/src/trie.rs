@@ -5,6 +5,11 @@
 //! A cell's key is the longest common prefix of its whole subtree: its own
 //! records and every child's key. A query prunes a cell only when that key
 //! does not overlap, which is safe because the key covers the children.
+//!
+//! Removing a cell's last item removes the cell: an emptied region keeps no
+//! trace. That suits an index, which answers only what is here now. Storage
+//! keeps a buried claim's history; ask it, not the trie, whether a key was
+//! ever used (infinite-db D-050-37).
 
 #[allow(unused_imports)]
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};

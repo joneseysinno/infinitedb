@@ -10,6 +10,7 @@ use imbl::OrdMap;
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
+use crate::presence::Standing;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidenceRow {
@@ -80,7 +81,7 @@ impl IncidenceIndex {
             if chosen.contains_key(&row.claim) {
                 continue;
             }
-            let Some(visible) = self.latest_admitted(row.claim, &admits) else {
+            let Some(visible) = self.latest_admitted(row.claim, &admits).live() else {
                 continue;
             };
             chosen.insert(row.claim, visible);
@@ -105,7 +106,7 @@ impl IncidenceIndex {
     ) -> Vec<IncidenceRow> {
         self.rows_for(node, kind)
             .into_iter()
-            .filter(|row| self.latest_live(row.claim) == Some(row.revision))
+            .filter(|row| self.latest_live(row.claim).live() == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .filter(|row| kind.is_none_or(|want| &row.kind == want))
             .cloned()
@@ -157,23 +158,31 @@ impl IncidenceIndex {
         }
     }
 
-    fn latest_live(&self, id: NodeId) -> Option<RevisionId> {
-        let (revision, _session, tombstone) = self.revisions.get(&id)?.last()?;
-        if *tombstone { None } else { Some(*revision) }
+    fn latest_live(&self, id: NodeId) -> Standing {
+        Standing::of(
+            self.revisions
+                .get(&id)
+                .and_then(|revisions| revisions.last())
+                .map(|(revision, _session, tombstone)| (*revision, *tombstone)),
+        )
     }
 
     fn latest_admitted(
         &self,
         id: NodeId,
         admits: &impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
-    ) -> Option<RevisionId> {
-        let (revision, _session, tombstone) = self
-            .revisions
-            .get(&id)?
-            .iter()
-            .rev()
-            .find(|(revision, session, _)| admits(*session, *revision))?;
-        if *tombstone { None } else { Some(*revision) }
+    ) -> Standing {
+        Standing::of(
+            self.revisions
+                .get(&id)
+                .and_then(|revisions| {
+                    revisions
+                        .iter()
+                        .rev()
+                        .find(|(revision, session, _)| admits(*session, *revision))
+                })
+                .map(|(revision, _session, tombstone)| (*revision, *tombstone)),
+        )
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

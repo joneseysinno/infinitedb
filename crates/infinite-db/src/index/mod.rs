@@ -41,9 +41,9 @@ use crate::feed::{FeedError, FeedStream};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{Kind, Polarity};
+use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
 use crate::session::VersionVector;
-use crate::void::{Presence, classify_presence};
 use crate::write::Database;
 
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
