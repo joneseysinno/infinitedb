@@ -96,17 +96,23 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let mut tails = Vec::with_capacity(shard_count);
     let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
     let mut sealed_sessions: Vec<(u32, RevisionId)> = Vec::new();
+    let mut next_blocks = Vec::with_capacity(shard_count);
     for index in 0..shard_count {
+        let mut newest_block = None;
         for block in load_shard_blocks(root, index as u16)? {
+            newest_block = newest_block.max(Some(block.id.local));
             for claim in block.claims.iter() {
                 present.insert(claim.residence_key());
                 sealed_sessions.push((claim.session().0, claim.revision()));
             }
         }
+        // Matches `ShardState::open`: one past the newest block, else 1.
+        next_blocks.push((index as u16, newest_block.unwrap_or(0).saturating_add(1)));
         let path = shard_path(root, index);
+        // A seal after the checkpoint truncated the tail it measured (C2).
         let synced = checkpoint
             .as_ref()
-            .and_then(|record| record.shard_len(index as u16));
+            .and_then(|record| record.tail_floor(index as u16, newest_block));
         let (mut tail, valid_len) = load_shard_tolerant(&path, index as u16, synced)?;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if valid_len < file_len {
@@ -196,6 +202,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         root,
         &crate::checkpoint::CheckpointRecord {
             shards,
+            blocks: next_blocks,
             commits_len: crate::checkpoint::current_commits_len(root),
         },
     )?;

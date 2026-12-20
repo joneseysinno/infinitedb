@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+A crash after an automatic seal no longer leaves a database that refuses
+to open (audit C2, D-050-26). `meta/checkpoint.bin` is now version 2 and
+records each shard's next block number. A block sealed after the
+checkpoint lifts that shard's tail-length floor. Version 1 records still
+load. A seal fsyncs the block directory before it truncates the tail.
+Automatic seals run after a commit's publish, and a failed seal is reported
+by `checkpoint_health` instead of failing the commit.
+
+Live reads across shards see each intent entirely or not at all (audit C3,
+D-050-27). An intent that spans shards publishes under a short exclusive
+gate. `Database::live_view` and `InfiniteDb::live_view` return a `LiveView`,
+one picture of every shard with `fetch_latest`, `fetch`, `history`,
+`live_ids`, `find_by_tag`, and `query`. `live_ids`, `find_by_tag`, and
+`query` with `ReadView::Live` read through one `LiveView`.
+
 The `server` feature is hardened against hostile clients (audit C1).
 
 - Every element count in a request, a response, a claim, or a vector key is
@@ -21,6 +36,8 @@ The `server` feature is hardened against hostile clients (audit C1).
 
 ### Breaking
 
+- `ShardQueue::sync` returns `(tail length, next block number)`.
+- `CheckpointRecord` gains `blocks`.
 - `Request` gains `Hello { token }` (wire tag 14) and `Response` gains
   `Welcome` (wire tag 11). Exhaustive matches need the new arms.
 - `ServerConfig` gains `idle_timeout` and `auth`. Struct literals need

@@ -240,11 +240,17 @@ impl ShardQueue {
         self.call(|done| IoCommand::PublishHold { token, done })
     }
 
+    /// Seal the tail if it is past the seal limits.
+    pub fn maybe_seal(&self) -> io::Result<()> {
+        self.call(|done| IoCommand::MaybeSeal { done })
+    }
+
     pub fn abort_held(&self, token: u64) -> io::Result<()> {
         self.call(|done| IoCommand::AbortHold { token, done })
     }
 
-    pub fn sync(&self) -> io::Result<u64> {
+    /// Fsync the tail. Returns its length and the next block number.
+    pub fn sync(&self) -> io::Result<(u64, u64)> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.tx
             .send(IoCommand::Sync { done: done_tx })
@@ -321,7 +327,13 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 continue;
             }
             IoCommand::PublishHold { token, done } => {
+                // No seal here: a multi-shard publish holds the publish gate
+                // around this call, and seal I/O would stall readers (C3).
                 state.publish_held(token);
+                let _ = done.send(Ok(()));
+                continue;
+            }
+            IoCommand::MaybeSeal { done } => {
                 let result = if state.should_seal() {
                     state.seal(&mut file)
                 } else {
@@ -359,7 +371,10 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                     Some(IoCommand::Sync { done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => file.sync_all().and_then(|()| file.seek(SeekFrom::End(0))),
+                            None => file
+                                .sync_all()
+                                .and_then(|()| file.seek(SeekFrom::End(0)))
+                                .map(|len| (len, state.next_block())),
                         };
                         let _ = done.send(result);
                         false
@@ -388,6 +403,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                         | IoCommand::WriteHold { .. }
                         | IoCommand::FlushHold { .. }
                         | IoCommand::PublishHold { .. }
+                        | IoCommand::MaybeSeal { .. }
                         | IoCommand::AbortHold { .. },
                     ) => true,
                 };

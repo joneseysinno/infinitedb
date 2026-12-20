@@ -33,13 +33,20 @@ pub enum IoCommand {
         token: u64,
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
+    /// Seal the tail if it is past the seal limits. Sent after a publish, so
+    /// seal I/O never runs inside a multi-shard publish.
+    MaybeSeal {
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
     /// Drop a held batch that has not been written to the tail.
     AbortHold {
         token: u64,
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
+    /// Fsync the tail. Replies with the tail length and the shard's next
+    /// block number, which a checkpoint records together.
     Sync {
-        done: std::sync::mpsc::Sender<std::io::Result<u64>>,
+        done: std::sync::mpsc::Sender<std::io::Result<(u64, u64)>>,
     },
     /// Seal the live tail into a block. Readers keep the previous view until
     /// the new one is published.

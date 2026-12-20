@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
+use crate::lock_audit::{LockSite, note_lock, unwrap_lock, unwrap_read, unwrap_write};
 
 use std::time::Duration;
 
@@ -73,6 +73,15 @@ pub struct Database {
     /// the gate then each writer in `truncate_live_wals`; commit takes the
     /// gate then its own writer. `assert_claim` takes only the writer mutex.
     commit_gate: RwLock<()>,
+    /// A commit that spans shards publishes its shard views while holding
+    /// this exclusive; [`Database::live_view`] loads every shard view while
+    /// holding it shared. A reader of more than one shard then sees all of
+    /// an intent or none of it (D-050-21, audit C3). A one-shard publish is
+    /// one pointer swap and does not take it, so writers of unrelated ids in
+    /// one shard each still take no shared lock (INV-WRITE-LOCAL). The
+    /// exclusive section is only the in-memory publish: tail writes happen
+    /// before it and seals after it.
+    publish_gate: RwLock<()>,
     commit_stage_hook: Mutex<Option<CommitStageHook>>,
 }
 
@@ -139,6 +148,7 @@ impl Database {
             checkpoint_commits: recovered.options.checkpoint_commits,
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
+            publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
         db.rebuild_indexes()?;
@@ -537,9 +547,11 @@ impl Database {
             )));
         }
         let mut shards = Vec::with_capacity(self.shards.len());
+        let mut blocks = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
-            let len = shard.sync()?;
+            let (len, next_block) = shard.sync()?;
             shards.push((index as u16, len));
+            blocks.push((index as u16, next_block));
         }
         if self.rewrite_commits.load(Ordering::SeqCst) {
             self.rebuild_commits_from_wals()?;
@@ -550,6 +562,7 @@ impl Database {
             &self.root,
             &crate::checkpoint::CheckpointRecord {
                 shards,
+                blocks,
                 commits_len: crate::checkpoint::current_commits_len(&self.root),
             },
         )?;
@@ -675,13 +688,40 @@ impl Database {
                 return Err(err.into());
             }
         }
+        {
+            let _gate = if held.len() > 1 {
+                note_lock(LockSite::Shared);
+                Some(unwrap_write(&self.publish_gate))
+            } else {
+                None
+            };
+            for index in &held {
+                if let Err(err) = self.shards[*index].publish_held(token) {
+                    return Err(err.into());
+                }
+            }
+        }
         for index in &held {
-            if let Err(err) = self.shards[*index].publish_held(token) {
-                return Err(err.into());
+            // The intent is already visible and durable through the WAL. A
+            // failed seal leaves the tail as it was; report it, don't fail.
+            if let Err(err) = self.shards[*index].maybe_seal() {
+                self.note_checkpoint_error(err);
             }
         }
         self.note_indexed(claims)?;
         Ok(())
+    }
+
+    /// One consistent picture of every shard's live view.
+    ///
+    /// Reads through it see each committed intent entirely or not at all,
+    /// even across shards, and see the same state for as long as it is held.
+    /// Separate `Database` calls each take their own picture.
+    pub fn live_view(&self) -> LiveView {
+        let _gate = unwrap_read(&self.publish_gate);
+        LiveView {
+            shards: self.shards.iter().map(|shard| shard.view()).collect(),
+        }
     }
 
     fn abort_held(&self, token: u64, held: &[usize]) {
@@ -747,14 +787,7 @@ impl Database {
 
     /// Latest live revision of each id in `scope`. A tombstone hides the id.
     pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
-        let mut out = Vec::new();
-        for id in self.live_ids(scope, None, ReadView::Live) {
-            if let Some(claim) = self.fetch_latest(id, ReadView::Live) {
-                out.push(claim);
-            }
-        }
-        out.sort_by_key(|claim| (claim.id(), claim.revision()));
-        out
+        self.live_view().query(scope)
     }
 
     /// Every non-tombstone revision in `scope`, including superseded ones.
@@ -813,24 +846,7 @@ impl Database {
     pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>, view: ReadView<'_>) -> Vec<NodeId> {
         let mut ids = Vec::new();
         match view {
-            ReadView::Live => {
-                for shard in &self.shards {
-                    let loaded = shard.view();
-                    let Some(set) = loaded.live_by_scope.get(&scope) else {
-                        continue;
-                    };
-                    for id in set {
-                        if kind.is_none_or(|wanted| {
-                            loaded
-                                .latest
-                                .get(id)
-                                .is_some_and(|claim| claim.kind() == wanted)
-                        }) {
-                            ids.push(*id);
-                        }
-                    }
-                }
-            }
+            ReadView::Live => return self.live_view().live_ids(scope, kind),
             ReadView::Sealed(cut) => {
                 for shard in &self.shards {
                     let loaded = shard.view();
@@ -868,25 +884,7 @@ impl Database {
     ) -> Vec<NodeId> {
         let mut ids = Vec::new();
         match view {
-            ReadView::Live => {
-                let key = TagIndexKey { scope, tag, value };
-                for shard in &self.shards {
-                    let loaded = shard.view();
-                    let Some(set) = loaded.tags.get(&key) else {
-                        continue;
-                    };
-                    for id in set {
-                        if kind.is_none_or(|wanted| {
-                            loaded
-                                .latest
-                                .get(id)
-                                .is_some_and(|claim| claim.kind() == wanted)
-                        }) {
-                            ids.push(*id);
-                        }
-                    }
-                }
-            }
+            ReadView::Live => return self.live_view().find_by_tag(scope, kind, tag, value),
             ReadView::Sealed(cut) => {
                 for shard in &self.shards {
                     let loaded = shard.view();
@@ -1074,6 +1072,107 @@ impl Database {
         self.shards
             .iter()
             .flat_map(|shard| shard.snapshot())
+            .collect()
+    }
+}
+
+/// Every shard's live view, loaded together by [`Database::live_view`].
+///
+/// A held `LiveView` keeps its picture: later commits do not change it.
+#[derive(Clone)]
+pub struct LiveView {
+    shards: Vec<std::sync::Arc<crate::shard_view::ShardView>>,
+}
+
+impl LiveView {
+    fn shard(&self, id: NodeId) -> &crate::shard_view::ShardView {
+        &self.shards[shard_index(id, self.shards.len())]
+    }
+
+    /// Latest revision of `id`. A tombstone is absent.
+    pub fn fetch_latest(&self, id: NodeId) -> Option<Claim> {
+        self.shard(id)
+            .latest
+            .get(&id)
+            .filter(|claim| !claim.tombstone())
+            .cloned()
+    }
+
+    /// Every stored revision of `id`, revision order.
+    pub fn fetch(&self, id: NodeId) -> Vec<Claim> {
+        let mut claims = crate::shard_view::claims_for(self.shard(id), id);
+        claims.sort_by_key(Claim::revision);
+        claims
+    }
+
+    /// Revisions of `id` since the last tombstone, oldest first.
+    pub fn history(&self, id: NodeId) -> Vec<Claim> {
+        let mut claims = self.fetch(id);
+        if let Some(at) = claims.iter().rposition(Claim::tombstone) {
+            claims.split_off(at + 1)
+        } else {
+            claims
+        }
+    }
+
+    /// Live ids in `scope`, optionally of one kind, sorted.
+    pub fn live_ids(&self, scope: SpaceId, kind: Option<&Kind>) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        for loaded in &self.shards {
+            let Some(set) = loaded.live_by_scope.get(&scope) else {
+                continue;
+            };
+            for id in set {
+                if kind.is_none_or(|wanted| {
+                    loaded
+                        .latest
+                        .get(id)
+                        .is_some_and(|claim| claim.kind() == wanted)
+                }) {
+                    ids.push(*id);
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Live ids in `scope` whose latest revision has `tag` = `value`, sorted.
+    pub fn find_by_tag(
+        &self,
+        scope: SpaceId,
+        kind: Option<&Kind>,
+        tag: TagId,
+        value: u64,
+    ) -> Vec<NodeId> {
+        let key = TagIndexKey { scope, tag, value };
+        let mut ids = Vec::new();
+        for loaded in &self.shards {
+            let Some(set) = loaded.tags.get(&key) else {
+                continue;
+            };
+            for id in set {
+                if kind.is_none_or(|wanted| {
+                    loaded
+                        .latest
+                        .get(id)
+                        .is_some_and(|claim| claim.kind() == wanted)
+                }) {
+                    ids.push(*id);
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Latest live revision of each id in `scope`, id order.
+    pub fn query(&self, scope: SpaceId) -> Vec<Claim> {
+        self.live_ids(scope, None)
+            .into_iter()
+            .filter_map(|id| self.fetch_latest(id))
             .collect()
     }
 }

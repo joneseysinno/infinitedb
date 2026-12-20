@@ -483,3 +483,39 @@ or zero-filled shard or commit-log tail past that length as crash residue
 and truncates it. A bad record below the checkpointed length is corruption
 and fails open. A 0.5.1 directory has no `checkpoint.bin`; the same loader
 then treats a stop past the last decodable record as a torn tail.
+
+### D-050-26 — A checkpoint floor belongs to one tail
+
+A seal writes the tail into a block, fsyncs the block directory, and then
+truncates the tail. A checkpoint's tail length is therefore a floor only for
+the tail it measured. `meta/checkpoint.bin` version 2 (`IDB_CKP2`) records
+each shard's next block number beside its tail length. On open, a block
+numbered at or above that number was sealed after the checkpoint, and that
+shard's floor no longer applies: a tail shorter than the old length is a new
+tail, and the WAL replays any claims it lost. Without such a block, a bad
+record below the floor is still corruption and fails open. A version 1
+record has no block numbers and keeps the D-050-25 rule. Automatic seals no
+longer run inside `PublishHold`; the commit asks each shard to seal after the
+publish, and a failed seal is reported through `checkpoint_health` instead
+of failing a commit that is already durable and visible (audit C2).
+
+### D-050-27 — Live reads across shards see whole intents
+
+D-050-21 promised that a reader sees all of an intent or none of it, but each
+shard published its own view, so a read across shards could see one shard
+after a commit and another before it (audit C3). An intent that spans
+shards now publishes every shard view while holding `publish_gate`
+exclusive. `Database::live_view` and `InfiniteDb::live_view` load every
+shard's view while holding it shared and return a `LiveView`: every read
+through one `LiveView` sees whole intents and keeps its picture while held.
+`live_ids`, `find_by_tag`, and `query` with `ReadView::Live` read through
+one `LiveView` each. Two separate calls are two pictures; use one
+`LiveView` for reads that must agree.
+
+The exclusive section is only the in-memory publish: tail writes happen
+before it and seals after it. A one-shard intent is one pointer swap and
+does not take the gate, so INV-WRITE-LOCAL still holds for writers whose
+intents stay in one shard. Two intents that each span shards serialize only
+for their publish step, and the lock audit counts that as a shared
+acquisition. Live index reads (`incident`, chart, judgments) are separate
+structures and are not covered by `LiveView`.

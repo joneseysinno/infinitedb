@@ -107,6 +107,15 @@ impl InfiniteDb {
             .collect()
     }
 
+    /// Every shard's live view as one picture.
+    ///
+    /// Reads through the returned [`crate::LiveView`] see each committed
+    /// intent entirely or not at all, across shards, and keep that picture
+    /// while it is held. Two separate `fetch_latest` calls are two pictures.
+    pub fn live_view(&self) -> crate::LiveView {
+        self.inner.live_view()
+    }
+
     /// Latest revision of `id` admitted by `view`. A tombstone is absent.
     pub fn fetch_latest(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
         self.inner.fetch_latest(id, view)

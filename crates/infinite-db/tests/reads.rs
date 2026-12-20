@@ -687,3 +687,123 @@ fn f13_scope_and_commit_cost() {
         median_ns(long_puts),
     );
 }
+
+/// C3: a reader that looks at two shards while two-shard intents commit.
+/// Each commit writes the same counter into an id on each shard; a reader
+/// that sees the two counters differ has seen half of an intent.
+#[test]
+fn a_live_view_never_sees_half_of_a_cross_shard_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(InfiniteDb::open(dir.path()).unwrap());
+    let (left, right) = two_shard_ids();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut torn = 0u64;
+            let mut reads = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let view = db.live_view();
+                let a = view.fetch_latest(NodeId::from_raw(left));
+                let b = view.fetch_latest(NodeId::from_raw(right));
+                if a.map(|c| c.payload().to_vec()) != b.map(|c| c.payload().to_vec()) {
+                    torn += 1;
+                }
+                reads += 1;
+            }
+            (torn, reads)
+        })
+    };
+    let session = db.open_session().unwrap();
+    for n in 0..1_500u32 {
+        let payload = n.to_be_bytes().to_vec();
+        db.assert_claim(&session, member(left, payload.clone()))
+            .unwrap();
+        db.assert_claim(&session, member(right, payload)).unwrap();
+        db.commit(&session).unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (torn, reads) = reader.join().unwrap();
+    assert!(reads > 0);
+    assert_eq!(torn, 0, "{torn} of {reads} reads saw half a commit");
+}
+
+/// C3: `live_ids` spans every shard. Each commit adds a pair of new ids on
+/// two shards, so a whole picture always holds an even count.
+#[test]
+fn live_ids_never_count_half_of_a_cross_shard_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(InfiniteDb::open(dir.path()).unwrap());
+    let scope = SpaceId(7);
+    let mut pairs = Vec::new();
+    let mut next = 1u128;
+    while pairs.len() < 600 {
+        let a = next;
+        let mut b = a + 1;
+        while shard_index(NodeId::from_raw(b), 8) == shard_index(NodeId::from_raw(a), 8) {
+            b += 1;
+        }
+        pairs.push((a, b));
+        next = b + 1;
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut odd = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if db.live_ids(scope, None, ReadView::Live).len() % 2 == 1 {
+                    odd += 1;
+                }
+            }
+            odd
+        })
+    };
+    let session = db.open_session().unwrap();
+    for (a, b) in pairs {
+        for id in [a, b] {
+            db.assert_claim(
+                &session,
+                Claim::new(
+                    NodeId::from_raw(id),
+                    RevisionId::ZERO,
+                    scope,
+                    Kind::new("member"),
+                ),
+            )
+            .unwrap();
+        }
+        db.commit(&session).unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(reader.join().unwrap(), 0);
+    assert_eq!(db.live_ids(scope, None, ReadView::Live).len(), 1_200);
+}
+
+#[test]
+fn a_held_live_view_keeps_its_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = InfiniteDb::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    db.assert_claim(&session, member(1, vec![1])).unwrap();
+    db.commit(&session).unwrap();
+    let before = db.live_view();
+    db.assert_claim(&session, member(1, vec![2])).unwrap();
+    db.assert_claim(&session, member(2, vec![2])).unwrap();
+    db.commit(&session).unwrap();
+    assert_eq!(
+        before.fetch_latest(NodeId::from_raw(1)).unwrap().payload(),
+        &[1]
+    );
+    assert!(before.fetch_latest(NodeId::from_raw(2)).is_none());
+    assert_eq!(before.live_ids(SpaceId(1), None).len(), 1);
+    let after = db.live_view();
+    assert_eq!(
+        after.fetch_latest(NodeId::from_raw(1)).unwrap().payload(),
+        &[2]
+    );
+    assert_eq!(after.history(NodeId::from_raw(1)).len(), 2);
+    assert_eq!(after.query(SpaceId(1)).len(), 2);
+}
