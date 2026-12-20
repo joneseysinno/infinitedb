@@ -267,7 +267,7 @@ its cost grows with shards and sessions, so with one-claim commits it took
 most of the wall time.
 
 
-## Evictable sealed blocks (2026-12-20, D-050-50)
+## Evictable sealed blocks (2026-12-20, D-050-51)
 
 Full HITOS file, 8 shards, batch 1000, reverse index all, 1 writer, same
 4-vCPU machine. "Before" is main at b923c2a (Phase 0 profile); "after" is

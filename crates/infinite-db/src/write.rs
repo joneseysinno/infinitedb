@@ -1248,7 +1248,7 @@ impl Database {
                 }
                 keys.push((*id, meta.revision));
             }
-            // One decode per page touched, not one per id (D-050-50).
+            // One decode per page touched, not one per id (D-050-51).
             out.extend(claims_at(&loaded, &keys));
         }
         out.sort_by_key(|claim| (claim.id(), claim.revision()));
@@ -1332,7 +1332,7 @@ impl Database {
     }
 
     /// What the sealed-block cache holds and how often reads missed it
-    /// (D-050-50).
+    /// (D-050-51).
     pub fn block_cache_stats(&self) -> crate::block_cache::BlockCacheStats {
         self.block_cache.stats()
     }
@@ -1385,7 +1385,7 @@ impl Database {
     }
 
     /// Turns feed keys into claims through the shard views, for the feed
-    /// index, which keeps keys only (D-050-50).
+    /// index, which keeps keys only (D-050-51).
     pub(crate) fn feed_resolver(&self) -> FeedResolver {
         FeedResolver {
             shards: self.shards.clone(),
@@ -1546,7 +1546,7 @@ impl LiveView {
                     (!meta.tombstone).then_some((*id, meta.revision))
                 })
                 .collect();
-            // One decode per page touched, not one per id (D-050-50).
+            // One decode per page touched, not one per id (D-050-51).
             out.extend(claims_at(loaded, &keys));
         }
         out.sort_by_key(Claim::id);

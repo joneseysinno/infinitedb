@@ -124,7 +124,7 @@ justified: lookup has to be exact, and the block is already sorted by
 filters on open and replaced atomically with the shard view on seal and
 compaction.
 
-**Amended by D-050-50.** The map and the in-memory filters are gone. Each
+**Amended by D-050-51.** The map and the in-memory filters are gone. Each
 revision's row in the shard view names the block that holds it, so a
 lookup goes to exactly one block and binary searches it. The block file
 still stores the sorted id list, and decode still checks it.
@@ -950,7 +950,26 @@ least 20 times that one's measured cost, and still runs at 64 times the
 count, which bounds WAL replay. The same probe then runs 11.6k commits/s.
 `None` restores the count alone. Checkpoints on seal, compact, close and
 drop are not paced.
-### D-050-50 — Durable sealed blocks leave memory
+### D-050-50 — A session opened after a commit stamps after it
+
+Every session has its own hybrid logical clock, and stamps order by
+(physical ms, logical, session, sequence). Clocks shared nothing, so a
+session opened after another session's commit could stamp *before* it:
+inside one millisecond, where a fresh clock's logical counter starts at 0
+while the older clock's had climbed, or when the older clock had received
+a stamp ahead of the wall clock. "Latest" then picked the older claim. The
+faster small commits of D-050-49 made the same-millisecond case common; it
+showed up as a flaky reader test (`the_three_sources_agree_and_follow_revisions`).
+
+The database now keeps the newest stamp any commit in this process has
+published, and `open_session` hydrates the new session's clock past it
+(`receive`). So commit happens-before open implies stamp order. Sessions
+that are open at the same time still race, as before: concurrent writes
+have no causal order and the stamp decides. The seed is per process; a
+reopen starts from zero, which is safe while the wall clock moves forward
+across the restart.
+
+### D-050-51 — Durable sealed blocks leave memory
 
 Durable means disposable. Once a block is synced, renamed and its directory
 synced, its decoded claims may leave memory: the file is the copy.
@@ -998,23 +1017,3 @@ gone; both counts come from the revision list.
 Open still decodes every block once, to derive the in-memory indexes. Until
 indexes are stored on disk, memory at steady state is bounded only for
 claim bodies, not for the per-revision rows and index entries.
-
-
-### D-050-50 — A session opened after a commit stamps after it
-
-Every session has its own hybrid logical clock, and stamps order by
-(physical ms, logical, session, sequence). Clocks shared nothing, so a
-session opened after another session's commit could stamp *before* it:
-inside one millisecond, where a fresh clock's logical counter starts at 0
-while the older clock's had climbed, or when the older clock had received
-a stamp ahead of the wall clock. "Latest" then picked the older claim. The
-faster small commits of D-050-49 made the same-millisecond case common; it
-showed up as a flaky reader test (`the_three_sources_agree_and_follow_revisions`).
-
-The database now keeps the newest stamp any commit in this process has
-published, and `open_session` hydrates the new session's clock past it
-(`receive`). So commit happens-before open implies stamp order. Sessions
-that are open at the same time still race, as before: concurrent writes
-have no causal order and the stamp decides. The seed is per process; a
-reopen starts from zero, which is safe while the wall clock moves forward
-across the restart.

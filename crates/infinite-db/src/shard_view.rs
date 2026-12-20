@@ -3,7 +3,7 @@
 //! Readers load an `Arc`. New tail claims are appended as their own segment,
 //! sharing the previous block list and maps.
 //!
-//! The view keeps no claim bodies for sealed claims (D-050-50). Each id's
+//! The view keeps no claim bodies for sealed claims (D-050-51). Each id's
 //! revision list says, per revision, which block holds it, so a point read
 //! goes straight to one block and binary searches it, and a sealed block's
 //! decoded claims can leave memory. Seal moves the tail's revisions to the
@@ -46,7 +46,7 @@ pub struct RevisionMeta {
     pub scope: SpaceId,
     pub kind: Kind,
     /// The local number of the block that holds this revision, or
-    /// [`IN_TAIL`]. This is the shard's id → block index (D-050-50).
+    /// [`IN_TAIL`]. This is the shard's id → block index (D-050-51).
     pub block: u64,
     /// The revision's tags, so tag reads and the latest-tag index need no
     /// claim body. `None` when it has none.
@@ -259,7 +259,7 @@ impl RevisionMeta {
 /// Most tag index keys name one claim (a step number, a GUID hash), and an
 /// `imbl` set allocates a 32-slot node for its first element, about 1.2 KB
 /// for one id. That was the largest single holder of heap on the HITOS IFC
-/// model (D-050-50). Two to [`IdSet::FEW`] ids are a shared sorted slice;
+/// model (D-050-51). Two to [`IdSet::FEW`] ids are a shared sorted slice;
 /// past that, a persistent set.
 #[derive(Clone, Debug, Default)]
 pub enum IdSet {
@@ -516,7 +516,7 @@ impl ShardViewHandle {
 
     /// The whole tail became `sealed`, the newest of `blocks`. Every map
     /// but the revision rows is unchanged; those rows now name the block.
-    /// The cost is the sealed claims, not the shard (D-050-50).
+    /// The cost is the sealed claims, not the shard (D-050-51).
     pub fn publish_sealed(&self, blocks: &[SealedBlock], sealed: &SealedBlock) {
         let prev = self.view.load_full();
         let mut revisions = (*prev.revisions).clone();

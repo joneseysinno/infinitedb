@@ -6,7 +6,7 @@
 //! search the ordinary run; place claims carry a small sorted
 //! `(id, revision) → offset` table of their own.
 //!
-//! A block's claims are evictable once the block is durable (D-050-50).
+//! A block's claims are evictable once the block is durable (D-050-51).
 //! [`SealedBlock`] is a shared handle: the decoded claims either stay pinned
 //! in the handle or leave memory. An evicted block is read back a page at a
 //! time: the handle keeps a [`Layout`], one small row per page of about
@@ -19,7 +19,7 @@
 //! reads it.
 //!
 //! There is no per-block id filter in memory: each revision's metadata in the
-//! shard view names the block that holds it (D-050-50). The block file still
+//! shard view names the block that holds it (D-050-51). The block file still
 //! stores the sorted id list, which decode checks against the claims.
 
 use std::path::PathBuf;
@@ -350,7 +350,7 @@ impl SealedBlock {
     /// immutable, checksummed, and deleted only after every handle to them
     /// is pinned, so this means the file was changed or removed outside the
     /// database. Answering without the block would report its claims as
-    /// absent, which is worse than stopping (D-050-50).
+    /// absent, which is worse than stopping (D-050-51).
     pub fn decoded(&self) -> Arc<DecodedBlock> {
         if let Some(pinned) = self.0.pinned.load_full() {
             return pinned;

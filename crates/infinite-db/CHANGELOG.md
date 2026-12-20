@@ -47,7 +47,7 @@ partition count is chosen at each open.
 - A revision that points an edge at another node retires the old row in
   the old node's partition; the global worker keeps one `u64` per claim id
   to know where a claim's rows went.
-Sealed blocks leave memory once they are durable (D-050-50). A heap
+Sealed blocks leave memory once they are durable (D-050-51). A heap
 profile of the full HITOS IFC model showed where memory went; this
 release removes the duplicates it found and lets the rest be evicted.
 On the full HITOS model (1.1M claims) the write takes 26.8 s instead of

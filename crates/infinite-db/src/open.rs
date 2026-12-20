@@ -68,7 +68,7 @@ pub struct OpenOptions {
     pub reverse_index: crate::options::ReverseIndex,
     /// Bytes of decoded sealed blocks to keep in memory, shared by every
     /// shard. Past it, the least recently used blocks leave memory and are
-    /// decoded from their files again when read (D-050-50). `None` (the
+    /// decoded from their files again when read (D-050-51). `None` (the
     /// default) keeps every block decoded, as before. Not stored.
     pub block_cache_bytes: Option<u64>,
     /// Incidence partitions to derive into, each on its own thread. Zero

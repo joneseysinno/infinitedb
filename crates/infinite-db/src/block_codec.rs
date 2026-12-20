@@ -61,7 +61,7 @@ fn write_decoded(path: &Path, id: BlockId, block: &DecodedBlock) -> io::Result<L
 }
 
 /// Read one page of a block file back and check it against the sum taken
-/// when the block was written or opened (D-050-50).
+/// when the block was written or opened (D-050-51).
 pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Claim>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path)?;
@@ -327,7 +327,7 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
                 .collect();
             let trimmed = SealedBlock::seal(block.id().shard, block.id().local, claims);
             // The file must hold what memory holds: an evicted block is
-            // read back from it (D-050-50). The claims dropped here are
+            // read back from it (D-050-51). The claims dropped here are
             // durable in a newer block, so rewriting in place loses none.
             let layout = write_block(&path, &trimmed)?;
             (trimmed, layout)
