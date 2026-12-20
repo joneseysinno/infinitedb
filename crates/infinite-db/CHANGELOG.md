@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Shards split while the database is open (D-050-53). `Database::split_live(shard)`
+copies the shard's sealed blocks with commits running, pauses commits
+only to move the rest, and swaps the router and shards in one step.
+Splitting a 125,000-claim shard took 0.76 s, and the longest commit waited
+10.8 ms.
+
+- `Database::routing()` now returns `Arc<Router>`, because the router can
+  change while the database is open.
+- Open removes shard files the router does not name (a split's parent, or
+  a child of a split that crashed before its commit).
+
 Commits can be visible at once and durable within a bound (D-050-52).
 `OpenOptions::durability_window: Some(d)` (embedded mode, default `None`)
 writes each commit's log without an fsync and flushes all sessions within

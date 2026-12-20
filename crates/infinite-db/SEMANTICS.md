@@ -1057,3 +1057,37 @@ Measured (ifcbench `pct:1`, one claim per commit, 4 vCPU, 5 ms window):
 14.0k to 18.9k. Batches of 1,000 are unchanged. Removing the log fsync
 outright gave about the same numbers, so the window recovers nearly all of
 the flush cost.
+
+### D-050-53 — A shard splits while the database stays open
+
+`Database::split_live(shard)` (embedded mode) splits a live shard into
+two under new ids, with commits running. The router and the shard queues
+now sit in one `Layout` that is swapped as a whole, and every operation
+loads it once, so no operation mixes one router with another's shards.
+
+1. **Copy, commits running.** The parent's sealed blocks are split into
+   child blocks by the router's next bit, newest first so a claim a
+   crashed compaction left twice is taken once. The children start and
+   load those blocks. Seal and compact wait (they share a split gate), so
+   no block is rewritten meanwhile.
+2. **The rest, commits paused.** Under the commit gate: blocks the parent
+   sealed during the copy and its unsealed tail go into the children's
+   tails, oldest first, through the normal hold, flush (synced) and
+   publish path. Then one checkpoint names the old shards and the
+   children, which makes every published claim durable and gives each tail
+   a floor on either side of the next step.
+3. **Commit point.** `meta/routing.bin` is renamed (format 7). Then the
+   layout swaps.
+
+A crash before the rename keeps the old layout; the children's files are
+unnamed. After it, the children are recovered from their blocks and
+floors, and logs replay as usual. Open now removes shard files the router
+does not name: a split's parent, or a child of a split that crashed. A
+view taken before the split keeps reading the parent until it is dropped.
+A feed stream resolves keys through the current layout.
+
+Measured on 4 vCPU, splitting one of 8 shards while one session commits
+one claim at a time: with 125,000 claims in the shard the split took
+0.76 s and the longest commit waited 10.8 ms (p99 1.5 ms); with 25,000,
+0.11 s and 7.2 ms. Loading the children inside the pause cost 420 ms at
+125,000 claims, which is why they start before it.

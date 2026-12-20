@@ -138,6 +138,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let shard_count = options.shard_count.max(1);
     format::settle_shard_count(root, shard_count)?;
     let router = settle_router(root, shard_count)?;
+    remove_unrouted_shards(root, &router)?;
     let shard_count = router.len();
     let mut options = options;
     options.shard_count = router.base();
@@ -391,6 +392,30 @@ fn split_frames(frames: Vec<SessionWalFrame>) -> (Vec<(Vec<Claim>, IntentCheckpo
 /// The stored router, or the depth-0 router of `base` shards, written now.
 /// A database from before D-050-48 converts here: `hash % base` is the top
 /// level of the trie, so no claim moves.
+/// Remove shard files the router does not name: a split's parent after
+/// its commit, or a child left by a split that crashed before it
+/// (D-050-48, D-050-53). Nothing reads them.
+fn remove_unrouted_shards(root: &Path, router: &Router) -> std::io::Result<()> {
+    let dir = root.join("shards");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let live: HashSet<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let stem = text.strip_suffix(".log").unwrap_or(&text);
+        let Ok(id) = stem.parse::<u16>() else {
+            continue;
+        };
+        if !live.contains(&id) {
+            crate::reshard::clear_shard_files(root, id)?;
+        }
+    }
+    Ok(())
+}
+
 fn settle_router(root: &Path, base: usize) -> Result<Router, EngineError> {
     if let Some(router) = routing::read(root)? {
         if router.base() != base {
