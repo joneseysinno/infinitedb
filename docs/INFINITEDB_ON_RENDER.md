@@ -14,6 +14,18 @@ not call the embedded API from an async task.
 Each TCP connection is one session. It carries space grants and its own cut tokens.
 A token issued to one connection is `InvalidCut` on any other.
 
+## Authentication and exposure
+
+Without `ServerConfig::auth`, every connection gets the grants passed to `Server::bind`,
+so anyone who reaches the port has them. On Render, set `auth` to a `TokenAuth` and have
+the façade send `Hello { token }` as the first request on each connection. Until a good
+`Hello`, only `Ping` is answered; a wrong token closes the connection. The pod speaks plain
+TCP: keep it on Render's private network and terminate TLS at the façade.
+
+`ServerConfig::idle_timeout` (default 300 s) closes a connection that does not finish a
+request, or does not read its response, in time. A pooled façade connection should Ping
+more often than that.
+
 ## Requests
 
 | request | needs a cut token? | reply |
@@ -26,6 +38,7 @@ A token issued to one connection is `InvalidCut` on any other.
 | `Presence`, `IterateKind` | yes | absence and frame resolution |
 | `Subscribe { cursor, limit }` | no | the next feed chunk, in `(session, revision)` order |
 | `Fork`, `Merge` | no | branch id, or how many claims the merge applied |
+| `Hello { token }` | no | `Welcome`, or `Unauthorized` and the connection closes |
 
 A missing token is `CutRequired`. A cursor older than the retention floor is
 `BehindRetention` and the response contains no claims. The reader rebuilds from a sealed

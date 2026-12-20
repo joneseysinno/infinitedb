@@ -44,6 +44,10 @@ required-features = ["server"]
 name = "server_wire"
 required-features = ["server"]
 
+[[test]]
+name = "server_hardening"
+required-features = ["server"]
+
 [[example]]
 name = "flow_vector_reader"
 required-features = ["reader-sdk"]

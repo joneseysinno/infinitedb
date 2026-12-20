@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+The `server` feature is hardened against hostile clients (audit C1).
+
+- Every element count in a request, a response, a claim, or a vector key is
+  checked against the bytes left before anything is allocated. A short frame
+  that claimed billions of elements used to abort the process.
+- A frame's buffer grows with the bytes that arrive, so an announced 64 MiB
+  frame that never arrives costs nothing.
+- `ServerConfig::idle_timeout` (default 300 s) closes a connection that does
+  not finish a request, or does not read a response, in time. Its slot goes
+  back to the pool.
+- The server takes a connection slot before `accept`, and a failed `accept`
+  (for example EMFILE) is retried instead of ending `run`.
+- Opt-in token auth: `ServerConfig::auth` holds a `TokenAuth` that maps each
+  token to grants. A connection then answers only `Ping` until a `Hello` with
+  a known token arrives. A wrong token closes the connection. Tokens are kept
+  as blake3 digests and `AuthToken`'s `Debug` does not print them.
+
+### Breaking
+
+- `Request` gains `Hello { token }` (wire tag 14) and `Response` gains
+  `Welcome` (wire tag 11). Exhaustive matches need the new arms.
+- `ServerConfig` gains `idle_timeout` and `auth`. Struct literals need
+  `..ServerConfig::default()`.
+
 ## 0.5.2
 
 Embedded `commit` fsyncs the session WAL once (feedback F-11, D-050-23).

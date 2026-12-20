@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::api::{Request, Response};
-use super::codec::{self, MAX_FRAME};
+use super::codec::{self, FRAME_PREALLOC, MAX_FRAME};
 
 pub fn write_request<W: Write>(sink: &mut W, request: &Request) -> io::Result<()> {
     codec::write_payload(sink, &codec::encode_request(request)?)
@@ -68,7 +68,14 @@ async fn read_async<R: AsyncRead + Unpin>(src: &mut R) -> io::Result<Vec<u8>> {
             "frame exceeds 64 MiB",
         ));
     }
-    let mut payload = vec![0u8; len];
-    src.read_exact(&mut payload).await?;
+    // Grow with the bytes that arrive instead of trusting the prefix.
+    let mut payload = Vec::with_capacity(len.min(FRAME_PREALLOC));
+    src.take(len as u64).read_to_end(&mut payload).await?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "frame ended before its length",
+        ));
+    }
     Ok(payload)
 }

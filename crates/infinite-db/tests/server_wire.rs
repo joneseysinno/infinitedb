@@ -93,6 +93,9 @@ fn samples() -> Vec<Request> {
             branch: BranchId(2),
             strategy: MergeStrategy::PreferTarget,
         },
+        Request::Hello {
+            token: infinite_db::AuthToken::new(b"a-token-of-16-bytes".to_vec()),
+        },
     ]
 }
 
@@ -117,6 +120,7 @@ fn every_request_and_error_roundtrips() {
         },
         Response::Forked(BranchId(2)),
         Response::Merged { applied: 0 },
+        Response::Welcome,
         Response::Error(ApiError::CutRequired),
         Response::Error(ApiError::InvalidCut),
         Response::Error(ApiError::Unauthorized),

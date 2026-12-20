@@ -17,9 +17,12 @@ use crate::session::VersionVector;
 use crate::void::Presence;
 
 use super::api::{ApiError, Request, Response, WireSpan};
+use super::auth::AuthToken;
 
 pub const VERSION: u8 = 1;
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// The most a frame reader allocates before the bytes arrive.
+pub(crate) const FRAME_PREALLOC: usize = 64 * 1024;
 
 struct Writer {
     buf: Vec<u8>,
@@ -122,6 +125,20 @@ impl<'a> Reader<'a> {
 
     fn remaining(&self) -> bool {
         self.at < self.buf.len()
+    }
+
+    /// A `u32` element count that the bytes left can actually hold.
+    ///
+    /// `min_bytes` is the smallest encoding of one element. A count that
+    /// claims more elements than could fit is rejected before any allocation,
+    /// so a short frame cannot ask for a huge `Vec`.
+    fn count(&mut self, min_bytes: usize) -> io::Result<usize> {
+        let count = self.u32()? as usize;
+        let left = self.buf.len() - self.at;
+        if count.saturating_mul(min_bytes.max(1)) > left {
+            return Err(truncated());
+        }
+        Ok(count)
     }
 
     fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
@@ -230,6 +247,10 @@ pub fn encode_request(request: &Request) -> io::Result<Vec<u8>> {
                 out.u64(scope.0);
             }
         }
+        Request::Hello { token } => {
+            out.u8(14);
+            out.bytes(token.as_bytes())?;
+        }
         Request::Merge { branch, strategy } => {
             out.u8(13);
             out.u64(branch.0);
@@ -278,7 +299,8 @@ pub fn decode_request(bytes: &[u8]) -> io::Result<Request> {
         },
         7 => {
             let container = NodeId::from_raw(input.u128()?);
-            let count = input.u32()? as usize;
+            // lo_bits u64 + hi_bits u64 + len_bits u16.
+            let count = input.count(18)?;
             let mut lanes = Vec::with_capacity(count);
             for _ in 0..count {
                 lanes.push(WireSpan {
@@ -306,7 +328,7 @@ pub fn decode_request(bytes: &[u8]) -> io::Result<Request> {
         },
         12 => {
             let name = input.str()?;
-            let count = input.u32()? as usize;
+            let count = input.count(8)?;
             let mut scopes = Vec::with_capacity(count);
             for _ in 0..count {
                 scopes.push(SpaceId(input.u64()?));
@@ -316,6 +338,9 @@ pub fn decode_request(bytes: &[u8]) -> io::Result<Request> {
         13 => Request::Merge {
             branch: BranchId(input.u64()?),
             strategy: strategy_of(input.u8()?)?,
+        },
+        14 => Request::Hello {
+            token: AuthToken::new(input.bytes()?.to_vec()),
         },
         _ => {
             return Err(io::Error::new(
@@ -381,6 +406,7 @@ pub fn encode_response(response: &Response) -> io::Result<Vec<u8>> {
             out.u8(9);
             out.u32(*applied as u32);
         }
+        Response::Welcome => out.u8(11),
         Response::Error(err) => {
             out.u8(10);
             put_error(&mut out, err)?;
@@ -398,7 +424,7 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<Response> {
         },
         2 => Response::Claims(take_claims(&mut input)?),
         3 => {
-            let count = input.u32()? as usize;
+            let count = input.count(16)?;
             let mut ids = Vec::with_capacity(count);
             for _ in 0..count {
                 ids.push(NodeId::from_raw(input.u128()?));
@@ -430,6 +456,7 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<Response> {
             applied: input.u32()? as usize,
         },
         10 => Response::Error(take_error(&mut input)?),
+        11 => Response::Welcome,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -463,8 +490,16 @@ pub fn read_payload<R: Read>(src: &mut R) -> io::Result<Vec<u8>> {
             "frame exceeds 64 MiB",
         ));
     }
-    let mut payload = vec![0u8; len];
-    src.read_exact(&mut payload)?;
+    // Grow with the bytes that arrive instead of trusting the prefix: a peer
+    // that announces 64 MiB and sends nothing costs nothing.
+    let mut payload = Vec::with_capacity(len.min(FRAME_PREALLOC));
+    src.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "frame ended before its length",
+        ));
+    }
     Ok(payload)
 }
 
@@ -477,7 +512,8 @@ fn put_claims(out: &mut Writer, claims: &[Claim]) -> io::Result<()> {
 }
 
 fn take_claims(input: &mut Reader<'_>) -> io::Result<Vec<Claim>> {
-    let count = input.u32()? as usize;
+    // Each claim is at least its u32 length prefix.
+    let count = input.count(4)?;
     let mut claims = Vec::with_capacity(count);
     for _ in 0..count {
         claims.push(decode_claim(input.bytes()?).map_err(codec_err)?);
@@ -495,7 +531,8 @@ fn put_vector(out: &mut Writer, vector: &VersionVector) -> io::Result<()> {
 }
 
 fn take_vector(input: &mut Reader<'_>) -> io::Result<VersionVector> {
-    let count = input.u32()? as usize;
+    // session u32 + revision u128.
+    let count = input.count(20)?;
     let mut vector = VersionVector::default();
     for _ in 0..count {
         let session = SessionId(input.u32()?);

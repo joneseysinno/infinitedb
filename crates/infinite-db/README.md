@@ -68,7 +68,10 @@ power loss, and a commit that returns `Err` is not admitted later.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue
-returns `Busy`.
+returns `Busy`. Without `ServerConfig::auth` every connection gets the bind
+grants, so bind such a server to a trusted address; with a `TokenAuth`, a
+connection must send `Hello` with a known token first. Idle connections close
+after `ServerConfig::idle_timeout`.
 
 ## From 0.4
 

@@ -83,20 +83,36 @@ pub enum Request {
         branch: BranchId,
         strategy: MergeStrategy,
     },
+    /// Authenticate the connection. The connection loop answers this before
+    /// any other request when the server has [`super::TokenAuth`]; see
+    /// [`super::ServerConfig::auth`].
+    Hello {
+        token: super::auth::AuthToken,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
     Pong,
-    Ack { revision: RevisionId },
+    Ack {
+        revision: RevisionId,
+    },
     Claims(Vec<Claim>),
     Ids(Vec<NodeId>),
     Presence(Presence),
-    Cut { token: u128 },
+    Cut {
+        token: u128,
+    },
     Feed(Vec<Claim>),
-    Committed { last: RevisionId },
+    Committed {
+        last: RevisionId,
+    },
     Forked(BranchId),
-    Merged { applied: usize },
+    Merged {
+        applied: usize,
+    },
+    /// The `Hello` token was accepted.
+    Welcome,
     Error(ApiError),
 }
 
@@ -114,6 +130,12 @@ pub enum ApiError {
 pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> Response {
     match request {
         Request::Ping => Response::Pong,
+        // The connection loop owns authentication. Reaching the executor
+        // means the server has no token auth or the connection already
+        // authenticated.
+        Request::Hello { .. } => Response::Error(ApiError::Rejected(
+            "hello is not accepted on this connection".into(),
+        )),
         Request::Assert(claim) => assert_claim(db, session, *claim),
         Request::Tombstone { id, scope, kind } => {
             if !session.can_write(scope) {
