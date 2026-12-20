@@ -1,13 +1,23 @@
 //! Deterministic claim codec. The first byte is the codec version.
+//!
+//! Version 1 is the original layout. Version 2 is version 1 followed by the
+//! absence extension (headstone, exhumation, payload state, denial, world
+//! validity; D-050-40 to D-050-42). A claim that uses none of those is still
+//! written as version 1, byte for byte, so older readers keep reading it.
 
-use crate::claim::{Claim, Endpoint};
+use crate::claim::{
+    BurialReason, Claim, Endpoint, Exhumation, Headstone, PayloadState, WorldValidity,
+};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Directionality, Kind, Polarity, Role};
 use crate::provenance::{AuthoringFrameProvenance, FrameId, Provenance};
 use crate::tags::TagSet;
 
+/// The original layout.
 pub const CLAIM_CODEC_VERSION: u8 = 1;
+/// Version 1 plus the absence extension.
+pub const CLAIM_CODEC_VERSION_ABSENCE: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimCodecError {
@@ -18,6 +28,7 @@ pub enum ClaimCodecError {
     BadDirectionality(u8),
     BadTags,
     TrailingBytes,
+    BadAbsenceTag(u8),
 }
 
 impl std::fmt::Display for ClaimCodecError {
@@ -30,6 +41,7 @@ impl std::fmt::Display for ClaimCodecError {
             ClaimCodecError::BadDirectionality(v) => write!(f, "bad directionality {v}"),
             ClaimCodecError::BadTags => f.write_str("bad tag set"),
             ClaimCodecError::TrailingBytes => f.write_str("trailing bytes after claim"),
+            ClaimCodecError::BadAbsenceTag(v) => write!(f, "bad absence extension tag {v}"),
         }
     }
 }
@@ -38,7 +50,12 @@ impl std::error::Error for ClaimCodecError {}
 
 pub fn encode_claim(claim: &Claim) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(CLAIM_CODEC_VERSION);
+    let extended = claim.has_absence_extension();
+    out.push(if extended {
+        CLAIM_CODEC_VERSION_ABSENCE
+    } else {
+        CLAIM_CODEC_VERSION
+    });
     out.extend_from_slice(&claim.id().raw().to_le_bytes());
     out.extend_from_slice(&claim.revision().stamp().pack().to_le_bytes());
     out.extend_from_slice(&claim.session().0.to_le_bytes());
@@ -75,16 +92,144 @@ pub fn encode_claim(claim: &Claim) -> Vec<u8> {
         }
     }
     out.push(u8::from(claim.tombstone()));
+    if extended {
+        encode_absence(&mut out, claim);
+    }
     out
+}
+
+fn put_revision(out: &mut Vec<u8>, revision: RevisionId) {
+    out.extend_from_slice(&revision.stamp().pack().to_le_bytes());
+}
+
+fn put_opt_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn encode_absence(out: &mut Vec<u8>, claim: &Claim) {
+    out.push(match claim.payload_state() {
+        PayloadState::Value => 0,
+        PayloadState::Pending => 1,
+        PayloadState::Blank => 2,
+    });
+    out.push(u8::from(claim.denied()));
+    match claim.headstone() {
+        None => out.push(0),
+        Some(headstone) => {
+            out.push(1);
+            match &headstone.reason {
+                BurialReason::Unstated => out.push(0),
+                BurialReason::RecordedInError => out.push(1),
+                BurialReason::Withdrawn => out.push(2),
+                BurialReason::Superseded => out.push(3),
+                BurialReason::Other(text) => {
+                    out.push(4);
+                    write_str(out, text);
+                }
+            }
+            match headstone.buries {
+                None => out.push(0),
+                Some(revision) => {
+                    out.push(1);
+                    put_revision(out, revision);
+                }
+            }
+        }
+    }
+    match claim.exhumation() {
+        None => out.push(0),
+        Some(exhumation) => {
+            out.push(1);
+            put_revision(out, exhumation.restores);
+            write_str(out, &exhumation.reason);
+        }
+    }
+    match claim.world_validity() {
+        None => out.push(0),
+        Some(world) => {
+            out.push(1);
+            put_opt_u64(out, world.from_ms);
+            put_opt_u64(out, world.to_ms);
+        }
+    }
+}
+
+struct Absence {
+    payload_state: PayloadState,
+    denied: bool,
+    headstone: Option<Headstone>,
+    exhumation: Option<Exhumation>,
+    world: Option<WorldValidity>,
+}
+
+fn decode_absence(cur: &mut Cursor<'_>) -> Result<Absence, ClaimCodecError> {
+    let payload_state = match cur.u8()? {
+        0 => PayloadState::Value,
+        1 => PayloadState::Pending,
+        2 => PayloadState::Blank,
+        other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+    };
+    let denied = match cur.u8()? {
+        0 => false,
+        1 => true,
+        other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+    };
+    let headstone = match cur.u8()? {
+        0 => None,
+        1 => {
+            let reason = match cur.u8()? {
+                0 => BurialReason::Unstated,
+                1 => BurialReason::RecordedInError,
+                2 => BurialReason::Withdrawn,
+                3 => BurialReason::Superseded,
+                4 => BurialReason::Other(cur.str()?),
+                other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+            };
+            let buries = cur.opt_revision()?;
+            Some(Headstone { reason, buries })
+        }
+        other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+    };
+    let exhumation = match cur.u8()? {
+        0 => None,
+        1 => Some(Exhumation {
+            restores: cur.revision()?,
+            reason: cur.str()?,
+        }),
+        other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+    };
+    let world = match cur.u8()? {
+        0 => None,
+        1 => Some(WorldValidity {
+            from_ms: cur.opt_u64()?,
+            to_ms: cur.opt_u64()?,
+        }),
+        other => return Err(ClaimCodecError::BadAbsenceTag(other)),
+    };
+    Ok(Absence {
+        payload_state,
+        denied,
+        headstone,
+        exhumation,
+        world,
+    })
 }
 
 pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
     if bytes.is_empty() {
         return Err(ClaimCodecError::Truncated);
     }
-    if bytes[0] != CLAIM_CODEC_VERSION {
-        return Err(ClaimCodecError::UnknownVersion(bytes[0]));
-    }
+    let extended = match bytes[0] {
+        CLAIM_CODEC_VERSION => false,
+        CLAIM_CODEC_VERSION_ABSENCE => true,
+        other => return Err(ClaimCodecError::UnknownVersion(other)),
+    };
     let mut cur = Cursor { bytes, at: 1 };
     let id = NodeId::from_raw(cur.u128()?);
     let revision = RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(cur.u128()?));
@@ -137,10 +282,15 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
         _ => return Err(ClaimCodecError::Truncated),
     };
     let tombstone = cur.u8()? != 0;
+    let absence = if extended {
+        Some(decode_absence(&mut cur)?)
+    } else {
+        None
+    };
     if cur.at != cur.bytes.len() {
         return Err(ClaimCodecError::TrailingBytes);
     }
-    Ok(Claim::new(id, revision, scope, kind)
+    let claim = Claim::new(id, revision, scope, kind)
         .with_session(session)
         .with_directionality(directionality)
         .with_endpoints(endpoints)
@@ -148,7 +298,16 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
         .with_payload(payload)
         .with_provenance(provenance)
         .with_valid_to(valid_to)
-        .with_tombstone(tombstone))
+        .with_tombstone(tombstone);
+    Ok(match absence {
+        None => claim,
+        Some(absence) => claim
+            .with_payload_state(absence.payload_state)
+            .with_denied(absence.denied)
+            .with_headstone(absence.headstone)
+            .with_exhumation(absence.exhumation)
+            .with_world_validity(absence.world),
+    })
 }
 
 fn encode_provenance(out: &mut Vec<u8>, provenance: &Provenance) {
@@ -245,6 +404,25 @@ impl Cursor<'_> {
         self.at = end;
         Ok(slice)
     }
+    fn revision(&mut self) -> Result<RevisionId, ClaimCodecError> {
+        Ok(RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(
+            self.u128()?,
+        )))
+    }
+    fn opt_revision(&mut self) -> Result<Option<RevisionId>, ClaimCodecError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.revision()?)),
+            other => Err(ClaimCodecError::BadAbsenceTag(other)),
+        }
+    }
+    fn opt_u64(&mut self) -> Result<Option<u64>, ClaimCodecError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
+            other => Err(ClaimCodecError::BadAbsenceTag(other)),
+        }
+    }
     fn str(&mut self) -> Result<String, ClaimCodecError> {
         let len = self.u32()? as usize;
         let raw = self.bytes(len)?;
@@ -327,5 +505,57 @@ mod tests {
             decode_claim(&bytes).unwrap_err(),
             ClaimCodecError::UnknownVersion(99)
         );
+    }
+
+    fn extended(seed: u64) -> Claim {
+        let base = sample(seed).with_tombstone(false);
+        match seed % 6 {
+            0 => base.with_burial(
+                BurialReason::RecordedInError,
+                Some(RevisionId::legacy(seed)),
+            ),
+            1 => base.with_burial(BurialReason::Other(format!("note {seed}")), None),
+            2 => base
+                .with_payload(Vec::new())
+                .with_payload_state(PayloadState::Pending),
+            3 => base
+                .with_payload(Vec::new())
+                .with_payload_state(PayloadState::Blank)
+                .with_denied(true),
+            4 => base.with_exhumation(Some(Exhumation {
+                restores: RevisionId::legacy(seed + 1),
+                reason: "the error call was wrong".into(),
+            })),
+            _ => base.with_world_validity(Some(WorldValidity {
+                from_ms: Some(seed),
+                to_ms: (seed % 2 == 0).then_some(seed + 100),
+            })),
+        }
+    }
+
+    #[test]
+    fn absence_extension_roundtrips_as_version_2() {
+        for seed in 0..48u64 {
+            let claim = extended(seed);
+            let bytes = encode_claim(&claim);
+            assert_eq!(bytes[0], CLAIM_CODEC_VERSION_ABSENCE, "seed {seed}");
+            assert_eq!(decode_claim(&bytes).unwrap(), claim);
+        }
+    }
+
+    #[test]
+    fn a_claim_without_the_extension_stays_version_1() {
+        let claim = sample(3);
+        assert!(!claim.has_absence_extension());
+        let bytes = encode_claim(&claim);
+        assert_eq!(bytes[0], CLAIM_CODEC_VERSION);
+        let decoded = decode_claim(&bytes).unwrap();
+        assert_eq!(decoded.burial_reason(), Some(&BurialReason::Unstated));
+    }
+
+    #[test]
+    fn a_truncated_extension_is_an_error() {
+        let bytes = encode_claim(&extended(0));
+        assert!(decode_claim(&bytes[..bytes.len() - 1]).is_err());
     }
 }

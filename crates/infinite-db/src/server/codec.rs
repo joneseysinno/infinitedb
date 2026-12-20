@@ -384,6 +384,14 @@ pub fn encode_response(response: &Response) -> io::Result<Vec<u8>> {
                     out.u8(2);
                     out.bytes(&encode_claim(claim))?;
                 }
+                Presence::Empty(claim) => {
+                    out.u8(3);
+                    out.bytes(&encode_claim(claim))?;
+                }
+                Presence::Denied(claim) => {
+                    out.u8(4);
+                    out.bytes(&encode_claim(claim))?;
+                }
             }
         }
         Response::Cut { token } => {
@@ -437,6 +445,8 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<Response> {
                 last: revision(input.u128()?),
             },
             2 => Presence::Present(Box::new(decode_claim(input.bytes()?).map_err(codec_err)?)),
+            3 => Presence::Empty(Box::new(decode_claim(input.bytes()?).map_err(codec_err)?)),
+            4 => Presence::Denied(Box::new(decode_claim(input.bytes()?).map_err(codec_err)?)),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

@@ -113,6 +113,14 @@ fn every_request_and_error_roundtrips() {
         Response::Claims(vec![member(3, 9)]),
         Response::Ids(vec![NodeId::from_raw(3)]),
         Response::Presence(infinite_db::Presence::Silent),
+        Response::Presence(infinite_db::Presence::Empty(Box::new(
+            member(4, 0)
+                .with_payload(Vec::new())
+                .with_payload_state(infinite_db::claim::PayloadState::Pending),
+        ))),
+        Response::Presence(infinite_db::Presence::Denied(Box::new(
+            member(5, 1).with_denied(true),
+        ))),
         Response::Cut { token: 11 },
         Response::Feed(vec![member(3, 9)]),
         Response::Committed {

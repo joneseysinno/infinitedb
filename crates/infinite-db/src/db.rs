@@ -83,6 +83,44 @@ impl InfiniteDb {
         )
     }
 
+    /// Bury `id` with a headstone that says why (D-050-40). `buries` names
+    /// the revision being buried, when the caller knows it. History is kept.
+    pub fn bury(
+        &self,
+        session: &WriteSession,
+        id: NodeId,
+        scope: SpaceId,
+        kind: Kind,
+        reason: crate::claim::BurialReason,
+        buries: Option<crate::ids::RevisionId>,
+    ) -> Result<RevisionId, EngineError> {
+        self.inner.assert_claim(
+            session,
+            Claim::new(id, RevisionId::ZERO, scope, kind).with_burial(reason, buries),
+        )
+    }
+
+    /// Restore a buried claim: `claim` is the restored content, written as a
+    /// new revision that names the buried revision it restores and why.
+    pub fn exhume(
+        &self,
+        session: &WriteSession,
+        claim: Claim,
+        restores: crate::ids::RevisionId,
+        reason: impl Into<String>,
+    ) -> Result<RevisionId, EngineError> {
+        self.inner.assert_claim(
+            session,
+            claim
+                .with_tombstone(false)
+                .with_headstone(None)
+                .with_exhumation(Some(crate::claim::Exhumation {
+                    restores,
+                    reason: reason.into(),
+                })),
+        )
+    }
+
     /// Sync the session WAL once and publish the pending group.
     ///
     /// On the embedded profile the WAL is the durability boundary. Shard logs

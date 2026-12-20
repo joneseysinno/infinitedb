@@ -4,7 +4,12 @@
 //! - **Silent**: no claim about the id exists at the cut. Silence is
 //!   open-world: it means nobody has spoken, never that the answer is false.
 //! - **Buried**: the latest revision is a tombstone. The history stays.
-//! - **Present**: the latest revision is a live claim.
+//! - **Empty**: the latest revision declares the id and kind; its value is
+//!   pending (D-050-41).
+//! - **Denied**: the latest revision asserts that the subject has none
+//!   (D-050-42).
+//! - **Present**: the latest revision is a live claim with a value, which
+//!   may be blank on purpose.
 //!
 //! "Void" is reserved for space: bounded, allotted capacity that holds
 //! nothing and is ready for use. It is not a ledger state.
@@ -22,8 +27,12 @@ pub enum Presence {
     Silent,
     /// The latest revision is a tombstone; `last` is its revision.
     Buried { last: RevisionId },
-    /// The latest revision is a live claim.
+    /// The latest revision is a live claim with a value (possibly blank).
     Present(Box<Claim>),
+    /// The latest revision is declared with its value pending.
+    Empty(Box<Claim>),
+    /// The latest revision denies: its subject has none.
+    Denied(Box<Claim>),
 }
 
 impl Presence {
@@ -39,10 +48,20 @@ impl Presence {
         matches!(self, Presence::Present(_))
     }
 
-    /// The live claim, when there is one.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Presence::Empty(_))
+    }
+
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Presence::Denied(_))
+    }
+
+    /// The live claim, when there is one: present, empty or denied.
     pub fn claim(&self) -> Option<&Claim> {
         match self {
-            Presence::Present(claim) => Some(claim),
+            Presence::Present(claim) | Presence::Empty(claim) | Presence::Denied(claim) => {
+                Some(claim)
+            }
             _ => None,
         }
     }
@@ -54,8 +73,14 @@ impl Presence {
 #[non_exhaustive]
 pub enum Standing {
     Silent,
-    Buried { last: RevisionId },
-    Live { revision: RevisionId },
+    /// Buried at `last`.
+    Buried {
+        last: RevisionId,
+    },
+    /// Live (present, empty or denied) at `revision`.
+    Live {
+        revision: RevisionId,
+    },
 }
 
 impl Standing {
@@ -83,9 +108,11 @@ impl Presence {
         match self {
             Presence::Silent => Standing::Silent,
             Presence::Buried { last } => Standing::Buried { last: *last },
-            Presence::Present(claim) => Standing::Live {
-                revision: claim.revision(),
-            },
+            Presence::Present(claim) | Presence::Empty(claim) | Presence::Denied(claim) => {
+                Standing::Live {
+                    revision: claim.revision(),
+                }
+            }
         }
     }
 }
@@ -156,6 +183,8 @@ pub fn latest_presence(latest: Option<Claim>) -> Presence {
         Some(claim) if claim.tombstone() => Presence::Buried {
             last: claim.revision(),
         },
+        Some(claim) if claim.denied() => Presence::Denied(Box::new(claim)),
+        Some(claim) if claim.is_pending() => Presence::Empty(Box::new(claim)),
         Some(claim) => Presence::Present(Box::new(claim)),
     }
 }

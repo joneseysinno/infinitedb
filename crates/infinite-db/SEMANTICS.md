@@ -667,3 +667,46 @@ live at a revision) rather than an `Option` of a revision. The reader's
 `FeedSource::presence` and `FeedSource::buried` expose the buried ids that
 its join already kept.
 
+### D-050-40 — A tombstone carries a headstone; exhumation names its grave
+
+A tombstone may carry a `Headstone`: a `BurialReason` (unstated, recorded
+in error, withdrawn, superseded, or other words) and the revision it buries.
+A tombstone written without one, including every tombstone written before
+this decision, reads as `BurialReason::Unstated`. `InfiniteDb::bury` writes
+one. Restoring a buried claim is an exhumation: a live revision that names
+the buried revision it restores and why (`InfiniteDb::exhume`). Presence
+reports the restored claim as present, and history shows the burial and the
+exhumation; nothing is removed. Exhumation is allowed whatever the burial
+reason. Restoring a claim buried as recorded in error must say why the
+error call was wrong; validation is local, so it checks that the reason is
+not empty and leaves its content to the writer. Validation refuses a
+headstone on a claim that is not a tombstone, an exhumation that is itself
+a tombstone, and an empty reason.
+
+### D-050-41 — Empty and blank are payload states
+
+A claim's `PayloadState` is `Value` (the bytes are the value; zero bytes is
+a zero-length value), `Pending` (empty: the idea is declared and its value
+is still to come) or `Blank` (answered with nothing, on purpose). Pending
+and blank carry no bytes. The latest revision being pending makes the id
+`Presence::Empty`; blank stays `Presence::Present`. A later revision with a
+value moves the id from empty to present. Template-driven empty, where a
+template expects a variable that a worksheet has not said, is computed by
+the reader, not stored (`infinite_db_reader::expect`).
+
+### D-050-42 — Denial and world validity
+
+A claim may be a denial (`Claim::with_denied`): it asserts that its subject
+has none, with its own provenance, and can be buried like any claim. The
+latest revision being a denial makes the id `Presence::Denied`. A tombstone
+or a pending claim cannot be a denial. `WorldValidity` gives when a claim
+holds in the world, in Unix milliseconds; `to_ms` set means it has ended.
+That is world time. Revisions and `valid_to` are ledger time, which says
+when the ledger vouched for the claim. An ended claim is still present.
+
+The claim codec has a version 2: version 1 followed by these fields. A
+claim that uses none of them is still written as version 1, byte for byte.
+The server wire keeps version 1 and adds presence tags 3 (empty) and 4
+(denied); an older client reading one of those gets "unknown presence".
+Merges carry the new fields from the donor claim.
+

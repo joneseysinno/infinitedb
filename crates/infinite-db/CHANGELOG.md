@@ -13,6 +13,15 @@ Absence vocabulary (D-050-36 to D-050-38).
 - `Database::presence_in` and `LiveView::presence` give silent, buried or
   present under a `ReadView`. New `Standing` is presence without the claim;
   the incidence index uses it instead of `Option<RevisionId>` (D-050-39).
+- Claim codec version 2 adds the absence extension; claims without it are
+  still version 1 (D-050-40 to D-050-42).
+- Headstones: `BurialReason`, `Headstone`, `Claim::with_burial`,
+  `Claim::burial_reason`, `InfiniteDb::bury`. Exhumation: `Exhumation`,
+  `Claim::with_exhumation`, `InfiniteDb::exhume` (D-050-40).
+- `PayloadState` (value, pending, blank) and `Presence::Empty` (D-050-41).
+- Denials (`Claim::with_denied`, `Presence::Denied`) and `WorldValidity`
+  with `Claim::ended_at_ms` (D-050-42). Server presence tags 3 and 4.
+- New `ValidateError` variants for the absence fields.
 
 - `CompactionPolicy::LatestOnly` is removed and the enum is
   `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).
