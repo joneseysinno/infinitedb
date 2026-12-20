@@ -15,11 +15,13 @@ Fixes from audit M6 to M9.
   racing on one id cannot both miss each other.
   `IntentCommitOutcome::superseded` lists ids whose committed value was
   already older than the latest (M8, D-050-33).
-- Committing to an id with a long history no longer copies that history:
-  revision lists are persistent vectors with an append fast path, and block
-  lookup is a binary search (M9). 40k commits to one id went from 171 s to
-  65 s in release. Most of the rest is the collision report, which lists
-  every earlier revision.
+- Committing to an id with a long history no longer copies that history
+  (M9). `ShardView::revisions` holds a `RevisionList`: a plain list up to
+  64 rows, then a persistent vector with an O(log n) append. Appends take
+  the in-order fast path, a large intent is grouped by id once, and block
+  lookup is a binary search. Memory per claim is unchanged. The remaining
+  per-commit cost on a hot id is the collision report, which lists every
+  earlier revision.
 - Chart indexes skip a key whose lane count differs from the chart's
   instead of panicking (with vkey M3).
 
