@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Claim format guards (D-050-59), phase 0 of the claim format audit. The
+bytes the encoder writes do not change.
+
+- `merge_claims` refuses a different claim under a stored `(id, revision)`
+  with `EngineError::TwinRevision` and skips one stored byte for byte. Two
+  different claims under one key could be stored before, and one was lost
+  on reopen.
+- Session ids and per-session sequences end instead of wrapping:
+  `EngineError::IdSpaceExhausted`, `ClockSkewError::SequenceExhausted`.
+- Strict decoding: `ClaimCodecError::BadFlag`, `NonCanonical`,
+  `BadProvenanceFlags`.
+- New validation: `SessionMismatch`, `TooLarge` (payload 1 GiB, labels
+  64 KiB), `LabelNotNormalized` (kinds and roles must be NFC, no outer
+  whitespace). `validate::check_envelope` also runs on imports.
+- Golden corpus `tests/fixtures/claims_golden.txt`.
+- New dependency: `unicode-normalization`.
+
 Plan changes build in the background (D-050-57). Committing, changing or
 retiring an `index_recipe` now returns at once; the new indexes build off
 the commit path while reads and writes go on, and reads stay correct

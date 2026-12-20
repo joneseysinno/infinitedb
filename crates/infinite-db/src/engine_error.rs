@@ -52,6 +52,19 @@ pub enum EngineError {
     KindNotIndexed {
         kind: String,
     },
+    /// A different claim is already stored, or in the same batch, under this
+    /// `(id, revision)`. A key names one claim forever (CF1). Nothing was
+    /// written.
+    TwinRevision {
+        id: NodeId,
+        revision: crate::ids::RevisionId,
+    },
+    /// A counter that names writers or revisions reached the end of its
+    /// space and would have wrapped onto a value already used (CF2).
+    /// Nothing was written.
+    IdSpaceExhausted {
+        what: &'static str,
+    },
 }
 
 impl EngineError {
@@ -102,6 +115,13 @@ impl std::fmt::Display for EngineError {
             EngineError::KindNotIndexed { kind } => {
                 write!(f, "kind {kind:?} is not reverse-indexed")
             }
+            EngineError::TwinRevision { id, revision } => write!(
+                f,
+                "a different claim is already stored as {id:?} at revision {revision}"
+            ),
+            EngineError::IdSpaceExhausted { what } => {
+                write!(f, "{what} space is exhausted; refusing to reuse a value")
+            }
         }
     }
 }
@@ -118,7 +138,9 @@ impl std::error::Error for EngineError {
             | EngineError::BehindRetention { .. }
             | EngineError::CapacityFull { .. }
             | EngineError::SlotOccupied { .. }
-            | EngineError::KindNotIndexed { .. } => None,
+            | EngineError::KindNotIndexed { .. }
+            | EngineError::TwinRevision { .. }
+            | EngineError::IdSpaceExhausted { .. } => None,
             EngineError::Storage(err) => Some(err),
             EngineError::CommittedWithError(err) => Some(err.as_ref()),
         }
@@ -139,9 +161,32 @@ impl From<ClockSkewError> for EngineError {
 
 impl From<io::Error> for EngineError {
     fn from(err: io::Error) -> Self {
+        if let Some(exhausted) = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<IdSpaceExhausted>())
+        {
+            return Self::IdSpaceExhausted { what: exhausted.0 };
+        }
         Self::Io(err)
     }
 }
+
+/// Carried inside an `io::Error` by code that returns `io::Result`, and
+/// turned into [`EngineError::IdSpaceExhausted`] at the engine boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdSpaceExhausted(pub &'static str);
+
+impl std::fmt::Display for IdSpaceExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} space is exhausted; refusing to reuse a value",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for IdSpaceExhausted {}
 
 impl From<StorageError> for EngineError {
     fn from(err: StorageError) -> Self {

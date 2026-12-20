@@ -579,16 +579,17 @@ impl SessionWatermarks {
     /// id, so no captured vector treats the new session as folded.
     pub fn mint_session(&self) -> std::io::Result<(SessionId, Arc<RevisionWatermark>)> {
         let mut counters = unwrap_lock(&self.counters);
-        let id = loop {
-            let id = counters.next_session;
-            counters.next_session = match id.wrapping_add(1) {
-                0 => 1,
-                next => next,
-            };
-            if id != GLOBAL_SESSION {
-                break id;
-            }
-        };
+        // Session ids are never reused (CF2): the last id is u32::MAX - 1,
+        // so the cursor always has a next value, and a cursor at u32::MAX
+        // refuses instead of wrapping back onto folded ids.
+        let id = counters.next_session.max(1);
+        debug_assert_ne!(id, GLOBAL_SESSION);
+        if id == u32::MAX {
+            return Err(std::io::Error::other(
+                crate::engine_error::IdSpaceExhausted("session id"),
+            ));
+        }
+        counters.next_session = id + 1;
         {
             let mut lease = unwrap_lock(&self.lease);
             let next = counters.next_session;
@@ -1039,6 +1040,32 @@ impl Drop for WriteSession {
 #[cfg(test)]
 mod fold_tests {
     use super::*;
+
+    #[test]
+    fn the_session_id_space_ends_instead_of_wrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let watermarks = SessionWatermarks::open(dir.path()).unwrap();
+        watermarks.raise_next_session(u32::MAX - 1).unwrap();
+        let (last, _) = watermarks.mint_session().unwrap();
+        assert_eq!(last, SessionId(u32::MAX - 1));
+        let Err(err) = watermarks.mint_session() else {
+            panic!("minted past the end of the session id space");
+        };
+        let engine = crate::EngineError::from(err);
+        assert!(
+            matches!(
+                engine,
+                crate::EngineError::IdSpaceExhausted { what: "session id" }
+            ),
+            "{engine:?}"
+        );
+        drop(watermarks);
+        let reopened = SessionWatermarks::open(dir.path()).unwrap();
+        assert!(
+            reopened.mint_session().is_err(),
+            "the end survives a reopen"
+        );
+    }
 
     #[test]
     fn a_session_closed_with_a_revision_outstanding_folds_once_it_retires() {
