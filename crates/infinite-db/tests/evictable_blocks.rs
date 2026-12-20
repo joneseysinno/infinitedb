@@ -1,5 +1,5 @@
 //! Sealed blocks leave memory once durable, and every read still answers
-//! the same (D-050-49).
+//! the same (D-050-50).
 //!
 //! The same directory is read with every block decoded in memory
 //! (`block_cache_bytes: None`) and with a zero budget, where each read of a

@@ -1,12 +1,14 @@
 //! Storage-owned indexes. Rebuilt from claims. Not a reader registration list.
 //!
-//! Derivation runs on one global worker and one incidence partition per
-//! shard. The global worker sees every claim and keeps the feed, the chart
-//! and the judgments. A partition sees the claims whose id hashes to it,
-//! with the same hash as the shards, and keeps their incidence rows: a
-//! claim's rows and its revision list live in one partition, so each
-//! partition decides on its own whether a row is live. Incidence is most of
-//! the derivation work, so concurrent commits derive in parallel.
+//! Derivation runs on one global worker and a chosen number of incidence
+//! partitions (D-050-47). The global worker sees every claim and keeps the
+//! feed, the chart and the judgments. Incidence rows are routed by the node
+//! they index, so every row naming node x lives in x's partition and
+//! `incident(x)` reads that one partition. A claim goes to each partition
+//! one of its endpoints routes to, and to each partition an earlier
+//! revision left rows in; each of those records the claim's revisions, so
+//! a partition decides on its own whether a row is live. Incidence is most
+//! of the derivation work, so concurrent commits derive in parallel.
 //!
 //! A commit sends its batch after the WAL and the shard publish are
 //! durable, then waits only for the workers that batch went to
@@ -17,11 +19,12 @@
 //! bumps counters, and a write copies only the list it appends to.
 //!
 //! Batch numbers come from one counter, so they are a shared clock even
-//! though every worker runs at its own pace. A reader picks the newest
-//! batch number, waits until every worker has applied what was sent to it
-//! up to that number, and reads each worker's snapshot as of that number.
-//! A commit is therefore seen on every partition or on none. A sealed read
-//! returns an error if the deadline passes first.
+//! though every worker runs at its own pace. A read of node x picks the
+//! newest batch number, waits until x's partition has applied what was
+//! sent to it up to that number, and reads that partition's snapshot as of
+//! that number. So a batch is seen whole or not at all, and a read waits
+//! only for its own partition. A sealed read returns an error if the
+//! deadline passes first.
 //!
 //! ```compile_fail
 //! use infinite_db::derivation::DerivationBus;
@@ -33,6 +36,7 @@ pub mod incidence;
 pub mod judgment;
 pub(crate) mod shared_vec;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,9 +82,13 @@ impl IndexState {
         }
     }
 
-    fn partition_from(claims: &[Claim], policy: &ReverseIndex) -> Self {
+    fn partition_from(
+        claims: &[Claim],
+        policy: &ReverseIndex,
+        keep: impl Fn(NodeId) -> bool,
+    ) -> Self {
         Self {
-            incidence: incidence::IncidenceIndex::from_claims_with(claims, policy),
+            incidence: incidence::IncidenceIndex::from_claims_with(claims, policy, keep),
             ..Self::default()
         }
     }
@@ -121,6 +129,21 @@ const KEEP: usize = 8;
 /// Incidence partitions in unit tests.
 #[cfg(test)]
 const DEFAULT_PARTITIONS: usize = 8;
+
+/// The most incidence partitions. The global worker remembers, per claim,
+/// which partitions hold its rows as one `u64` bit set.
+pub const MAX_INDEX_PARTITIONS: usize = 64;
+
+/// The partition that holds the rows naming `node`. All 128 bits of the id
+/// are mixed in: the shard function only sees the low 64, which is fine
+/// for storage but would put ids that differ only in their high half on
+/// one partition. Not stored, so this can change between versions.
+fn route(node: NodeId, parts: usize) -> usize {
+    let raw = node.raw();
+    let folded = (raw as u64) ^ ((raw >> 64) as u64).rotate_left(32);
+    let mixed = (folded ^ (folded >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    ((mixed ^ (mixed >> 33)) % parts as u64) as usize
+}
 
 /// Queue depth for each worker. A writer that outruns derivation blocks
 /// on the global queue instead of queueing every claim.
@@ -242,63 +265,31 @@ impl Inner {
         self.wait_partitions(&cut, deadline_at)
     }
 
-    /// Every partition as of one batch. Each partition has its own clock,
-    /// the last batch it applied; the reader picks one batch number and
-    /// reads each partition at it, so a batch split across partitions is
-    /// seen whole or not at all.
-    fn snapshot(&self, deadline: Duration) -> Result<Snapshot, crate::engine_error::EngineError> {
+    /// The partition holding `node`'s rows, as of a batch that covers
+    /// every command submitted before this call. Only that partition is
+    /// waited for: a read of x never waits on derivation for other nodes.
+    fn snapshot_for(
+        &self,
+        node: NodeId,
+        deadline: Duration,
+    ) -> Result<Arc<IndexState>, crate::engine_error::EngineError> {
         let deadline_at = Instant::now() + deadline;
+        let part = &self.partitions[route(node, self.partitions.len())];
         loop {
-            let cut = self.cut(deadline_at)?;
-            self.wait_partitions(&cut, deadline_at)?;
-            let picked: Option<Vec<Arc<IndexState>>> = self
-                .partitions
-                .iter()
-                .map(|part| part.snapshot_at(cut.at))
-                .collect();
-            if let Some(partitions) = picked {
-                return Ok(Snapshot { partitions });
+            let target = self.submitted.load(Ordering::Acquire);
+            wait_applied(&self.dispatched, target, deadline_at)?;
+            let at = self.dispatched.applied.load(Ordering::Acquire);
+            let sent = part.sent.load(Ordering::Acquire);
+            wait_applied(&part.progress, sent, deadline_at)?;
+            if let Some(state) = part.snapshot_at(at) {
+                return Ok(state);
             }
-            // A partition published more than KEEP batches past this cut
+            // The partition published more than KEEP batches past this cut
             // while the reader waited. Take a newer cut.
             if Instant::now() >= deadline_at {
                 return Err(crate::engine_error::EngineError::IndexLag);
             }
         }
-    }
-}
-
-/// Every incidence partition at one batch.
-struct Snapshot {
-    partitions: Vec<Arc<IndexState>>,
-}
-
-impl Snapshot {
-    fn incident(
-        &self,
-        node: NodeId,
-        polarity: Option<Polarity>,
-        kind: Option<&Kind>,
-    ) -> Vec<incidence::IncidenceRow> {
-        let mut rows = Vec::new();
-        for part in &self.partitions {
-            rows.extend(part.incidence.incident(node, polarity, kind));
-        }
-        rows
-    }
-
-    fn incident_at(
-        &self,
-        node: NodeId,
-        polarity: Option<Polarity>,
-        kind: Option<&Kind>,
-        admits: impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
-    ) -> Vec<incidence::IncidenceRow> {
-        let mut rows = Vec::new();
-        for part in &self.partitions {
-            rows.extend(part.incidence.incident_at(node, polarity, kind, &admits));
-        }
-        rows
     }
 }
 
@@ -342,12 +333,14 @@ impl Indexes {
         Self::new(DEFAULT_PARTITIONS, ReverseIndex::All)
     }
 
-    /// A global worker and `partitions` incidence partitions, one per shard.
+    /// A global worker and `partitions` incidence partitions, clamped to
+    /// `1..=MAX_INDEX_PARTITIONS`.
     pub(crate) fn new(partitions: usize, policy: ReverseIndex) -> Self {
+        let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
         let (global_tx, global_rx) = mpsc::sync_channel(QUEUE);
         let mut part_rx = Vec::new();
         let mut parts = Vec::new();
-        for _ in 0..partitions.max(1) {
+        for _ in 0..partitions {
             let (tx, rx) = mpsc::sync_channel(QUEUE);
             parts.push(WorkerHandle::new(tx));
             part_rx.push(rx);
@@ -380,8 +373,13 @@ impl Indexes {
     }
 
     #[cfg(test)]
-    fn partition_of(&self, id: NodeId) -> usize {
-        crate::write_queue::shard_index(id, self.inner.partitions.len())
+    fn partition_of(&self, node: NodeId) -> usize {
+        route(node, self.inner.partitions.len())
+    }
+
+    /// How many incidence partitions this database derives into.
+    pub(crate) fn partition_count(&self) -> usize {
+        self.inner.partitions.len()
     }
 
     pub(crate) fn policy(&self) -> &ReverseIndex {
@@ -446,9 +444,12 @@ impl Indexes {
         wait_applied(&self.inner.global.progress, cut.at, deadline_at)
     }
 
-    /// Every partition at one batch, covering every submitted batch.
-    fn snapshot(&self) -> Result<Snapshot, crate::engine_error::EngineError> {
-        self.inner.snapshot(Duration::from_secs(30))
+    /// The partition holding `node`'s rows, covering every submitted batch.
+    fn snapshot_for(
+        &self,
+        node: NodeId,
+    ) -> Result<Arc<IndexState>, crate::engine_error::EngineError> {
+        self.inner.snapshot_for(node, Duration::from_secs(30))
     }
 }
 
@@ -466,16 +467,13 @@ impl Drop for Indexes {
 /// chart and the judgments itself.
 fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
     let parts = inner.partitions.len();
+    let policy = inner.policy.as_ref();
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
     let mut working = IndexState::default();
     let mut seq = 0u64;
-    let split = |claims: &[Claim]| {
-        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
-        for claim in claims {
-            groups[crate::write_queue::shard_index(claim.id(), parts)].push(claim.clone());
-        }
-        groups
-    };
+    // Claim id -> partitions holding rows of any revision of it. A new
+    // revision goes there too, so rows it replaces stop being live.
+    let mut held: HashMap<NodeId, u64> = HashMap::new();
     while let Ok(cmd) = rx.recv() {
         if matches!(cmd, Cmd::Shutdown) {
             break;
@@ -484,7 +482,19 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
         match cmd {
             Cmd::Shutdown => unreachable!(),
             Cmd::Admit(_, claims) => {
-                for (part, group) in inner.partitions.iter().zip(split(&claims)) {
+                let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+                for claim in &claims {
+                    let mask = rows_mask(claim, policy, parts);
+                    let entry = held.entry(claim.id()).or_insert(0);
+                    *entry |= mask;
+                    let send = *entry;
+                    if send == 0 {
+                        held.remove(&claim.id());
+                        continue;
+                    }
+                    for_each_bit(send, |part| groups[part].push(claim.clone()));
+                }
+                for (part, group) in inner.partitions.iter().zip(groups) {
                     if !group.is_empty() {
                         part.send(seq, Cmd::Admit(seq, group));
                     }
@@ -501,8 +511,23 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
                 let _ = done.send(());
             }
             Cmd::Rebuild(_, claims, done) => {
+                // Every revision of an id goes to every partition any of
+                // its revisions has rows in.
+                held.clear();
+                for claim in &claims {
+                    let mask = rows_mask(claim, policy, parts);
+                    if mask != 0 {
+                        *held.entry(claim.id()).or_insert(0) |= mask;
+                    }
+                }
+                let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+                for claim in &claims {
+                    if let Some(&send) = held.get(&claim.id()) {
+                        for_each_bit(send, |part| groups[part].push(claim.clone()));
+                    }
+                }
                 let mut waits = Vec::with_capacity(parts);
-                for (part, group) in inner.partitions.iter().zip(split(&claims)) {
+                for (part, group) in inner.partitions.iter().zip(groups) {
                     let (tx, rx) = mpsc::channel();
                     part.send(seq, Cmd::Rebuild(seq, group, tx));
                     waits.push(rx);
@@ -524,17 +549,38 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
     }
 }
 
-/// One incidence partition: the rows of the claims whose id hashes here.
+/// The partitions `claim`'s own rows route to: none for a tombstone or a
+/// kind the policy leaves out.
+fn rows_mask(claim: &Claim, policy: &ReverseIndex, parts: usize) -> u64 {
+    if claim.tombstone() || !policy.indexes(claim.kind().as_str()) {
+        return 0;
+    }
+    claim.endpoints().iter().fold(0, |mask, endpoint| {
+        mask | 1u64 << route(endpoint.node(), parts)
+    })
+}
+
+fn for_each_bit(mut mask: u64, mut f: impl FnMut(usize)) {
+    while mask != 0 {
+        f(mask.trailing_zeros() as usize);
+        mask &= mask - 1;
+    }
+}
+
+/// One incidence partition: the rows naming the nodes that route here,
+/// and the revisions of the claims that left them.
 fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
     let handle = &inner.partitions[index];
+    let parts = inner.partitions.len();
     let policy = inner.policy.as_ref();
+    let keep = |node: NodeId| route(node, parts) == index;
     let mut working = IndexState::default();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
             Cmd::Admit(seq, claims) => {
                 for claim in &claims {
-                    working.incidence.admit_one_with(claim, policy);
+                    working.incidence.admit_one_with(claim, policy, keep);
                 }
                 handle.publish(seq, &working, false);
             }
@@ -543,7 +589,7 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
                 let _ = done.send(());
             }
             Cmd::Rebuild(seq, claims, done) => {
-                working = IndexState::partition_from(&claims, policy);
+                working = IndexState::partition_from(&claims, policy, keep);
                 handle.publish(seq, &working, true);
                 let _ = done.send(());
             }
@@ -560,6 +606,11 @@ fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
     }
 }
 impl Database {
+    /// How many incidence partitions this database derives into (D-050-47).
+    pub fn index_partitions(&self) -> usize {
+        self.indexes.partition_count()
+    }
+
     /// Whether claims of `kind` get reverse-indexed rows (D-050-46).
     pub fn reverse_indexed(&self, kind: &Kind) -> bool {
         self.indexes.policy().indexes(kind.as_str())
@@ -571,10 +622,10 @@ impl Database {
         polarity: Option<Polarity>,
         kind: Option<&Kind>,
     ) -> Vec<(NodeId, Polarity)> {
-        let Ok(snapshot) = self.indexes.snapshot() else {
+        let Ok(part) = self.indexes.snapshot_for(node) else {
             return Vec::new();
         };
-        snapshot
+        part.incidence
             .incident(node, polarity, kind)
             .into_iter()
             .map(|row| (row.claim, row.polarity))
@@ -588,8 +639,9 @@ impl Database {
         kind: Option<&Kind>,
         cut: &SealedCut,
     ) -> Result<Vec<(NodeId, Polarity)>, crate::engine_error::EngineError> {
-        let snapshot = self.indexes.snapshot()?;
-        Ok(snapshot
+        let part = self.indexes.snapshot_for(node)?;
+        Ok(part
+            .incidence
             .incident_at(node, polarity, kind, |session, revision| {
                 cut.admits_revision(session, revision)
             })
@@ -890,10 +942,10 @@ mod tests {
         .with_payload(vec![id as u8])
     }
 
-    /// A batch whose claims land on different partitions is seen whole or
-    /// not at all, because a reader reads every partition at one batch
-    /// number. Each batch adds two edges to one hub, from claims on two
-    /// different partitions, so a reader must always count an even number.
+    /// A batch is seen whole or not at all. Each batch adds two edges to
+    /// one hub from claims whose own ids route to different partitions, so
+    /// each claim goes to two partitions; the hub's partition must still
+    /// show both rows or neither, so a reader always counts an even number.
     #[test]
     fn a_batch_split_across_partitions_is_seen_whole() {
         use crate::claim::Endpoint;
@@ -935,11 +987,11 @@ mod tests {
             thread::spawn(move || {
                 let mut reads = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let rows =
-                        indexes
-                            .snapshot()
-                            .unwrap()
-                            .incident(hub, Some(Polarity::Head), None);
+                    let rows = indexes.snapshot_for(hub).unwrap().incidence.incident(
+                        hub,
+                        Some(Polarity::Head),
+                        None,
+                    );
                     assert_eq!(rows.len() % 2, 0, "saw half a batch: {} rows", rows.len());
                     reads += 1;
                 }
@@ -957,12 +1009,65 @@ mod tests {
         assert!(reads > 0);
         assert_eq!(
             indexes
-                .snapshot()
+                .snapshot_for(hub)
                 .unwrap()
+                .incidence
                 .incident(hub, Some(Polarity::Head), None)
                 .len(),
             600
         );
+    }
+
+    /// A revision that points an edge at a node on another partition
+    /// retires the old row there, and a tombstone retires the new one.
+    #[test]
+    fn a_revision_moving_an_edge_across_partitions_retires_the_old_row() {
+        use crate::claim::Endpoint;
+        use crate::kind::{Directionality, Polarity, Role};
+        let indexes = Indexes::empty();
+        let a = NodeId::from_raw(1_000);
+        let b = (1_001..)
+            .map(NodeId::from_raw)
+            .find(|b| indexes.partition_of(*b) != indexes.partition_of(a))
+            .unwrap();
+        let edge = |to: NodeId, seq: u64| {
+            Claim::new(
+                NodeId::from_raw(7),
+                RevisionId::legacy(seq),
+                SpaceId(1),
+                Kind::new("ref"),
+            )
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("self"), NodeId::from_raw(7)).with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("to"), to).with_polarity(Polarity::Head),
+            ])
+        };
+        let heads = |node: NodeId| {
+            indexes
+                .snapshot_for(node)
+                .unwrap()
+                .incidence
+                .incident(node, Some(Polarity::Head), None)
+                .len()
+        };
+        indexes.admit(&[edge(a, 1)]);
+        assert_eq!((heads(a), heads(b)), (1, 0));
+        indexes.admit(&[edge(b, 2)]);
+        assert_eq!((heads(a), heads(b)), (0, 1));
+        indexes.admit(&[edge(a, 3)]);
+        assert_eq!((heads(a), heads(b)), (1, 0));
+        indexes.admit(&[edge(a, 4).with_tombstone(true)]);
+        assert_eq!((heads(a), heads(b)), (0, 0));
+    }
+
+    /// Ids that differ only in their high 64 bits still spread out.
+    #[test]
+    fn routing_mixes_the_high_half_of_the_id() {
+        let parts: std::collections::BTreeSet<usize> = (0..64u128)
+            .map(|high| route(NodeId::from_raw(high << 64 | 5), 8))
+            .collect();
+        assert!(parts.len() >= 6, "only {} partitions used", parts.len());
     }
 
     #[test]
@@ -973,8 +1078,9 @@ mod tests {
         let held = indexes.load();
         assert!(
             indexes
-                .snapshot()
+                .snapshot_for(NodeId::from_raw(1))
                 .unwrap()
+                .incidence
                 .incident(NodeId::from_raw(1), None, None)
                 .is_empty()
         );

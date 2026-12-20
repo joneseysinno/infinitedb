@@ -55,6 +55,8 @@ BENCH OPTIONS:
                       types with a GlobalId, not geometry
   --block-cache SIZE  keep at most SIZE of decoded sealed blocks in memory
                       (bytes, or with k/m/g, e.g. 256m); default: all
+  --index-partitions N  incidence partitions (index threads); default 0 =
+                      one per CPU
   --json PATH         also write the results as JSON
 ";
 
@@ -149,6 +151,7 @@ impl Flags {
                 Some(v) => Some(parse_bytes(v)?),
                 None => None,
             },
+            index_partitions: self.num("index-partitions", 0)?,
         })
     }
 
@@ -278,9 +281,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         }
     );
     println!(
-        "options: batch={} shards={} checkpoint={} samples={} read_threads={} cpus={}",
+        "options: batch={} shards={} index_partitions={} checkpoint={} samples={} read_threads={} cpus={}",
         base.batch,
         base.shards,
+        base.index_partitions,
         base.checkpoint_commits,
         base.samples,
         base.read_threads,

@@ -16,7 +16,7 @@ pub struct Rewritten {
 /// `max_claims` claims each. The output is cut from one `(id, revision)`
 /// order, so each new block covers one id range: a block is the unit the
 /// block cache evicts, and one block per shard would make the whole shard
-/// one unit (D-050-49).
+/// one unit (D-050-50).
 pub fn rewrite(
     blocks: &[SealedBlock],
     policy: CompactionPolicy,

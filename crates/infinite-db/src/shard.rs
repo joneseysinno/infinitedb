@@ -86,7 +86,7 @@ impl ShardState {
         };
         state.publish();
         // Every block came from its file, so each is durable: from here its
-        // claims may leave memory (D-050-49).
+        // claims may leave memory (D-050-50).
         for (block, (path, layout)) in state.blocks.iter().zip(loaded.files) {
             block.make_evictable(path, layout, &state.cache);
         }
@@ -162,7 +162,7 @@ impl ShardState {
         self.blocks.push(block.clone());
         self.view.publish_sealed(&self.blocks, &block);
         // Synced, renamed and the directory synced: the block is durable,
-        // so its decoded claims may now leave memory (D-050-49).
+        // so its decoded claims may now leave memory (D-050-50).
         block.make_evictable(path, layout, &self.cache);
         // A batch another commit has flushed but not yet published lived on
         // the bytes just truncated, and it is not in the block: the block
@@ -196,7 +196,7 @@ impl ShardState {
         }
         // A view loaded before this compaction still names the old blocks.
         // Pin them before their files go, so it keeps reading them; the
-        // memory is freed when the last such view is dropped (D-050-49).
+        // memory is freed when the last such view is dropped (D-050-50).
         for old in &self.blocks {
             old.pin();
         }

@@ -149,3 +149,70 @@ fn concurrent_writers_on_every_shard_all_land_in_the_index() {
     let rows = heads(&db, 7, None).unwrap();
     assert_eq!(rows.len(), 4 * 25 * 20);
 }
+
+/// D-050-47: rows route by the node they index, and the partition count is
+/// chosen per open. Every count gives the same answers, live and sealed,
+/// including for edges that a revision points somewhere else.
+#[test]
+fn every_partition_count_gives_the_same_answers() {
+    fn run(dir: &std::path::Path, partitions: usize) -> (Vec<Vec<u128>>, Vec<Vec<u128>>) {
+        let db = InfiniteDb::open_with(
+            dir,
+            OpenOptions {
+                index_partitions: partitions,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.inner().index_partitions(), partitions);
+        let session = db.open_session().unwrap();
+        // 200 edges onto 20 targets, then every third edge re-pointed.
+        for n in 0..200u128 {
+            db.assert_claim(&session, edge(1_000 + n, "ref", n % 20))
+                .unwrap();
+        }
+        db.commit(&session).unwrap();
+        let cut = db.seal(std::time::Duration::from_secs(10)).unwrap();
+        for n in (0..200u128).step_by(3) {
+            db.assert_claim(&session, edge(1_000 + n, "ref", 100 + n % 7))
+                .unwrap();
+        }
+        db.commit(&session).unwrap();
+        let read = |view: ReadView<'_>| -> Vec<Vec<u128>> {
+            (0..20u128)
+                .chain(100..107)
+                .map(|node| {
+                    let mut ids: Vec<u128> = db
+                        .incident(NodeId::from_raw(node), Some(Polarity::Head), None, view)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(id, _)| id.raw())
+                        .collect();
+                    ids.sort_unstable();
+                    ids
+                })
+                .collect()
+        };
+        (read(ReadView::Live), read(ReadView::Sealed(&cut)))
+    }
+    let mut answers = Vec::new();
+    for partitions in [1, 3, 8, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        answers.push(run(dir.path(), partitions));
+    }
+    let (live, sealed) = &answers[0];
+    // The re-pointed edges left their old targets and reached the new ones.
+    assert_eq!(
+        live[0],
+        (1_000..1_200)
+            .step_by(20)
+            .filter(|id| (id - 1_000) % 3 != 0)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(sealed[0], (1_000..1_200).step_by(20).collect::<Vec<_>>());
+    assert!(sealed[20..].iter().all(Vec::is_empty));
+    assert!(live[20..].iter().all(|ids| !ids.is_empty()));
+    for other in &answers[1..] {
+        assert_eq!(other, &answers[0]);
+    }
+}

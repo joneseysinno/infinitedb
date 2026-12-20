@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
-use crate::group_commit::{IoCommand, MAX_GROUP_BYTES, MAX_GROUP_FRAMES, drain_write_group};
+use crate::group_commit::{
+    CommitOneResult, IoCommand, MAX_GROUP_BYTES, MAX_GROUP_FRAMES, drain_write_group,
+};
 use crate::ids::NodeId;
 use crate::lock_audit::{LockSite, note_lock, unwrap_lock};
 use crate::shard::ShardState;
@@ -291,6 +293,27 @@ impl ShardQueue {
         Ok(Pending(done_rx))
     }
 
+    /// Hold, flush, publish and maybe seal a one-shard intent with one
+    /// round trip to the I/O thread instead of four.
+    pub fn commit_one(
+        &self,
+        token: u64,
+        claims: Vec<Claim>,
+        sync: bool,
+    ) -> io::Result<CommitOneResult> {
+        note_lock(LockSite::ShardQueue);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(IoCommand::CommitOne {
+                token,
+                claims,
+                sync,
+                done: done_tx,
+            })
+            .map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())
+    }
+
     fn call(
         &self,
         command: impl FnOnce(std::sync::mpsc::Sender<io::Result<()>>) -> IoCommand,
@@ -374,6 +397,36 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                 let _ = done.send(result);
                 continue;
             }
+            IoCommand::CommitOne {
+                token,
+                claims,
+                sync,
+                done,
+            } => {
+                state.hold(token, claims);
+                let published = state.flush_held(token, &mut file, sync);
+                if published.is_err() {
+                    state.abort_held(token);
+                    let _ = done.send(CommitOneResult {
+                        published,
+                        seal_error: None,
+                    });
+                    continue;
+                }
+                // One shard: the publish is one view swap, so no reader
+                // can see half of it, and no publish gate is needed.
+                state.publish_held(token);
+                let seal_error = if state.should_seal() {
+                    state.seal(&mut file).err()
+                } else {
+                    None
+                };
+                let _ = done.send(CommitOneResult {
+                    published,
+                    seal_error,
+                });
+                continue;
+            }
             IoCommand::AbortHold { token, done } => {
                 state.abort_held(token);
                 let _ = done.send(Ok(()));
@@ -436,6 +489,7 @@ fn worker(rx: Receiver<IoCommand>, mut state: ShardState, mut file: File, interv
                         | IoCommand::FlushHold { .. }
                         | IoCommand::PublishHold { .. }
                         | IoCommand::MaybeSeal { .. }
+                        | IoCommand::CommitOne { .. }
                         | IoCommand::AbortHold { .. }),
                     ) => {
                         carried = Some(cmd);

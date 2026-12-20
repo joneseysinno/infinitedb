@@ -25,7 +25,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
@@ -64,6 +65,8 @@ struct Stored {
 
 enum Cmd {
     Append(CommitRecord, bool, mpsc::Sender<io::Result<()>>),
+    /// An unsynced append nobody waits for. A failure sets `async_failed`.
+    AppendQueued(CommitRecord),
     Sync(mpsc::Sender<io::Result<()>>),
     Rewrite(Vec<CommitRecord>, mpsc::Sender<io::Result<()>>),
     Find(SessionId, RevisionId, mpsc::Sender<Option<CommitRecord>>),
@@ -74,6 +77,8 @@ enum Cmd {
 pub struct CommitLog {
     tx: SyncSender<Cmd>,
     join: Option<JoinHandle<()>>,
+    /// Set when a queued append failed; cleared by `take_queued_failure`.
+    async_failed: Arc<AtomicBool>,
 }
 
 impl CommitLog {
@@ -88,12 +93,15 @@ impl CommitLog {
             Vec::new()
         };
         let (tx, rx) = mpsc::sync_channel(64);
+        let async_failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::clone(&async_failed);
         let join = std::thread::Builder::new()
             .name("commit-log".into())
-            .spawn(move || worker(rx, path, records))?;
+            .spawn(move || worker(rx, path, records, failed))?;
         Ok(Self {
             tx,
             join: Some(join),
+            async_failed,
         })
     }
 
@@ -107,6 +115,21 @@ impl CommitLog {
             .send(Cmd::Append(record, sync, done_tx))
             .map_err(|_| broken())?;
         done_rx.recv().map_err(|_| broken())?
+    }
+
+    /// Append without fsync and without waiting (D-050-49). Records stay in
+    /// commit order, because the worker takes commands in the order sent,
+    /// and a later `find`, `sync` or `records` sees this one. A failure
+    /// shows up in [`Self::take_queued_failure`].
+    pub fn append_queued(&self, record: CommitRecord) -> io::Result<()> {
+        self.tx
+            .send(Cmd::AppendQueued(record))
+            .map_err(|_| broken())
+    }
+
+    /// Whether a queued append failed since the last call.
+    pub fn take_queued_failure(&self) -> bool {
+        self.async_failed.swap(false, Ordering::SeqCst)
     }
 
     pub fn sync(&self) -> io::Result<()> {
@@ -148,12 +171,25 @@ impl Drop for CommitLog {
     }
 }
 
-fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>) {
+fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Arc<AtomicBool>) {
     let mut current = replay(&records, records.len());
     let mut file = open_log(&path).ok();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
+            Cmd::AppendQueued(record) => {
+                let stored = stored_after(&current, &record);
+                let result = match file.as_mut() {
+                    Some(file) => append_record(file, &stored, false),
+                    None => Err(broken()),
+                };
+                if result.is_ok() {
+                    apply_stored(&mut current, &stored);
+                    records.push(stored);
+                } else {
+                    failed.store(true, Ordering::SeqCst);
+                }
+            }
             Cmd::Append(record, sync, done) => {
                 let stored = stored_after(&current, &record);
                 let result = match file.as_mut() {

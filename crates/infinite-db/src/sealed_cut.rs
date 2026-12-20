@@ -112,7 +112,7 @@ impl Database {
     /// Latest live revision of each id admitted by `cut`. Tombstones stay hidden.
     ///
     /// Works from revision rows, then reads the chosen claims a block at a
-    /// time, so it decodes each sealed block once (D-050-49).
+    /// time, so it decodes each sealed block once (D-050-50).
     pub fn query_cut(&self, cut: &SealedCut) -> Vec<Claim> {
         let mut claims = Vec::new();
         for view in self.shard_views() {

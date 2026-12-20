@@ -1,4 +1,4 @@
-//! Decoded pages of sealed blocks under a byte budget (D-050-49).
+//! Decoded pages of sealed blocks under a byte budget (D-050-50).
 //!
 //! Every shard of one database shares one cache. A block's pages enter it
 //! when the block is sealed and durable, or one at a time when a read

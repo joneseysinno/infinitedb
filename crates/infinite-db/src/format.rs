@@ -1,4 +1,7 @@
 //! On-disk format gate. 0.5.0 writes format 6 and refuses 4 and 5 (D-ID5).
+//! Format 7 is format 6 plus a split shard (D-050-48): `meta/routing.bin`
+//! with a leaf deeper than the base. A database is written as 7 only when its
+//! first shard splits, so an unsplit database stays readable by 6 builds.
 
 use std::fs;
 use std::io;
@@ -7,6 +10,7 @@ use std::path::Path;
 pub const FORMAT_VERSION_V4: u32 = 4;
 pub const FORMAT_VERSION_V5: u32 = 5;
 pub const FORMAT_VERSION_V6: u32 = 6;
+pub const FORMAT_VERSION_V7: u32 = 7;
 
 const FILE_NAME: &str = "format_version.bin";
 
@@ -30,12 +34,25 @@ pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
     Ok(Some(u32::from_le_bytes(bytes.try_into().unwrap())))
 }
 
-/// Write format 6. A database that already carries 6 is left untouched.
+/// Write format 6 when the directory has no marker. A database that already
+/// carries 6 or 7 is left untouched.
 pub fn ensure_v6(root: &Path) -> io::Result<()> {
-    if read_format(root)? == Some(FORMAT_VERSION_V6) {
+    if matches!(
+        read_format(root)?,
+        Some(FORMAT_VERSION_V6 | FORMAT_VERSION_V7)
+    ) {
         return Ok(());
     }
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V6.to_le_bytes())
+}
+
+/// Write format 7, before the first split commits, so a 6 build refuses a
+/// database whose ids no longer route by `hash % shard_count`.
+pub fn ensure_v7(root: &Path) -> io::Result<()> {
+    if read_format(root)? == Some(FORMAT_VERSION_V7) {
+        return Ok(());
+    }
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V7.to_le_bytes())
 }
 
 const SHARD_COUNT_FILE: &str = "shard_count.bin";

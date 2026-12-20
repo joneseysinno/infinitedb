@@ -37,6 +37,16 @@ pub enum IoCommand {
     MaybeSeal {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
+    /// A one-shard intent in one step: hold, flush, publish, then seal if
+    /// the tail is past its limits. Replies with the flush result (a failed
+    /// flush publishes nothing) and, separately, a seal error, which does
+    /// not undo the publish (D-050-49).
+    CommitOne {
+        token: u64,
+        claims: Vec<Claim>,
+        sync: bool,
+        done: std::sync::mpsc::Sender<CommitOneResult>,
+    },
     /// Drop a held batch that has not been written to the tail.
     AbortHold {
         token: u64,
@@ -58,6 +68,14 @@ pub enum IoCommand {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
     Shutdown,
+}
+
+/// The answer to [`IoCommand::CommitOne`].
+pub struct CommitOneResult {
+    /// The flush. `Err` means nothing was published.
+    pub published: std::io::Result<()>,
+    /// A seal that ran after the publish and failed.
+    pub seal_error: Option<std::io::Error>,
 }
 
 #[derive(Debug, Default)]

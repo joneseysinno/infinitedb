@@ -4,7 +4,7 @@
 //! replay retained log segments. The ordered index is the shape that still
 //! answers "claims after this version vector".
 //!
-//! An entry is the claim's key, not its body (D-050-49): holding every body
+//! An entry is the claim's key, not its body (D-050-50): holding every body
 //! here kept every sealed block's claims in memory however small the block
 //! cache. Readers resolve keys through the shard views.
 

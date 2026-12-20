@@ -57,7 +57,7 @@ fn eight_sessions_writing_unrelated_ids_take_no_shared_lock() {
 /// commit gate: embedded commits share it, a checkpoint takes it exclusive.
 /// `block_cache.rs` guards the database's decoded-block cache: a read of an
 /// evicted block, a seal, and a compaction take it, never a commit's
-/// publish (D-050-49).
+/// publish (D-050-50).
 const ALLOWED_LOCK_FILES: &[&str] = &[
     "block_cache.rs",
     "lock_audit.rs",

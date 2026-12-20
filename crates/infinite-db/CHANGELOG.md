@@ -2,7 +2,46 @@
 
 ## Unreleased
 
-Sealed blocks leave memory once they are durable (D-050-49). A heap
+Streams of small commits are much cheaper (D-050-49). On ifcbench with one
+claim per commit (4 vCPU), 1 session went from 2.2k to 3.4k claims/s, 4
+sessions from 3.2k to 10.8k, and 8 sessions from 1.6k to 13.1k. Batches of
+1,000 are unchanged.
+
+- A commit whose claims all land in one shard takes one round trip to that
+  shard's I/O thread instead of four.
+- Embedded commits queue their `commits.bin` record instead of waiting for
+  it. A failed queued append is rebuilt from the WALs at the next
+  checkpoint.
+- `OpenOptions::checkpoint_overhead` (default `Some(0.05)`) paces
+  count-triggered checkpoints so they take at most about 5% of wall time,
+  measured from the last checkpoint's cost. `None` keeps the count alone.
+
+Shards can split (D-050-48). Routing is now a suffix trie over the mixed
+id, so splitting a shard looks at one more bit and moves only that shard's
+claims. Existing databases convert on open by writing `meta/routing.bin`;
+no claim moves and an unsplit database stays format 6.
+
+- `Database::split_shard(path, options, shard)` splits a shard of a closed
+  database into two, under new shard ids. The first split writes format 7,
+  which older builds refuse.
+- `Database::routing()` returns the `Router`: the live leaves, their shard
+  ids, the base count and the epoch. `occupancy()[i]` is the shard at
+  `routing().leaves()[i]`.
+- `OpenOptions::shard_count` is the base count. It is still recorded and
+  checked (D-050-29), but the live shard count can be higher after splits.
+
+Incidence rows route by the node they index (D-050-47), so `incident(x)`
+reads and waits on one partition instead of asking every one, and the
+partition count is chosen at each open.
+
+- `OpenOptions::index_partitions`: incidence partitions, each on its own
+  thread. 0 (the default) means one per available CPU; at most
+  `MAX_INDEX_PARTITIONS` (64). It is not stored and is independent of
+  `shard_count`. `Database::index_partitions()` reports it.
+- A revision that points an edge at another node retires the old row in
+  the old node's partition; the global worker keeps one `u64` per claim id
+  to know where a claim's rows went.
+Sealed blocks leave memory once they are durable (D-050-50). A heap
 profile of the full HITOS IFC model showed where memory went; this
 release removes the duplicates it found and lets the rest be evicted.
 RESULTS_PLACEHOLDER

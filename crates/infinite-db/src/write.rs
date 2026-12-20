@@ -29,6 +29,7 @@ use crate::io_thread::{IoStats, IoThreadConfig};
 use crate::kind::{KIND_ERROR, Kind};
 use crate::open::{self, OpenOptions};
 use crate::replication_gate::ReplicationGatePolicy;
+use crate::routing::Router;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
@@ -39,13 +40,15 @@ use crate::tags::TagId;
 use crate::timed_fast_path::{SessionWriteStats, TimedFastPathPolicy, select_medium};
 use crate::validate::validate_claim;
 use crate::watermark::RevisionRange;
-use crate::write_queue::{ShardQueue, shard_index};
+use crate::write_queue::ShardQueue;
 
 pub struct Database {
     pub(crate) root: PathBuf,
     catalog: ScopeCatalog,
     watermarks: Arc<SessionWatermarks>,
     store: Arc<SessionWalStore>,
+    /// Which shard holds an id (D-050-48). `shards[i]` is `router.leaves()[i]`.
+    router: Arc<Router>,
     shards: Vec<Arc<ShardQueue>>,
     pub(crate) branches: crate::branch_overlay::BranchStore,
     pub(crate) indexes: Indexes,
@@ -67,6 +70,12 @@ pub struct Database {
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
     checkpoint_commits: u64,
+    /// Adaptive checkpoint pacing (D-050-49): how long the last checkpoint
+    /// took, and when it ended, in nanoseconds since `opened`.
+    checkpoint_pacing: Option<f64>,
+    opened: std::time::Instant,
+    last_checkpoint_cost_ns: AtomicU64,
+    last_checkpoint_end_ns: AtomicU64,
     capacity_bytes: Option<u64>,
     replication: ReplicationGatePolicy,
     /// Embedded commits hold this shared from WAL append through publish and
@@ -119,7 +128,7 @@ impl Database {
         for (index, tail) in recovered.tails.into_iter().enumerate() {
             shards.push(ShardQueue::spawn(
                 &recovered.root,
-                index,
+                usize::from(recovered.router.shard_id(index)),
                 tail,
                 recovered.options.io.write_queue_capacity,
                 recovered.options.io.wal_group_commit_interval,
@@ -131,12 +140,16 @@ impl Database {
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open(&recovered.root)?;
         let floor = crate::index::read_floor(&recovered.root);
-        let partitions = shards.len();
+        let partitions = match recovered.options.index_partitions {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::new(),
             watermarks: recovered.watermarks,
             store: recovered.store,
+            router: Arc::new(recovered.router),
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             block_cache,
             shards,
@@ -157,6 +170,10 @@ impl Database {
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
             checkpoint_commits: recovered.options.checkpoint_commits,
+            checkpoint_pacing: recovered.options.checkpoint_overhead,
+            opened: std::time::Instant::now(),
+            last_checkpoint_cost_ns: AtomicU64::new(0),
+            last_checkpoint_end_ns: AtomicU64::new(0),
             capacity_bytes: recovered.options.capacity_bytes,
             replication: recovered.options.replication,
             commit_gate: RwLock::new(()),
@@ -246,6 +263,22 @@ impl Database {
         self.replication == ReplicationGatePolicy::NotApplicable
     }
 
+    /// Which shard holds which ids (D-050-48). `occupancy()[i]` and the
+    /// shard at `routing().leaves()[i]` are the same shard.
+    pub fn routing(&self) -> &Router {
+        &self.router
+    }
+
+    /// Split shard `shard` of the closed database at `path` into two
+    /// (D-050-48). See [`crate::reshard::split_shard`].
+    pub fn split_shard(
+        path: impl AsRef<Path>,
+        options: OpenOptions,
+        shard: u16,
+    ) -> Result<(u16, u16), EngineError> {
+        crate::reshard::split_shard(path.as_ref(), options, shard)
+    }
+
     pub fn occupancy(&self) -> Vec<usize> {
         self.shards.iter().map(|shard| shard.occupancy()).collect()
     }
@@ -308,7 +341,7 @@ impl Database {
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {
-        let index = shard_index(id, self.shards.len());
+        let index = self.router.route(id);
         let mut out = self.shards[index].claims_for(id);
         out.sort_by_key(|claim| claim.revision());
         out
@@ -574,7 +607,7 @@ impl Database {
         }
         let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
-            let index = shard_index(id, self.shards.len());
+            let index = self.router.route(id);
             let rows: Vec<(SessionId, RevisionId)> = self.shards[index]
                 .view()
                 .revisions
@@ -637,16 +670,48 @@ impl Database {
 
     fn maybe_checkpoint(&self) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits {
+        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits && self.checkpoint_due(n) {
             if let Err(err) = self.checkpoint() {
                 self.note_checkpoint_error(err);
             }
         }
     }
 
+    /// Whether a count-triggered checkpoint should run now (D-050-49).
+    ///
+    /// A checkpoint fsyncs every shard and every live WAL and holds the
+    /// commit gate, so its cost grows with shards and sessions, not with
+    /// the commits it covers. A fixed count of small commits can then spend
+    /// most of the time checkpointing. With pacing on, a checkpoint waits
+    /// until the time since the last one is at least its measured cost
+    /// divided by the overhead share. A ceiling of 64 times the count still
+    /// bounds how much WAL recovery may replay.
+    fn checkpoint_due(&self, since: u64) -> bool {
+        let Some(share) = self.checkpoint_pacing else {
+            return true;
+        };
+        if since >= self.checkpoint_commits.saturating_mul(64) {
+            return true;
+        }
+        let cost = self.last_checkpoint_cost_ns.load(Ordering::Relaxed) as f64;
+        let end = self.last_checkpoint_end_ns.load(Ordering::Relaxed);
+        let now = self.opened.elapsed().as_nanos() as u64;
+        (now.saturating_sub(end) as f64) * share >= cost
+    }
+
     /// Fsync shards and `commits.bin`, persist retirement markers, then
     /// truncate live WALs and delete idle finished logs.
     pub fn checkpoint(&self) -> Result<(), EngineError> {
+        let started = self.opened.elapsed().as_nanos() as u64;
+        let result = self.checkpoint_inner();
+        let ended = self.opened.elapsed().as_nanos() as u64;
+        self.last_checkpoint_cost_ns
+            .store(ended.saturating_sub(started), Ordering::Relaxed);
+        self.last_checkpoint_end_ns.store(ended, Ordering::Relaxed);
+        result
+    }
+
+    fn checkpoint_inner(&self) -> Result<(), EngineError> {
         if !self.embedded() {
             return Ok(());
         }
@@ -664,8 +729,16 @@ impl Database {
         let mut blocks = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
             let (len, next_block) = shard.sync()?;
-            shards.push((index as u16, len));
-            blocks.push((index as u16, next_block));
+            let id = self.router.shard_id(index);
+            shards.push((id, len));
+            blocks.push((id, next_block));
+        }
+        // `sync` is queued behind every append sent before the gate, so
+        // the failure flag is settled once it returns.
+        self.commits.sync()?;
+        if self.commits.take_queued_failure() {
+            self.note_checkpoint_error("a queued commits.bin append failed");
+            self.rewrite_commits.store(true, Ordering::SeqCst);
         }
         if self.rewrite_commits.load(Ordering::SeqCst) {
             self.rebuild_commits_from_wals()?;
@@ -816,11 +889,23 @@ impl Database {
         let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
         for claim in claims {
             by_shard
-                .entry(shard_index(claim.id(), self.shards.len()))
+                .entry(self.router.route(claim.id()))
                 .or_default()
                 .push(claim.clone());
         }
         let token = self.next_hold.fetch_add(1, Ordering::Relaxed);
+        if by_shard.len() == 1 && !self.fail_shard_hold.load(Ordering::SeqCst) {
+            // Independent claims in one shard: one round trip to its I/O
+            // thread instead of four, and no publish gate (D-050-49).
+            let (index, batch) = by_shard.into_iter().next().expect("one shard");
+            let result = self.shards[index].commit_one(token, batch, !self.embedded())?;
+            result.published?;
+            if let Some(err) = result.seal_error {
+                self.note_checkpoint_error(err);
+            }
+            self.note_indexed(claims)?;
+            return Ok(());
+        }
         // Each phase goes to every shard at once, and the next phase starts
         // only when every shard has answered, so the shards' I/O threads
         // work in parallel and the phases keep their order.
@@ -903,6 +988,7 @@ impl Database {
     pub fn live_view(&self) -> LiveView {
         let _gate = unwrap_read(&self.publish_gate);
         LiveView {
+            router: Arc::clone(&self.router),
             shards: self.shards.iter().map(|shard| shard.view()).collect(),
         }
     }
@@ -920,15 +1006,21 @@ impl Database {
         last: RevisionId,
     ) -> Result<(), EngineError> {
         let vector = self.watermarks.capture_version_vector();
-        self.commits.append_sync(
-            CommitRecord {
-                session,
-                first,
-                last,
-                vector,
-            },
-            !self.embedded(),
-        )?;
+        let record = CommitRecord {
+            session,
+            first,
+            last,
+            vector,
+        };
+        if self.embedded() {
+            // The WAL is the durability boundary and recovery rebuilds a
+            // lagging commits.bin, so an embedded commit does not wait for
+            // the unsynced append (D-050-49). A failure is picked up at the
+            // next checkpoint, as a failed synchronous append was.
+            self.commits.append_queued(record)?;
+        } else {
+            self.commits.append_sync(record, true)?;
+        }
         Ok(())
     }
 
@@ -999,12 +1091,12 @@ impl Database {
     pub fn revision_count(&self, id: NodeId, view: ReadView<'_>, since_tombstone: bool) -> u64 {
         match view {
             ReadView::Live => {
-                let index = shard_index(id, self.shards.len());
+                let index = self.router.route(id);
                 let (total, since) = self.shards[index].view().revision_counts(id);
                 if since_tombstone { since } else { total }
             }
             ReadView::Sealed(cut) => {
-                let index = shard_index(id, self.shards.len());
+                let index = self.router.route(id);
                 let shard = self.shards[index].view();
                 let Some(history) = shard.revisions.get(&id) else {
                     return 0;
@@ -1139,7 +1231,7 @@ impl Database {
                 }
                 keys.push((*id, meta.revision));
             }
-            // One decode per block touched, not one per id (D-050-49).
+            // One decode per page touched, not one per id (D-050-50).
             out.extend(claims_at(&loaded, &keys));
         }
         out.sort_by_key(|claim| (claim.id(), claim.revision()));
@@ -1147,7 +1239,7 @@ impl Database {
     }
 
     fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
-        let index = shard_index(id, self.shards.len());
+        let index = self.router.route(id);
         let loaded = self.shards[index].view();
         match view {
             ReadView::Live => latest_claim(&loaded, id),
@@ -1223,7 +1315,7 @@ impl Database {
     }
 
     /// What the sealed-block cache holds and how often reads missed it
-    /// (D-050-49).
+    /// (D-050-50).
     pub fn block_cache_stats(&self) -> crate::block_cache::BlockCacheStats {
         self.block_cache.stats()
     }
@@ -1276,10 +1368,11 @@ impl Database {
     }
 
     /// Turns feed keys into claims through the shard views, for the feed
-    /// index, which keeps keys only (D-050-49).
+    /// index, which keeps keys only (D-050-50).
     pub(crate) fn feed_resolver(&self) -> FeedResolver {
         FeedResolver {
             shards: self.shards.clone(),
+            router: Arc::clone(&self.router),
         }
     }
 
@@ -1300,6 +1393,7 @@ impl Database {
 #[derive(Clone)]
 pub(crate) struct FeedResolver {
     shards: Vec<Arc<ShardQueue>>,
+    router: Arc<Router>,
 }
 
 impl FeedResolver {
@@ -1310,7 +1404,7 @@ impl FeedResolver {
         let count = self.shards.len();
         let mut by_shard: Vec<Vec<(NodeId, RevisionId)>> = vec![Vec::new(); count];
         for key in keys {
-            by_shard[shard_index(key.id, count)].push((key.id, key.revision));
+            by_shard[self.router.route(key.id)].push((key.id, key.revision));
         }
         let mut out = Vec::with_capacity(keys.len());
         for (shard, keys) in self.shards.iter().zip(by_shard) {
@@ -1329,12 +1423,13 @@ impl FeedResolver {
 /// A held `LiveView` keeps its picture: later commits do not change it.
 #[derive(Clone)]
 pub struct LiveView {
+    router: Arc<Router>,
     shards: Vec<std::sync::Arc<crate::shard_view::ShardView>>,
 }
 
 impl LiveView {
     fn shard(&self, id: NodeId) -> &crate::shard_view::ShardView {
-        &self.shards[shard_index(id, self.shards.len())]
+        &self.shards[self.router.route(id)]
     }
 
     /// Latest live revision of `id`. `None` merges silent and buried; use
@@ -1434,7 +1529,7 @@ impl LiveView {
                     (!meta.tombstone).then_some((*id, meta.revision))
                 })
                 .collect();
-            // One decode per block touched, not one per id (D-050-49).
+            // One decode per page touched, not one per id (D-050-50).
             out.extend(claims_at(loaded, &keys));
         }
         out.sort_by_key(Claim::id);

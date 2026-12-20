@@ -124,7 +124,7 @@ justified: lookup has to be exact, and the block is already sorted by
 filters on open and replaced atomically with the shard view on seal and
 compaction.
 
-**Amended by D-050-49.** The map and the in-memory filters are gone. Each
+**Amended by D-050-50.** The map and the in-memory filters are gone. Each
 revision's row in the shard view names the block that holds it, so a
 lookup goes to exactly one block and binary searches it. The block file
 still stores the sorted id list, and decode still checks it.
@@ -556,6 +556,10 @@ from before the record is accepted when its shard files fit in the
 requested count, and the count is recorded from then on. To change the
 count, export the claims and merge them into a new database (audit H1).
 
+Amended by D-050-48: the count recorded here is now the *base* count. It is
+still fixed and still checked, but a shard can split, so the live number of
+shards can be higher.
+
 ### D-050-30 — Blocks load each claim once
 
 Compaction writes the merged block, then deletes the blocks it replaced, so
@@ -833,7 +837,8 @@ snapshots; a reader that finds its number evicted takes a new cut.
 
 `incident(x)` now asks every partition and concatenates the rows, because
 an edge names x from whichever shard holds the edge. That costs a fan-out
-on read (p50 5 µs to 15 µs on HITOS) to buy parallel writes.
+on read (p50 5 µs to 15 µs on HITOS) to buy parallel writes. Amended by
+D-050-47: rows now route by node, and `incident(x)` reads one partition.
 
 **Selective.** An edge's stored endpoints are already its forward index:
 from a claim, its nodes are free. The reverse index, node to the claims
@@ -851,7 +856,101 @@ The policy is not stored. Reopening under another policy rebuilds the
 index under the new one. Changing it is a read-side decision, never a
 migration.
 
-### D-050-49 — Durable sealed blocks leave memory
+### D-050-47 — Incidence rows route by the node they index
+
+D-050-46 kept each claim's rows with the claim, so `incident(x)` had to ask
+every partition. Now a row lives in the partition of the node it indexes:
+every row naming x is in x's partition, and `incident(x)`, live or sealed,
+reads and waits on that one partition only. The read cost no longer grows
+with the partition count, and a read of x never waits for derivation of
+other nodes.
+
+A claim therefore goes to each partition one of its endpoints routes to.
+Its revision list is kept in each of them, so each partition still decides
+on its own whether a row is live. A later revision may point elsewhere, so
+the global worker remembers, per claim id, the set of partitions any of its
+revisions left rows in, and sends every later revision there too, as well
+as to the partitions of its own endpoints. A partition that gets a revision
+with no rows for it records only the revision, which retires its old rows
+for live reads and keeps them for older cuts. A tombstone goes to that set
+and adds none. That set is one `u64` per claim id that ever had rows, which
+caps the partitions at 64 (`MAX_INDEX_PARTITIONS`).
+
+A batch is still seen whole: the global worker numbers it, and a read takes
+the newest number and reads its partition as of that number. Two reads of
+different nodes are two cuts, as before; use `seal` for one repeatable cut.
+
+The partition count is `OpenOptions::index_partitions`, chosen at every
+open: zero (the default) means one per available CPU. It is not stored and
+does not depend on `shard_count`, because the index is rebuilt at open
+(D-050-46). Changing it changes no answer, only how derivation is spread.
+A hub node's rows all sit in one partition, so a model with a few huge hubs
+derives those hubs on one thread.
+
+### D-050-48 — Shards split by one more bit
+
+Routing is a suffix trie over the mixed id. A shard is a leaf
+`(residue, depth)` and holds the ids with
+`mix(id) mod (base << depth) == residue`, where `base` is the count from
+D-050-29. Splitting a leaf gives `(residue, depth + 1)` and
+`(residue + (base << depth), depth + 1)`. Every id outside the leaf routes
+as before, so a split moves only the split shard's claims, and leaves may
+sit at different depths.
+
+`mix` is the hash `hash(id) % shard_count` always used (`Scheme::Legacy64`).
+So `hash % base` is the depth-0 level of the trie, and every existing
+database converts by writing one file, `meta/routing.bin`: the scheme, the
+base, an epoch, and the leaves with their shard ids. A shard id names the
+shard's files under `shards/`, and ids are never reused. Open writes
+`routing.bin` when it is missing; no claim moves, and an unsplit database
+stays format 6.
+
+`Database::split_shard(path, options, shard)` splits a shard of a closed
+database. It runs recovery, writes the parent's claims into two child
+shards under fresh ids, writes format 7, then renames `routing.bin`. The
+rename is the commit point. A crash before it leaves the old layout plus
+files that no leaf names, which open ignores; a crash after it leaves the
+parent's files unnamed. A 6 build refuses format 7, because its ids no
+longer route by `hash % shard_count`. Session WALs and `commits.bin` name
+no shard, so recovery and as-of reads are unchanged: recovery routes each
+replayed claim with the router on disk.
+
+Splitting while the database is open, and inheriting the parent's blocks
+by reference instead of rewriting them, come later (design note:
+splittable shards). `Legacy64` reads only the low bits of an id, so ids
+whose low bits are all alike land in one shard; a full 128-bit mix for new
+databases is planned.
+
+### D-050-49 — Small commits pay for what they touch
+
+A stream of one-claim commits from several sessions is a first-class way
+to write. Three costs that did not depend on the commit's size now do.
+
+**One round trip for one shard.** An intent whose claims all route to one
+shard is held, flushed, published and seal-checked by one command to that
+shard's I/O thread, instead of four. One shard's publish is one view swap,
+so it needs no publish gate (D-050-21 already exempted it). A failed flush
+publishes nothing; a seal that fails after the publish is reported through
+`checkpoint_health`, as before.
+
+**Queued commit records.** In embedded mode `commits.bin` is unsynced and
+recovery rebuilds it from the WALs (D-050-23), so a commit no longer waits
+for its record to be written. Records reach the log's worker in send
+order, so a later `cut_for_revision`, `sync` or checkpoint sees them. A
+failed queued append is picked up by the next checkpoint, which rebuilds
+the log from the WALs, the same path a failed synchronous append took.
+
+**Paced checkpoints.** A checkpoint fsyncs every shard and every live WAL
+and holds the commit gate, so its cost grows with shards and sessions,
+not with the commits it covers. A fixed count of 64 one-claim commits from
+8 sessions spent most of the time checkpointing: 1.7k commits/s. With
+`OpenOptions::checkpoint_overhead` (default `Some(0.05)`), a
+count-triggered checkpoint waits until the time since the last one is at
+least 20 times that one's measured cost, and still runs at 64 times the
+count, which bounds WAL replay. The same probe then runs 11.6k commits/s.
+`None` restores the count alone. Checkpoints on seal, compact, close and
+drop are not paced.
+### D-050-50 — Durable sealed blocks leave memory
 
 Durable means disposable. Once a block is synced, renamed and its directory
 synced, its decoded claims may leave memory: the file is the copy.
