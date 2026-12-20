@@ -14,10 +14,10 @@ use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::{MergeResult, MergeStrategy};
 use crate::open::OpenOptions;
+use crate::presence::Presence;
 use crate::provenance::FrameId;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{VersionVector, WriteSession};
-use crate::void::Presence;
 use crate::write::{Database, ReadTxn};
 
 /// The embedded database. Writes go through a [`WriteSession`]. Monotone reads

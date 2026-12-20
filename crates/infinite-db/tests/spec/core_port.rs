@@ -40,8 +40,8 @@ use infinite_db::validate::validate_claim;
 use infinite_db::write_queue::shard_index;
 use infinite_db::{
     Claim, Database, FrameId, HlcStamp, InfiniteDb, NodeId, Presence,
-    RESERVED_ARBITER_ID_THRESHOLD, RevisionId, SealedCut, SessionId, SpaceId, VersionVector,
-    VoidState,
+    RESERVED_ARBITER_ID_THRESHOLD, RevisionId, SealedCut, SessionId, SilentState, SpaceId,
+    VersionVector,
 };
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
@@ -320,7 +320,7 @@ fn tombstone_resurrection() {
     let (_dir, db) = open();
     commit(&db, vec![member(1, 1, vec![1])]);
     commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
     commit(&db, vec![member(1, 1, vec![2])]);
     match current(&db, 1) {
         Presence::Present(claim) => assert_eq!(claim.payload(), &[2]),
@@ -335,7 +335,7 @@ fn tombstone_resurrection_across_seal_boundary() {
     db.seal().unwrap();
     commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
     db.seal().unwrap();
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
     commit(&db, vec![member(1, 1, vec![3])]);
     assert!(matches!(current(&db, 1), Presence::Present(_)));
 }
@@ -356,7 +356,7 @@ fn include_tombstones_regression() {
     commit(&db, vec![member(1, 1, vec![1])]);
     commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
     assert_eq!(db.claims_for(NodeId::from_raw(1)).len(), 2);
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
 }
 
 #[test]
@@ -556,7 +556,7 @@ fn a_sealed_cut_keeps_its_answer_after_burial_and_compaction() {
     db.seal().unwrap();
     commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
     let buried = match current(&db, 1) {
-        Presence::Tombstoned { last } => last,
+        Presence::Buried { last } => last,
         other => panic!("expected buried, got {other:?}"),
     };
     db.seal().unwrap();
@@ -571,7 +571,7 @@ fn a_sealed_cut_keeps_its_answer_after_burial_and_compaction() {
     ));
     assert!(matches!(
         db.presence(id, &SealedCut::at_ceiling(buried)).unwrap(),
-        Presence::Tombstoned { .. }
+        Presence::Buried { .. }
     ));
     assert_eq!(db.claims_for(id).len(), 2);
 }
@@ -665,7 +665,7 @@ fn delete_tombstone_ordering_cross_session() {
         .unwrap();
     let durable = db.sync_session_wal(&b).unwrap();
     db.commit_session_intent(&b, &durable).unwrap();
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
 }
 
 #[test]
@@ -1272,7 +1272,7 @@ fn hyperedge_insert_query_and_delete() {
     commit(&db, vec![edge(1, 2, 3)]);
     assert!(matches!(current(&db, 1), Presence::Present(_)));
     commit(&db, vec![edge(1, 2, 3).with_tombstone(true)]);
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
 }
 
 #[test]
@@ -1701,7 +1701,7 @@ fn delete_not_visible_after_delta_merge_before_derivation() {
     let mut feed = db.subscribe(&cursor).unwrap();
     let chunk = feed.next_chunk(8);
     assert!(chunk.iter().any(|claim| claim.tombstone()));
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
 }
 
 #[test]
@@ -2183,13 +2183,13 @@ fn retirement_requires_all_three_gates() {
 #[test]
 fn inv_void_decidable_never_written() {
     let history: &[Claim] = &[];
-    assert!(infinite_db::void::HistoryView { history }.is_void());
+    assert!(infinite_db::presence::HistoryView { history }.is_silent());
     assert!(matches!(
-        infinite_db::void::classify_presence(history),
-        Presence::Void
+        infinite_db::presence::classify_presence(history),
+        Presence::Silent
     ));
     let (_dir, db) = open();
-    assert!(matches!(current(&db, 99), Presence::Void));
+    assert!(matches!(current(&db, 99), Presence::Silent));
 }
 
 #[test]
@@ -2199,14 +2199,14 @@ fn inv_void_tombstone_distinct_write_delete() {
         .at_revision(RevisionId::legacy(2))
         .with_tombstone(true);
     assert!(
-        !infinite_db::void::HistoryView {
+        !infinite_db::presence::HistoryView {
             history: std::slice::from_ref(&deleted)
         }
-        .is_void()
+        .is_silent()
     );
     assert!(matches!(
-        infinite_db::void::classify_presence(&[written, deleted]),
-        Presence::Tombstoned { .. }
+        infinite_db::presence::classify_presence(&[written, deleted]),
+        Presence::Buried { .. }
     ));
 }
 
@@ -2215,9 +2215,9 @@ fn inv_void_polymorphic_container_levels() {
     let (_dir, db) = open();
     commit(&db, vec![member(1, 1, vec![1])]);
     assert!(matches!(current(&db, 1), Presence::Present(_)));
-    assert!(matches!(current(&db, 2), Presence::Void));
+    assert!(matches!(current(&db, 2), Presence::Silent));
     commit(&db, vec![member(1, 1, vec![]).with_tombstone(true)]);
-    assert!(matches!(current(&db, 1), Presence::Tombstoned { .. }));
+    assert!(matches!(current(&db, 1), Presence::Buried { .. }));
 }
 
 #[test]
@@ -2305,11 +2305,11 @@ fn per_session_watermarks_are_independent() {
 
 #[test]
 fn inv_void_div_undefined_density_void() {
-    let missing: infinite_db::VoidOr<u64> = infinite_db::VoidOr::Void;
-    let known = infinite_db::VoidOr::Known(4u64);
+    let missing: infinite_db::SilentOr<u64> = infinite_db::SilentOr::Silent;
+    let known = infinite_db::SilentOr::Known(4u64);
     assert!(
         missing
             .zip_with(known, |left, right| left / right)
-            .is_void()
+            .is_silent()
     );
 }

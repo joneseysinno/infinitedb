@@ -199,8 +199,8 @@ Unit tests inside `src/` travel with the module they sit in; they are not a seco
 | universe_punchlist | transfer_resumes_from_injected_copying_phase | reader | READERS | universe module (D-050-7) |
 | universe_punchlist | universe_graph_rebuilds_are_byte_stable | reader | READERS | universe module (D-050-7) |
 | universe_punchlist | ephemeris_frame_queries_testimony | reader | READERS | universe module (D-050-7) |
-| void_presence | inv_void_decidable_never_written | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_tombstone_distinct_write_delete | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_polymorphic_container_levels | core | F2 | presence and void at a sealed cut |
-| void_presence | inv_void_div_undefined_density_void | core | F2 | presence and void at a sealed cut |
-| void_presence | server_get_presence_round_trip | core | F2 | presence and void at a sealed cut |
+| void_presence | inv_void_decidable_never_written | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_tombstone_distinct_write_delete | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_polymorphic_container_levels | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | inv_void_div_undefined_density_void | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |
+| void_presence | server_get_presence_round_trip | core | F2 | presence (silent, buried, present) at a sealed cut, D-050-38 |

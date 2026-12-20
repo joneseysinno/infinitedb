@@ -1,0 +1,175 @@
+//! Presence: how the ledger answers "is there a claim for this id?" at a
+//! sealed cut. Absence is typed (D-050-38):
+//!
+//! - **Silent**: no claim about the id exists at the cut. Silence is
+//!   open-world: it means nobody has spoken, never that the answer is false.
+//! - **Buried**: the latest revision is a tombstone. The history stays.
+//! - **Present**: the latest revision is a live claim.
+//!
+//! "Void" is reserved for space: bounded, allotted capacity that holds
+//! nothing and is ready for use. It is not a ledger state.
+//!
+//! Presence is not monotone. Callers pass a [`crate::sealed_cut::SealedCut`].
+
+use crate::claim::Claim;
+use crate::ids::RevisionId;
+
+/// What the ledger holds for one id at a sealed cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Presence {
+    /// No claim about this id at the cut.
+    Silent,
+    /// The latest revision is a tombstone; `last` is its revision.
+    Buried { last: RevisionId },
+    /// The latest revision is a live claim.
+    Present(Box<Claim>),
+}
+
+impl Presence {
+    pub fn is_silent(&self) -> bool {
+        matches!(self, Presence::Silent)
+    }
+
+    pub fn is_buried(&self) -> bool {
+        matches!(self, Presence::Buried { .. })
+    }
+
+    pub fn is_present(&self) -> bool {
+        matches!(self, Presence::Present(_))
+    }
+
+    /// The live claim, when there is one.
+    pub fn claim(&self) -> Option<&Claim> {
+        match self {
+            Presence::Present(claim) => Some(claim),
+            _ => None,
+        }
+    }
+}
+
+/// A computed value, or silence because an input was silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentOr<T> {
+    Silent,
+    Known(T),
+}
+
+/// The 0.5 name of [`SilentOr`].
+#[deprecated(note = "renamed to SilentOr (D-050-38)")]
+pub type VoidOr<T> = SilentOr<T>;
+
+impl<T> SilentOr<T> {
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> SilentOr<U> {
+        match self {
+            SilentOr::Silent => SilentOr::Silent,
+            SilentOr::Known(value) => SilentOr::Known(f(value)),
+        }
+    }
+
+    pub fn zip_with<U, V, F: FnOnce(T, U) -> V>(self, other: SilentOr<U>, f: F) -> SilentOr<V> {
+        match (self, other) {
+            (SilentOr::Known(left), SilentOr::Known(right)) => SilentOr::Known(f(left, right)),
+            _ => SilentOr::Silent,
+        }
+    }
+
+    pub fn is_silent(&self) -> bool {
+        matches!(self, SilentOr::Silent)
+    }
+
+    pub fn known(self) -> Option<T> {
+        match self {
+            SilentOr::Known(value) => Some(value),
+            SilentOr::Silent => None,
+        }
+    }
+}
+
+pub trait SilentState {
+    /// True when the container has never held a claim. A buried history is not silent.
+    fn is_silent(&self) -> bool;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryView<'a> {
+    pub history: &'a [Claim],
+}
+
+impl SilentState for HistoryView<'_> {
+    fn is_silent(&self) -> bool {
+        self.history.is_empty()
+    }
+}
+
+/// `history` is one subject's revisions, already limited to the sealed cut.
+pub fn classify_presence(history: &[Claim]) -> Presence {
+    let latest = history.iter().max_by_key(|claim| claim.revision());
+    match latest {
+        None => Presence::Silent,
+        Some(claim) if claim.tombstone() => Presence::Buried {
+            last: claim.revision(),
+        },
+        Some(claim) => Presence::Present(Box::new(claim.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{NodeId, SpaceId};
+    use crate::kind::Kind;
+
+    fn claim(rev: u64, tombstone: bool) -> Claim {
+        Claim::new(
+            NodeId::from_raw(1),
+            RevisionId::legacy(rev),
+            SpaceId(1),
+            Kind::new("place"),
+        )
+        .with_tombstone(tombstone)
+    }
+
+    #[test]
+    fn zip_with_propagates_silence() {
+        assert!(
+            SilentOr::Known(1)
+                .zip_with(SilentOr::<i32>::Silent, |a, b| a + b)
+                .is_silent()
+        );
+        assert_eq!(
+            SilentOr::Known(1).zip_with(SilentOr::Known(2), |a, b| a + b),
+            SilentOr::Known(3)
+        );
+    }
+
+    #[test]
+    fn map_preserves_silence() {
+        assert!(SilentOr::<i32>::Silent.map(|x| x + 1).is_silent());
+        assert_eq!(SilentOr::Known(2).map(|x| x + 1), SilentOr::Known(3));
+    }
+
+    #[test]
+    fn three_presence_states() {
+        assert!(matches!(classify_presence(&[]), Presence::Silent));
+        assert!(matches!(
+            classify_presence(&[claim(1, false)]),
+            Presence::Present(_)
+        ));
+        assert!(matches!(
+            classify_presence(&[claim(1, false), claim(2, true)]),
+            Presence::Buried { .. }
+        ));
+    }
+
+    #[test]
+    fn buried_history_is_not_silent() {
+        assert!(HistoryView { history: &[] }.is_silent());
+        assert!(
+            !HistoryView {
+                history: &[claim(1, true)]
+            }
+            .is_silent()
+        );
+    }
+}

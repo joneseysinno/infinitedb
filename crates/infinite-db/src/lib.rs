@@ -59,6 +59,7 @@ pub mod merge;
 pub mod open;
 pub mod options;
 pub mod persisted_counters;
+pub mod presence;
 pub mod provenance;
 pub mod replication_gate;
 pub mod revision_codec;
@@ -77,7 +78,12 @@ pub mod tags;
 pub mod timed_fast_path;
 pub mod traversal;
 pub mod validate;
-pub mod void;
+/// The 0.5 name of [`presence`].
+#[deprecated(note = "renamed to presence (D-050-38)")]
+pub mod void {
+    #[allow(deprecated)]
+    pub use crate::presence::*;
+}
 pub mod watermark;
 pub mod write;
 pub mod write_queue;
@@ -108,6 +114,9 @@ pub use judgment::{ArbiterId, JudgmentRecord, JudgmentVerdict, RESERVED_ARBITER_
 pub use kind::Kind;
 pub use lock_audit::{local_acquisitions, reset_lock_audit, shared_acquisitions};
 pub use options::OpenOptions;
+#[allow(deprecated)]
+pub use presence::VoidOr;
+pub use presence::{Presence, SilentOr, SilentState};
 pub use provenance::FrameId;
 pub use sealed_cut::{ReadView, SealedCut};
 pub use session::{DurableIntent, VersionVector, WriteSession};
@@ -117,7 +126,6 @@ pub use storage_error::StorageError;
 pub use tags::{TagId, TagSet};
 pub use traversal::{TraversalArrival, TraversalDirection, TraversalMode, TraversalSpec};
 pub use validate::encode_place_lanes;
-pub use void::{Presence, VoidOr, VoidState};
 pub use write::{CommitStage, Database, LiveView, ReadTxn};
 
 #[cfg(feature = "server")]

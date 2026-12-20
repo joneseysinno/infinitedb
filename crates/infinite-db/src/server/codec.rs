@@ -12,9 +12,9 @@ use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::MergeStrategy;
+use crate::presence::Presence;
 use crate::provenance::FrameId;
 use crate::session::VersionVector;
-use crate::void::Presence;
 
 use super::api::{ApiError, Request, Response, WireSpan};
 use super::auth::AuthToken;
@@ -375,8 +375,8 @@ pub fn encode_response(response: &Response) -> io::Result<Vec<u8>> {
         Response::Presence(presence) => {
             out.u8(4);
             match presence {
-                Presence::Void => out.u8(0),
-                Presence::Tombstoned { last } => {
+                Presence::Silent => out.u8(0),
+                Presence::Buried { last } => {
                     out.u8(1);
                     out.u128(last.stamp().pack());
                 }
@@ -432,8 +432,8 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<Response> {
             Response::Ids(ids)
         }
         4 => Response::Presence(match input.u8()? {
-            0 => Presence::Void,
-            1 => Presence::Tombstoned {
+            0 => Presence::Silent,
+            1 => Presence::Buried {
                 last: revision(input.u128()?),
             },
             2 => Presence::Present(Box::new(decode_claim(input.bytes()?).map_err(codec_err)?)),

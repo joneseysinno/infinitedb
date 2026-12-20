@@ -195,7 +195,7 @@ fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
     let db = Database::open(dir.path()).unwrap();
     let id = NodeId::from_raw(10);
     let early = SealedCut::at_ceiling(RevisionId::legacy(1));
-    assert!(matches!(db.presence(id, &early).unwrap(), Presence::Void));
+    assert!(matches!(db.presence(id, &early).unwrap(), Presence::Silent));
     let session = db.open_session().unwrap();
     let written = db
         .assert_claim(
@@ -226,7 +226,7 @@ fn presence_at_a_cut_distinguishes_void_tombstone_and_present() {
     ));
     assert!(matches!(
         db.presence(id, &SealedCut::at_ceiling(removed)).unwrap(),
-        Presence::Tombstoned { .. }
+        Presence::Buried { .. }
     ));
     let _ = Duration::from_millis(1);
 }

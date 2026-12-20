@@ -112,7 +112,7 @@ fn every_request_and_error_roundtrips() {
         },
         Response::Claims(vec![member(3, 9)]),
         Response::Ids(vec![NodeId::from_raw(3)]),
-        Response::Presence(infinite_db::Presence::Void),
+        Response::Presence(infinite_db::Presence::Silent),
         Response::Cut { token: 11 },
         Response::Feed(vec![member(3, 9)]),
         Response::Committed {

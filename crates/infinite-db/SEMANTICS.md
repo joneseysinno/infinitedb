@@ -631,3 +631,29 @@ an index, which only answers "what is here now". Storage keeps the scar: an
 id whose history ends in a tombstone is buried, not silent. Code that needs
 to tell the two apart asks storage (`Database::presence`), never an index.
 
+### D-050-38 — The absence vocabulary
+
+Every kind of absence has its own name, and no public answer merges two of
+them without saying so. Three anchor terms: **void** is a container with no
+occupant, **empty** is an occupant with no value, **present** is an
+occupant with a value.
+
+| Term | Meaning | Where it lives |
+| --- | --- | --- |
+| Void | Bounded, allotted capacity that holds nothing and is ready for use | Space (physical, virtual, logical); not a ledger state |
+| Silent | No claim about this id at the cut; open-world, never read as false | `Presence::Silent` |
+| Empty | The id and kind are claimed; the value is pending | Payload state |
+| Present | The id is claimed and has a value | `Presence::Present` |
+| Blank | Answered, and the answer is nothing, on purpose | Payload state |
+| Buried | The latest revision is a tombstone; history is kept | `Presence::Buried` |
+| Exhumed | A buried claim restored by a claim that names what it restores | Claim |
+| Ended | It was true and stopped being true, in world time | Claim validity |
+| Denied | A claim that its subject has none (known absent) | Claim flag |
+| Contested | Sources disagree | Reader lens |
+
+`Presence::Void` is renamed `Silent` and `Tombstoned` is renamed `Buried`;
+the wire tags (0, 1, 2) do not change. `VoidOr` is `SilentOr` and
+`VoidState::is_void` is `SilentState::is_silent`. The module `void` is
+`presence`; `void` and `VoidOr` stay as deprecated names for one release.
+`Presence` is `#[non_exhaustive]`, so later states can join it.
+

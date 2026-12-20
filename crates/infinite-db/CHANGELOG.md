@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-Absence vocabulary, phase 0: history is locked.
+Absence vocabulary (D-050-36 to D-050-38).
+
+- Renames, wire format unchanged (D-050-38): module `void` is `presence`;
+  `Presence::Void` is `Presence::Silent`, `Presence::Tombstoned` is
+  `Presence::Buried`; `VoidOr` is `SilentOr` (variant `Silent`);
+  `VoidState::is_void` is `SilentState::is_silent`. `void` and `VoidOr`
+  remain as deprecated names. `Presence` is `#[non_exhaustive]` and gains
+  `is_silent`, `is_buried`, `is_present` and `claim`.
 
 - `CompactionPolicy::LatestOnly` is removed and the enum is
   `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).
