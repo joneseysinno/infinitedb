@@ -31,6 +31,10 @@ pub fn decode(bytes: &[u8]) -> Result<VectorKey, CodecError> {
     }
     let n = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
     let mut at = 2;
+    // Each lane is at least bits u64 + len u16 + closed u8 + spill length u16.
+    if n.saturating_mul(13) > bytes.len() - at {
+        return Err(CodecError::Truncated);
+    }
     let mut lanes = Vec::with_capacity(n);
     for _ in 0..n {
         if at + 8 + 2 + 1 + 2 > bytes.len() {
@@ -68,4 +72,16 @@ pub fn decode(bytes: &[u8]) -> Result<VectorKey, CodecError> {
         return Err(CodecError::Truncated);
     }
     Ok(VectorKey { lanes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lane_count_the_bytes_cannot_hold_is_truncated() {
+        assert_eq!(decode(&u16::MAX.to_le_bytes()), Err(CodecError::Truncated));
+        let key = VectorKey::new(vec![Lane::from_bools(&[true, false, true], true)]);
+        assert_eq!(decode(&encode(&key)), Ok(key));
+    }
 }

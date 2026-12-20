@@ -121,8 +121,8 @@ pub use write::{CommitStage, Database, ReadTxn};
 
 #[cfg(feature = "server")]
 pub use server::{
-    AccessLevel, ApiError, Request, RequestExecutor, Response, Server, ServerConfig, Session,
-    SpaceGrant, SubmitError, admin_grants, client_roundtrip,
+    AccessLevel, ApiError, AuthToken, Request, RequestExecutor, Response, Server, ServerConfig,
+    Session, SpaceGrant, SubmitError, TokenAuth, TokenError, admin_grants, client_roundtrip,
 };
 
 #[cfg(test)]

@@ -96,7 +96,8 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
         1 => Directionality::Directed,
         other => return Err(ClaimCodecError::BadDirectionality(other)),
     };
-    let endpoint_count = cur.u32()? as usize;
+    // role length u32 + node u128 + polarity u8 + tag length u32.
+    let endpoint_count = cur.count(25)?;
     let mut endpoints = Vec::with_capacity(endpoint_count);
     for _ in 0..endpoint_count {
         let role = Role::new(cur.str()?);
@@ -183,7 +184,8 @@ fn decode_provenance(cur: &mut Cursor<'_>) -> Result<Provenance, ClaimCodecError
         None
     };
     let computation = if flags & 2 != 0 {
-        let n = cur.u32()? as usize;
+        // node u128 + revision u128.
+        let n = cur.count(32)?;
         let mut inputs = Vec::with_capacity(n);
         for _ in 0..n {
             inputs.push(crate::computation::InputPin {
@@ -223,6 +225,16 @@ impl Cursor<'_> {
     fn u128(&mut self) -> Result<u128, ClaimCodecError> {
         let raw = self.bytes(16)?;
         Ok(u128::from_le_bytes(raw.try_into().unwrap()))
+    }
+    /// A `u32` element count that the bytes left can hold, checked before
+    /// any allocation. `min_bytes` is the smallest encoding of one element.
+    fn count(&mut self, min_bytes: usize) -> Result<usize, ClaimCodecError> {
+        let count = self.u32()? as usize;
+        let left = self.bytes.len() - self.at;
+        if count.saturating_mul(min_bytes.max(1)) > left {
+            return Err(ClaimCodecError::Truncated);
+        }
+        Ok(count)
     }
     fn bytes(&mut self, n: usize) -> Result<&[u8], ClaimCodecError> {
         let end = self.at.checked_add(n).ok_or(ClaimCodecError::Truncated)?;

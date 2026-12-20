@@ -4,6 +4,7 @@
 //! tokio thread. Cut tokens and the claim feed are the 0.5 additions.
 
 pub mod api;
+pub mod auth;
 pub mod codec;
 pub mod executor;
 pub mod runtime;
@@ -11,6 +12,7 @@ pub mod session;
 pub mod tcp;
 
 pub use api::{ApiError, Request, Response};
+pub use auth::{AuthToken, MIN_TOKEN_LEN, TokenAuth, TokenError};
 pub use executor::{RequestExecutor, SubmitError};
 pub use runtime::{Server, ServerConfig, admin_grants, client_roundtrip};
 pub use session::{AccessLevel, Session, SpaceGrant};
