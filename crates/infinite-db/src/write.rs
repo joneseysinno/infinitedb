@@ -99,6 +99,15 @@ pub struct Database {
     io_pool: Arc<crate::write_queue::IoPool>,
     /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
     pub(crate) memory_budget: Option<u64>,
+    /// What the live index recipes ask for (D-050-56).
+    pub(crate) index_plan: arc_swap::ArcSwap<crate::index_recipe::IndexPlan>,
+    /// `OpenOptions::reverse_index`: the reverse policy while no recipe is live.
+    pub(crate) undeclared_reverse: crate::options::ReverseIndex,
+    /// Which tags every shard indexes; shared with the shards.
+    pub(crate) tag_filter: crate::shard_view::TagFilter,
+    /// A published batch held an index recipe: apply the plan before the
+    /// commit returns.
+    pub(crate) plan_dirty: AtomicBool,
     /// A commit that spans shards publishes its shard views while holding
     /// this exclusive; [`Database::live_view`] loads every shard view while
     /// holding it shared. A reader of more than one shard then sees all of
@@ -166,6 +175,11 @@ impl Database {
             n => n,
         };
         let io_pool = crate::write_queue::IoPool::start(io_threads)?;
+        // Shards load under the tag filter the last open settled on, so an
+        // unchanged plan builds the tag index once (D-050-56).
+        let tag_filter: crate::shard_view::TagFilter = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::index_recipe::read_cached_tags(&recovered.root),
+        ));
         let mut shards = Vec::with_capacity(recovered.tails.len());
         for (index, tail) in recovered.tails.into_iter().enumerate() {
             shards.push(ShardQueue::spawn_in(
@@ -179,6 +193,7 @@ impl Database {
                 recovered.options.io.hot_segment_seal_bytes,
                 Arc::clone(&block_cache),
                 window.clone(),
+                Arc::clone(&tag_filter),
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
@@ -228,10 +243,16 @@ impl Database {
             split_gate: RwLock::new(()),
             io_pool,
             memory_budget: recovered.options.memory_budget,
+            index_plan: arc_swap::ArcSwap::from_pointee(
+                crate::index_recipe::IndexPlan::undeclared(&recovered.options.reverse_index),
+            ),
+            undeclared_reverse: recovered.options.reverse_index.clone(),
+            tag_filter,
+            plan_dirty: AtomicBool::new(false),
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
-        db.rebuild_indexes()?;
+        db.open_indexes()?;
         if !floor.is_empty() {
             db.set_feed_floor(floor)?;
         }
@@ -423,6 +444,7 @@ impl Database {
                 self.io.hot_segment_seal_bytes,
                 Arc::clone(&self.block_cache),
                 self.window.clone(),
+                Arc::clone(&self.tag_filter),
             )?);
         }
 
@@ -561,7 +583,7 @@ impl Database {
         if self.embedded() {
             self.checkpoint()?;
         }
-        Ok(())
+        self.after_commit()
     }
 
     pub fn claims_for(&self, id: NodeId) -> Vec<Claim> {
@@ -778,6 +800,9 @@ impl Database {
         if self.embedded() {
             self.maybe_checkpoint();
         }
+        if outcome.is_ok() {
+            self.after_commit()?;
+        }
         outcome
     }
 
@@ -813,6 +838,9 @@ impl Database {
         drop(gate);
         if self.embedded() {
             self.maybe_checkpoint();
+        }
+        if outcome.is_ok() {
+            self.after_commit()?;
         }
         outcome
     }
@@ -1143,12 +1171,81 @@ impl Database {
         self.watermarks.note_legacy_revision(revision)?;
         self.record_commit(SessionId(0), revision, revision)?;
         drop(gate);
+        self.after_commit()?;
         Ok(revision)
+    }
+
+    /// The indexes the live recipes ask for (D-050-56).
+    pub fn index_plan(&self) -> Arc<crate::index_recipe::IndexPlan> {
+        self.index_plan.load_full()
+    }
+
+    /// Whether `tag` has tag index rows. A tag without them is still found
+    /// by `find_by_tag`, by a scan of the live rows (D-050-56).
+    pub fn tag_indexed(&self, tag: TagId) -> bool {
+        self.tag_filter.load().contains(&tag)
+    }
+
+    /// Open: build every index under the plan the ledger declares.
+    fn open_indexes(&self) -> Result<(), EngineError> {
+        let claims = self.export_claims();
+        self.settle_plan(&claims)?;
+        self.indexes.persist_floor(&self.root)?;
+        Ok(())
+    }
+
+    /// Recompute the plan from `claims` (sorted by id and revision, every
+    /// claim in the database), switch the shards' tag filter and the
+    /// reverse policy to it, and rebuild what changed. The incidence is
+    /// always rebuilt from `claims`.
+    fn settle_plan(&self, claims: &[Claim]) -> Result<(), EngineError> {
+        let plan =
+            crate::index_recipe::IndexPlan::from_sorted_claims(claims, &self.undeclared_reverse);
+        if *self.tag_filter.load_full() != plan.tags {
+            self.tag_filter.store(Arc::new(plan.tags.clone()));
+            for shard in &self.layout().shards {
+                shard.retag()?;
+            }
+        }
+        crate::index_recipe::write_cached_tags(&self.root, &plan.tags)?;
+        self.indexes
+            .rebuild_with(claims, Some(plan.reverse.clone()));
+        self.index_plan.store(Arc::new(plan));
+        Ok(())
+    }
+
+    /// A commit published an index recipe: settle the new plan before it
+    /// returns, with commits held off so the rebuild sees every claim once.
+    /// In replicated mode commits do not take the gate, so the plan is
+    /// settled at the next open instead.
+    fn after_commit(&self) -> Result<(), EngineError> {
+        if !self.plan_dirty.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !self.embedded() {
+            return Ok(());
+        }
+        let _gate = unwrap_write(&self.commit_gate);
+        let claims = self.export_claims();
+        let before = self.index_plan.load_full();
+        let next =
+            crate::index_recipe::IndexPlan::from_sorted_claims(&claims, &self.undeclared_reverse);
+        if *before == next {
+            return Ok(());
+        }
+        self.settle_plan(&claims)
+            .map_err(|err| EngineError::CommittedWithError(Box::new(err)))
     }
 
     fn note_indexed(&self, claims: &[Claim]) -> Result<(), EngineError> {
         // Derivation runs behind the commit; a read waits for its own cut.
         self.indexes.admit(claims);
+        if claims
+            .iter()
+            .any(|claim| claim.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE)
+        {
+            self.plan_dirty.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1860,6 +1957,29 @@ impl LiveView {
         let key = TagIndexKey { scope, tag, value };
         let mut ids = Vec::new();
         for loaded in &self.shards {
+            if !loaded.tag_filter.contains(&tag) {
+                // No declared index has rows for this tag: the revision
+                // rows carry each id's tags, so scan them (D-050-56).
+                let Some(set) = loaded.live_by_scope.get(&scope) else {
+                    continue;
+                };
+                for id in set {
+                    let Some(meta) = loaded.latest_meta(*id) else {
+                        continue;
+                    };
+                    if !meta.tombstone
+                        && meta.scope == scope
+                        && kind.is_none_or(|wanted| &meta.kind == wanted)
+                        && meta
+                            .tags
+                            .as_deref()
+                            .is_some_and(|tags| tags.contains(&(tag, value)))
+                    {
+                        ids.push(*id);
+                    }
+                }
+                continue;
+            }
             let Some(set) = loaded.tags.get(&key) else {
                 continue;
             };

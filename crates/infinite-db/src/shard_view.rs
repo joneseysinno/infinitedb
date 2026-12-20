@@ -21,6 +21,7 @@ use crate::block::SealedBlock;
 use crate::claim::Claim;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
+use crate::index_recipe::Select;
 use crate::kind::Kind;
 use crate::tags::TagId;
 
@@ -391,8 +392,13 @@ pub struct ShardView {
     /// Per-segment `NodeId → offsets`. Point fetch does not scan the tail.
     /// Each map is shared so a publish does not clone the whole tail index.
     tail_ids: Arc<[TailIdMap]>,
-    /// Latest-live `(scope, TagId, value) → ids`.
+    /// Latest-live `(scope, TagId, value) → ids`, for the tags `tag_filter` names.
     pub tags: Arc<ImblMap<TagIndexKey, IdSet>>,
+    /// The tags `tags` holds rows for. A view keeps the filter it was built
+    /// under until a full publish or a retag adopts the database's current
+    /// one, so a read never trusts rows a new filter has not built yet
+    /// (D-050-56).
+    pub tag_filter: Arc<Select<TagId>>,
     /// Live ids whose latest revision is in that scope.
     pub live_by_scope: Arc<ImblMap<SpaceId, ImblSet<NodeId>>>,
     /// Every id that has ever been written in that scope.
@@ -411,6 +417,7 @@ impl ShardView {
             segments: Arc::from([]),
             tail_ids: Arc::from([]),
             tags: Arc::new(ImblMap::new()),
+            tag_filter: Arc::new(Select::All),
             live_by_scope: Arc::new(ImblMap::new()),
             ids_by_scope: Arc::new(ImblMap::new()),
             revisions: Arc::new(ImblMap::new()),
@@ -465,15 +472,71 @@ impl ShardView {
     }
 }
 
+/// Which tags get tag index rows (D-050-56). Shared by every shard of a
+/// database, so a plan change reaches all of them at once.
+pub type TagFilter = Arc<ArcSwap<Select<TagId>>>;
+
+/// A filter that indexes every tag, as before declared indexes.
+pub fn all_tags() -> TagFilter {
+    Arc::new(ArcSwap::from_pointee(Select::All))
+}
+
 pub struct ShardViewHandle {
     view: ArcSwap<ShardView>,
+    tags: TagFilter,
 }
 
 impl ShardViewHandle {
     pub fn new() -> Self {
+        Self::with_tags(all_tags())
+    }
+
+    pub fn with_tags(tags: TagFilter) -> Self {
         Self {
             view: ArcSwap::from_pointee(ShardView::empty()),
+            tags,
         }
+    }
+
+    /// Rebuild the tag index under the current filter from the revision
+    /// rows, which carry each revision's tags, so no block is decoded. Run
+    /// on the shard's own thread, like every other publish (D-050-56).
+    pub fn retag(&self) {
+        let prev = self.view.load_full();
+        let filter = self.tags.load_full();
+        let mut tags: ImblMap<TagIndexKey, IdSet> = ImblMap::new();
+        if !matches!(*filter, Select::Nothing) {
+            for (id, history) in prev.revisions.iter() {
+                let Some(latest) = history.last() else {
+                    continue;
+                };
+                if latest.tombstone {
+                    continue;
+                }
+                for (tag, value) in latest.tag_pairs() {
+                    if filter.contains(tag) {
+                        tags.entry(TagIndexKey {
+                            scope: latest.scope,
+                            tag: *tag,
+                            value: *value,
+                        })
+                        .or_default()
+                        .insert(*id);
+                    }
+                }
+            }
+        }
+        let next = ShardView {
+            blocks: Arc::clone(&prev.blocks),
+            segments: Arc::clone(&prev.segments),
+            tail_ids: Arc::clone(&prev.tail_ids),
+            tags: Arc::new(tags),
+            tag_filter: filter,
+            live_by_scope: Arc::clone(&prev.live_by_scope),
+            ids_by_scope: Arc::clone(&prev.ids_by_scope),
+            revisions: Arc::clone(&prev.revisions),
+        };
+        self.view.store(Arc::new(next));
     }
 
     pub fn load(&self) -> Arc<ShardView> {
@@ -498,7 +561,8 @@ impl ShardViewHandle {
         for claim in tail {
             metas.push((claim.id(), RevisionMeta::from_claim(claim, IN_TAIL)));
         }
-        let derived = derive_maps(metas);
+        let filter = self.tags.load_full();
+        let derived = derive_maps(metas, Arc::clone(&filter));
         let view = ShardView {
             blocks: Arc::from(blocks.to_vec()),
             tail_ids: segments
@@ -507,6 +571,7 @@ impl ShardViewHandle {
                 .collect(),
             segments: Arc::from(segments),
             tags: Arc::new(derived.tags),
+            tag_filter: filter,
             live_by_scope: Arc::new(derived.live_by_scope),
             ids_by_scope: Arc::new(derived.ids_by_scope),
             revisions: Arc::new(derived.revisions),
@@ -532,6 +597,7 @@ impl ShardViewHandle {
             segments: Arc::from([]),
             tail_ids: Arc::from([]),
             tags: Arc::clone(&prev.tags),
+            tag_filter: Arc::clone(&prev.tag_filter),
             live_by_scope: Arc::clone(&prev.live_by_scope),
             ids_by_scope: Arc::clone(&prev.ids_by_scope),
             revisions: Arc::new(revisions),
@@ -579,11 +645,13 @@ impl ShardViewHandle {
             segments: Arc::from(segments),
             tail_ids: Arc::from(tail_ids),
             tags: Arc::clone(&prev.tags),
+            tag_filter: Arc::clone(&prev.tag_filter),
             live_by_scope: Arc::clone(&prev.live_by_scope),
             ids_by_scope: Arc::clone(&prev.ids_by_scope),
             revisions: Arc::clone(&prev.revisions),
         };
-        refresh_ids(&mut next, &claims);
+        let filter = Arc::clone(&next.tag_filter);
+        refresh_ids(&mut next, &claims, filter);
         self.view.store(Arc::new(next));
     }
 }
@@ -724,15 +792,18 @@ pub fn latest_admitted_meta(
 }
 
 struct DerivedMaps {
+    /// Which tags get rows; read once per publish (D-050-56).
+    filter: Arc<Select<TagId>>,
     tags: ImblMap<TagIndexKey, IdSet>,
     live_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
     ids_by_scope: ImblMap<SpaceId, ImblSet<NodeId>>,
     revisions: ImblMap<NodeId, RevisionList>,
 }
 
-fn derive_maps(mut metas: Vec<(NodeId, RevisionMeta)>) -> DerivedMaps {
+fn derive_maps(mut metas: Vec<(NodeId, RevisionMeta)>, filter: Arc<Select<TagId>>) -> DerivedMaps {
     metas.sort_by_key(|(id, meta)| (*id, meta.revision));
     let mut maps = DerivedMaps {
+        filter,
         tags: ImblMap::new(),
         live_by_scope: ImblMap::new(),
         ids_by_scope: ImblMap::new(),
@@ -752,7 +823,7 @@ fn derive_maps(mut metas: Vec<(NodeId, RevisionMeta)>) -> DerivedMaps {
     maps
 }
 
-fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
+fn refresh_ids(next: &mut ShardView, added: &[Claim], filter: Arc<Select<TagId>>) {
     // Group once: filtering `added` per id made a large intent O(k²) (M9).
     // A stable sort keeps each id's claims in intent order and costs one
     // pointer per claim; a map of per-id vecs cost an allocation per id.
@@ -763,6 +834,7 @@ fn refresh_ids(next: &mut ShardView, added: &[Claim]) {
         .map(|group| (group[0].id(), group));
     // Structural share: cloning an imbl map is O(1). Only touched ids change.
     let mut maps = DerivedMaps {
+        filter,
         tags: (*next.tags).clone(),
         live_by_scope: (*next.live_by_scope).clone(),
         ids_by_scope: (*next.ids_by_scope).clone(),
@@ -825,6 +897,9 @@ fn index_latest(id: NodeId, meta: &RevisionMeta, maps: &mut DerivedMaps) {
     }
     maps.live_by_scope.entry(meta.scope).or_default().insert(id);
     for (tag, value) in meta.tag_pairs() {
+        if !maps.filter.contains(tag) {
+            continue;
+        }
         maps.tags
             .entry(TagIndexKey {
                 scope: meta.scope,

@@ -385,6 +385,7 @@ impl ShardQueue {
             seal_bytes,
             cache,
             window,
+            crate::shard_view::all_tags(),
         )
     }
 
@@ -401,6 +402,7 @@ impl ShardQueue {
         seal_bytes: usize,
         cache: Arc<crate::block_cache::BlockCache>,
         window: Option<Arc<crate::durability::DurabilityWindow>>,
+        tags: crate::shard_view::TagFilter,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
@@ -412,7 +414,7 @@ impl ShardQueue {
             crate::fsio::sync_parent(&path)?;
         }
         file.seek(SeekFrom::End(0))?;
-        let view = Arc::new(ShardViewHandle::new());
+        let view = Arc::new(ShardViewHandle::with_tags(tags));
         let mut state = ShardState::open(
             root,
             index as u16,
@@ -492,6 +494,12 @@ impl ShardQueue {
 
     pub fn compact(&self, policy: crate::catalog::CompactionPolicy) -> io::Result<()> {
         self.call(|done| IoCommand::Compact { policy, done })
+    }
+
+    /// Rebuild the tag index under the database's current tag filter, on
+    /// the shard's own thread (D-050-56).
+    pub fn retag(&self) -> io::Result<()> {
+        self.call(|done| IoCommand::Retag { done })
     }
 
     /// Send a hold without waiting for it. A commit sends one command to
@@ -724,6 +732,17 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                         let result = match failed.take() {
                             Some(err) => Err(err),
                             None => state.seal(file),
+                        };
+                        let _ = done.send(result);
+                        false
+                    }
+                    Some(IoCommand::Retag { done }) => {
+                        let result = match failed.take() {
+                            Some(err) => Err(err),
+                            None => {
+                                state.retag();
+                                Ok(())
+                            }
                         };
                         let _ = done.send(result);
                         false

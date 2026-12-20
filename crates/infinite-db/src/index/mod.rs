@@ -114,7 +114,9 @@ impl IndexState {
 enum Cmd {
     Admit(u64, Vec<Claim>),
     Floor(u64, VersionVector, mpsc::Sender<()>),
-    Rebuild(u64, Vec<Claim>, mpsc::Sender<()>),
+    /// Replace every row with these claims' rows, under a new reverse
+    /// policy if one is given (D-050-56).
+    Rebuild(u64, Vec<Claim>, Option<Arc<ReverseIndex>>, mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -217,7 +219,9 @@ struct Inner {
     /// Batch number of the last command the global worker has passed on to
     /// the partitions it touches.
     dispatched: IndexProgress,
-    policy: Arc<ReverseIndex>,
+    /// The reverse policy readers check; workers keep their own copy,
+    /// replaced only by a rebuild, so a batch never sees two policies.
+    policy: ArcSwap<ReverseIndex>,
 }
 
 /// One batch number and, for each partition, the last batch sent to it.
@@ -350,7 +354,7 @@ impl Indexes {
             partitions: parts,
             submitted: AtomicU64::new(0),
             dispatched: IndexProgress::new(),
-            policy: Arc::new(policy),
+            policy: ArcSwap::from_pointee(policy.clone()),
         });
         let mut joins = Vec::new();
         for (index, rx) in part_rx.into_iter().enumerate() {
@@ -382,13 +386,25 @@ impl Indexes {
         self.inner.partitions.len()
     }
 
-    pub(crate) fn policy(&self) -> &ReverseIndex {
-        &self.inner.policy
+    pub(crate) fn policy(&self) -> Arc<ReverseIndex> {
+        self.inner.policy.load_full()
     }
 
     pub(crate) fn rebuild(&self, claims: &[Claim]) {
+        self.rebuild_with(claims, None);
+    }
+
+    /// Rebuild from `claims`, switching to `policy` first if given. Waits
+    /// until every partition has applied it.
+    pub(crate) fn rebuild_with(&self, claims: &[Claim], policy: Option<ReverseIndex>) {
+        let policy = policy.map(|policy| {
+            let policy = Arc::new(policy);
+            self.inner.policy.store(Arc::clone(&policy));
+            policy
+        });
         let (done_tx, done_rx) = mpsc::channel();
-        self.inner.submit(Cmd::Rebuild(0, claims.to_vec(), done_tx));
+        self.inner
+            .submit(Cmd::Rebuild(0, claims.to_vec(), policy, done_tx));
         done_rx
             .recv()
             .expect("derivation thread stopped before the rebuild was applied");
@@ -467,7 +483,7 @@ impl Drop for Indexes {
 /// chart and the judgments itself.
 fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
     let parts = inner.partitions.len();
-    let policy = inner.policy.as_ref();
+    let mut policy = inner.policy.load_full();
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
     let mut working = IndexState::default();
     let mut seq = 0u64;
@@ -484,7 +500,7 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
             Cmd::Admit(_, claims) => {
                 let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
                 for claim in &claims {
-                    let mask = rows_mask(claim, policy, parts);
+                    let mask = rows_mask(claim, &policy, parts);
                     let entry = held.entry(claim.id()).or_insert(0);
                     *entry |= mask;
                     let send = *entry;
@@ -510,12 +526,15 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
                 inner.global.publish(seq, &working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(_, claims, done) => {
+            Cmd::Rebuild(_, claims, next_policy, done) => {
+                if let Some(next) = &next_policy {
+                    policy = Arc::clone(next);
+                }
                 // Every revision of an id goes to every partition any of
                 // its revisions has rows in.
                 held.clear();
                 for claim in &claims {
-                    let mask = rows_mask(claim, policy, parts);
+                    let mask = rows_mask(claim, &policy, parts);
                     if mask != 0 {
                         *held.entry(claim.id()).or_insert(0) |= mask;
                     }
@@ -529,7 +548,7 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
                 let mut waits = Vec::with_capacity(parts);
                 for (part, group) in inner.partitions.iter().zip(groups) {
                     let (tx, rx) = mpsc::channel();
-                    part.send(seq, Cmd::Rebuild(seq, group, tx));
+                    part.send(seq, Cmd::Rebuild(seq, group, next_policy.clone(), tx));
                     waits.push(rx);
                 }
                 inner.dispatched.note_applied(seq);
@@ -572,7 +591,7 @@ fn for_each_bit(mut mask: u64, mut f: impl FnMut(usize)) {
 fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
     let handle = &inner.partitions[index];
     let parts = inner.partitions.len();
-    let policy = inner.policy.as_ref();
+    let mut policy = inner.policy.load_full();
     let keep = |node: NodeId| route(node, parts) == index;
     let mut working = IndexState::default();
     while let Ok(cmd) = rx.recv() {
@@ -580,7 +599,7 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
             Cmd::Shutdown => break,
             Cmd::Admit(seq, claims) => {
                 for claim in &claims {
-                    working.incidence.admit_one_with(claim, policy, keep);
+                    working.incidence.admit_one_with(claim, &policy, keep);
                 }
                 handle.publish(seq, &working, false);
             }
@@ -588,8 +607,11 @@ fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
                 handle.publish(seq, &working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(seq, claims, done) => {
-                working = IndexState::partition_from(&claims, policy, keep);
+            Cmd::Rebuild(seq, claims, next_policy, done) => {
+                if let Some(next) = next_policy {
+                    policy = next;
+                }
+                working = IndexState::partition_from(&claims, &policy, keep);
                 handle.publish(seq, &working, true);
                 let _ = done.send(());
             }

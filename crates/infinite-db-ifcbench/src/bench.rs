@@ -28,6 +28,8 @@ pub struct Options {
     pub stream: bool,
     /// Load through `Database::ingest` (`--ingest`).
     pub ingest: bool,
+    /// Commit an index recipe before loading (`--declare`, D-050-56).
+    pub declare: bool,
     /// `IngestOptions::target_commit` in ms (`--ingest-target`).
     pub ingest_target_ms: u64,
     /// `OpenOptions::memory_budget` (`--memory-budget`).
@@ -124,6 +126,29 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
     reset_peak_rss();
     let db = InfiniteDb::open_with(dir.path(), opts.open_options())
         .map_err(|e| format!("open: {e:?}"))?;
+    if opts.declare {
+        // Storey is the tag the reads use; step numbers are only for
+        // round-trip checks, which a scan answers the same.
+        let rooted: std::collections::BTreeSet<String> = model
+            .entities()
+            .iter()
+            .filter(|e| e.guid.is_some())
+            .map(|e| e.kind.clone())
+            .collect();
+        let recipe = infinite_db::index_recipe::IndexRecipe::new()
+            .with_tags([crate::model::TAG_STOREY])
+            .with_reverse_kinds(rooted);
+        let session = db.open_session().map_err(|e| format!("{e:?}"))?;
+        db.assert_claim(
+            &session,
+            recipe.claim(
+                infinite_db::NodeId::from_raw(u128::MAX),
+                infinite_db::SpaceId(9),
+            ),
+        )
+        .map_err(|e| format!("declare: {e:?}"))?;
+        db.commit(&session).map_err(|e| format!("declare: {e:?}"))?;
+    }
 
     // ---- writes ----
     let chunks: Vec<&[Claim]> = claims.chunks(opts.batch.max(1)).collect();

@@ -62,6 +62,10 @@ pub enum IoCommand {
     Seal {
         done: std::sync::mpsc::Sender<std::io::Result<()>>,
     },
+    /// Rebuild the tag index under the current tag filter (D-050-56).
+    Retag {
+        done: std::sync::mpsc::Sender<std::io::Result<()>>,
+    },
     /// Rewrite this shard's blocks under `policy`, then delete the replaced files.
     Compact {
         policy: CompactionPolicy,

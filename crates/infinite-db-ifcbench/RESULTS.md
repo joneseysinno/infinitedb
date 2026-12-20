@@ -362,3 +362,21 @@ because the producer converts while the lane commits. The first version
 pinned each id to a lane and the slowest lane held up the rest (27 s at 4
 lanes); letting any free lane take the next batch fixed that. Reopen
 verified every claim in each run. Run-to-run noise here is about 10%.
+
+## Declared indexes (2026-12-20, D-050-56)
+
+`--declare` commits one `index_recipe` claim before loading: a tag index for
+storey only, and reverse rows for rooted IFC types (those with a GlobalId)
+only. Full HITOS, 4 sessions, `--stream`, 4 vCPU:
+
+| | ingest | peak RSS | reopen |
+| --- | --- | --- | --- |
+| Nothing declared (everything indexed) | 21.7 s | 3.77 GiB | 11.0 s |
+| `--declare` | 12.9 s | 2.21 GiB | 8.3 s |
+
+Reads stay correct, but an undeclared index costs a scan. `find_by_tag` on
+the STEP number (not declared) took 800 ms p50 by scan, against microseconds
+with the index; storey (declared) was unchanged at 0.85-0.98 ms. `incident`
+finds no rows for resource kinds, which the recipe leaves out. So declare
+what the application reads. Disk was 323 MiB against 204 MiB in this run;
+that is not explained yet and is worth a look before relying on it.
