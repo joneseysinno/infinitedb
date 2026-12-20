@@ -1,20 +1,36 @@
 #!/usr/bin/env bash
-# Workspace gate until CI exists: tests, clippy, and an assigned spec ledger.
+# Workspace gate: spec ledger, tests, clippy, fmt, and the release gates.
+#
+#   scripts/check.sh           everything, then scripts/check-reader.sh
+#   scripts/check.sh --ci      what .github/workflows/core.yml runs: every
+#                              correctness gate, including the crash gate,
+#                              but not the performance gates (their
+#                              baselines were recorded on one machine; see
+#                              docs/baseline_0.4.1.md) and not the reader
+#                              gate (reader.yml runs it)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+ci=0
+if [[ "${1:-}" == "--ci" ]]; then
+  ci=1
+fi
 
 cargo test -p infinite-db --offline --test spec rebuild
 cargo test -p infinite-db --offline --features server --test spec
 cargo test -p infinite-db --offline --features server --test server_executor --test server_wire
 cargo clippy -p infinite-db --all-targets --offline --features server -- -D warnings
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# --all-features: without it most reader tests are compiled out.
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
-cargo test -p infinite-db --release --offline --test reader_clone_gate -- --ignored --test-threads=1
-cargo test -p infinite-db --release --offline --test memory_gate -- --ignored --test-threads=1
 cargo test -p infinite-db --release --offline --test crash_checkpoint concurrent_commits_and_seals_survive_unsynced_crash -- --ignored --test-threads=1
-cargo test -p infinite-db --release --offline --test scale_gate commit_p50_at_100k_ids_is_at_most_twice_1k -- --test-threads=1
+if [[ "$ci" -eq 0 ]]; then
+  cargo test -p infinite-db --release --offline --test reader_clone_gate -- --ignored --test-threads=1
+  cargo test -p infinite-db --release --offline --test memory_gate -- --ignored --test-threads=1
+  cargo test -p infinite-db --release --offline --test scale_gate commit_p50_at_100k_ids_is_at_most_twice_1k -- --test-threads=1
+fi
 
 ledger="docs/spec_ledger.md"
 if [[ ! -f "$ledger" ]]; then
@@ -72,7 +88,7 @@ if [[ "$missing" -ne 0 ]]; then
 fi
 
 # A core spec row whose body is a single function call is an alias, not a test.
-python - <<'PY'
+python3 - <<'PY'
 import re
 from pathlib import Path
 root = Path("crates/infinite-db/tests/spec")
@@ -100,4 +116,6 @@ if bad:
 print("spec tests have no single-call bodies")
 PY
 
-bash scripts/check-reader.sh
+if [[ "$ci" -eq 0 ]]; then
+  bash scripts/check-reader.sh
+fi

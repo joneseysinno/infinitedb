@@ -25,8 +25,11 @@ Path analysis, the place forest, zoom, hypergraph and bigraph interpretations,
 composition, and geometric statistics are readers. They take the claim feed.
 Replication is 0.5.3. This release does not migrate 0.4 databases.
 
-`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
-are the workspace gate, together with `scripts/check.sh`.
+`scripts/check.sh` is the workspace gate. CI runs `scripts/check.sh --ci`
+(every correctness gate) and `scripts/check-reader.sh`; the performance
+gates (`reader_clone_gate`, `memory_gate`, `scale_gate`) run only in the full
+local `scripts/check.sh`. Plain `cargo test --workspace` compiles out most
+reader tests; use `--all-features`.
 
 When `commit` returns, `fetch` and live index reads see that intent. Seal
 is the repeatable-cut and as-of tool. On the embedded profile a commit
