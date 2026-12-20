@@ -1,0 +1,19 @@
+[package]
+name = "infinite-db-ifcbench"
+version = "0.1.0"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.85"
+description = "Command-line benchmark: convert an IFC (STEP) file to infinite-db claims and time writes and reads over cuts of it."
+license = "MIT"
+publish = false
+repository = "https://github.com/joneseysinno/infinitedb.git"
+
+[[bin]]
+name = "ifcbench"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1"
+infinite-db = { path = "../infinite-db" }
+tempfile = "3"

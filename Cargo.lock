@@ -212,6 +212,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "infinite-db-ifcbench"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "infinite-db",
+ "tempfile",
+]
+
+[[package]]
 name = "infinite-db-reader"
 version = "0.1.2"
 dependencies = [

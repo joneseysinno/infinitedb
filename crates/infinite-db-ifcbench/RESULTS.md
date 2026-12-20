@@ -1,0 +1,173 @@
+# Results: HITOS hospital model
+
+Recorded 2026-12-20 with `ifcbench` at this commit.
+
+- **File:** `HITOS_070308.ifc` from opensourceBIM/TestFiles. 64 MB, IFC2X3,
+  an ArchiCAD 11 export of a hospital. 1,100,318 instances, 123 types,
+  2.2 million references, 7 storeys. Only 40,199 instances (3.7%) are rooted
+  objects with a GlobalId. The rest is geometry: 270k points, 114k faces,
+  114k poly loops, and 137k property values.
+- **Machine:** a 4 vCPU cloud VM with 15 GB RAM and a virtual disk. No other
+  load. These numbers compare cuts and settings with each other. They are not
+  a hardware baseline.
+- **Settings unless noted:** 8 shards, 1,000 claims per commit, one writer
+  session, checkpoint every 64 commits, hashed ids, 20,000 samples per point
+  read test.
+- **Correctness:** every cut passed every check. Every point read returned
+  the written payload. Every reverse-reference lookup found its source. Every
+  database reopened with every id. The STEP text rebuilt from a scan matched
+  the source text byte for byte.
+
+Parsing the 64 MB file takes about 0.3 s (3.5 million instances/s). Building
+the 1.1 million claims takes about 0.7 s. All the time after that is
+infinite-db.
+
+## Writes
+
+| cut | claims | ingest | claims/s | commit p50 | commit p50, first → last tenth | disk B/claim | reopen |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pct:1 | 11,003 | 0.31 s | 35.1k | 25.7 ms | (12 commits) | 175 | 0.13 s |
+| pct:10 | 110,032 | 6.1 s | 18.1k | 55.9 ms | 24 → 61 ms | 181 | 1.4 s |
+| pct:25 | 275,080 | 20.5 s | 13.4k | 76.8 ms | 32 → 88 ms | 181 | 4.5 s |
+| pct:50 | 550,159 | 56.7 s | 9.7k | 92.2 ms | 46 → 108 ms | 195 | 10.5 s |
+| **all** | **1,100,318** | **134.6 s** | **8.2k** | **109.3 ms** | **56 → 125 ms** | **195** | **21.7 s** |
+| rooted | 40,199 | 2.1 s | 19.0k | 48.4 ms | 20 → 69 ms | 328 | 0.7 s |
+| resources | 1,060,119 | 124.0 s | 8.6k | 104.0 ms | 53 → 117 ms | 189 | 20.5 s |
+| props | 166,387 | 8.6 s | 19.4k | 52.3 ms | 27 → 66 ms | 182 | 1.7 s |
+| storey:largest (1.etg) | 466,647 | 36.8 s | 12.7k | 84.3 ms | 40 → 94 ms | 181 | 7.2 s |
+
+- **Commit is the write cost.** Asserting 1,000 claims takes about 1.3 ms.
+  Committing them takes 25 to 125 ms. Commit returns only after the
+  derivation thread has applied the batch to the indexes
+  (`note_indexed` → `wait_caught_up`, `write.rs:796`). Sampling the threads
+  with gdb during a commit found the writer waiting there, or on the shard
+  I/O threads, in nearly every sample. The derivation thread spends most of
+  that time copying `imbl` B-tree leaves.
+- **Commits slow down as the ledger fills.** The median commit is 2.2 to
+  2.7 times slower in the last tenth of a run than in the first tenth. The
+  `ifc_ingest` bench's own gate (90% fill ≤ 2 × 10% fill) would fail on this
+  file from pct:10 up.
+- **Disk is about 3.3 times the source.** 195 B per claim against 55 B of
+  STEP text. `rooted` costs 328 B per claim because rooted objects carry
+  more endpoints.
+- **Memory is the hard limit.** Resident memory grew by 6.2 GiB for the
+  full file, about 6 KB per claim, and the peak was 9.75 GiB. That is 160 times
+  the file size. At this rate a model of about 1.5 million instances would fill this
+  15 GB machine. The README's embedded trade-off, "the largest database is
+  bounded by RAM", applies early for BIM data. (Peak RSS for the cuts after
+  `all` is inflated by memory the allocator kept, so it is left out of the
+  table.)
+- **Reopen grows linearly,** about 20 µs per claim, because open rebuilds
+  every derived map from every claim.
+
+### Writer sessions (pct:25, 275k claims)
+
+| sessions | ingest | claims/s | commit p50 | commit p99 |
+|---:|---:|---:|---:|---:|
+| 1 | 18.8 s | 14.6k | 70.0 ms | 122.9 ms |
+| 2 | 9.1 s | 30.3k | 67.6 ms | 120.3 ms |
+| 4 | 7.5 s | 36.7k | 103.0 ms | 236.7 ms |
+
+On the full file, 4 sessions write in 67–72 s (15–16k claims/s), about
+twice as fast as one session. That run found a data-loss bug: a shard seal
+truncated its tail file while another session's flushed batch was still
+unpublished, and 1,820 committed claims were missing after reopen. This PR
+fixes it in `shard.rs`, and the 4-session runs at pct:50 and all now reopen
+with every claim.
+
+Two sessions double the throughput. Four sessions add only 20% more, and the commit p99 doubles. The likely
+bottleneck is the single derivation thread that every commit waits for
+(not profiled at 4 sessions).
+
+### Batch size (pct:10, 110k claims)
+
+| claims per commit | ingest | claims/s | commit p50 | per claim |
+|---:|---:|---:|---:|---:|
+| 100 | 10.4 s | 10.6k | 9.3 ms | 93 µs |
+| 1,000 | 6.1 s | 18.1k | 55.9 ms | 56 µs |
+| 10,000 | 5.1 s | 21.6k | 467 ms | 47 µs |
+
+The WAL fsync is not the main cost. Going from 1,000 to 10,000 claims per
+commit saves only 16% per claim. The cost scales with the number of claims,
+which points at index derivation.
+
+### Locality-friendly ids (`--ids sequential`)
+
+Hashed ids scatter the 1.06 million non-rooted instances across the id
+space. Every insert into an id-ordered persistent map then touches a
+different leaf, and the first write to a leaf shared with the last published
+snapshot copies it. With `--ids sequential` the id is a file-hash prefix in
+the high 64 bits and `#n` in the low 64 bits, so instances that are
+neighbours in the file are neighbours in every index:
+
+| full file | hashed | sequential | change |
+|---|---:|---:|---:|
+| ingest | 134.6 s | 90.4 s | 1.49× faster |
+| commit p50 | 109.3 ms | 69.2 ms | −37% |
+| reopen | 21.7 s | 16.2 s | −25% |
+| peak RSS | 9.75 GiB | 7.82 GiB | −20% |
+| full scan | 1.30 s | 0.94 s | −28% |
+
+Reads are unchanged. Commits still slow down as the ledger fills (2.06×),
+because hub nodes and the incidence maps are shared by everything, but every
+commit is cheaper. This costs the database nothing. It is a choice of how ids
+are minted: a ULID-style "prefix plus sequence" id keeps the same
+uniqueness and gets this locality. Rooted GlobalIds stay random either way.
+
+## Reads
+
+On the database each cut was written to, after the ingest, `ReadView::Live`
+unless noted. p50 / p99 per call.
+
+| read | pct:10 (110k) | pct:25 (275k) | storey (467k) | pct:50 (550k) | all (1.1M) |
+|---|---:|---:|---:|---:|---:|
+| `fetch_latest` by id | 0.9 / 1.8 µs | 1.3 / 2.2 µs | 1.3 / 2.2 µs | 1.5 / 2.5 µs | 1.6 / 2.6 µs |
+| `fetch_latest`, 4 threads | 3.3 M/s | 3.1 M/s | 3.0 M/s | 2.2 M/s | 2.6 M/s |
+| `find_by_tag` on `#n` | 2.6 / 6.2 µs | 3.1 / 7.1 µs | 3.7 / 10.1 µs | 4.0 / 9.7 µs | 4.5 / 11.1 µs |
+| `incident` Head (who references x) | 2.9 µs / 1.9 ms | 3.7 µs / 3.9 ms | 4.3 µs / 13.4 ms | 4.6 µs / 15.6 ms | 5.4 µs / 44.0 ms |
+| `live_ids` of the rarest kind (1 row) | 24 ms | 94 ms | 6 ms | 224 ms | 442 ms |
+| `live_ids` IFCCARTESIANPOINT | 26 ms | 96 ms | 187 ms | 233 ms | 446 ms |
+| `find_by_tag` storey (elements on 1 floor) | 0.07 ms | 0.11 ms | 1.0 ms | 0.70 ms | 1.16 ms |
+| walk 1 floor over references | 42 ms, 50k claims | 149 ms, 135k | 345 ms, 302k | 326 ms, 243k | 432 ms, 302k |
+| full `query` scan | 74 ms | 240 ms | 422 ms | 631 ms | 1.30 s |
+| `seal` | 133 ms | 47 ms | 52 ms | 104 ms | 31 ms |
+| `presence` at the sealed cut | 1.6 / 2.8 µs | 1.9 / 3.2 µs | 2.0 / 3.3 µs | **618 µs / 1.0 ms** | **756 µs / 1.2 ms** |
+| `fetch_latest` at the sealed cut | 2.1 / 3.4 µs | 2.7 / 4.4 µs | 2.8 / 4.8 µs | **267 / 715 µs** | **302 / 815 µs** |
+
+- **Point reads are fast and stay fast.** `fetch_latest` by id is 1 to 2 µs
+  at every size, and it scales across threads to about 3 million reads/s.
+- **Sealed reads fall off a cliff at about 524k claims: 300 times slower.**
+  `presence` and sealed `fetch_latest` take 2 µs up to 467k claims and
+  300 to 750 µs from 550k claims. The cliff is where each of the 8 shards
+  passes `hot_segment_seal_threshold` (65,536 claims; 8 × 65,536 = 524,288)
+  and seals its tail into a block. `shard_view::claims_for` and
+  `shard_view::claim_at` then find an id in a sealed block by scanning the
+  whole block linearly (`block.claims.iter().filter(|c| c.id() == id)`).
+  Blocks are already sorted by `(chart key, id, revision)`, so a binary
+  search over the block's non-place prefix would make this O(log n). The live
+  `fetch_latest` path does not go through it, but `fetch`, `history`,
+  `presence` and every sealed read do.
+- **`live_ids` by kind is a scope scan.** Asking for a kind with one live
+  claim costs the same as asking for one with 270k claims: about 0.4 µs per
+  claim in the scope (442 ms on the full file). There is no kind index.
+  The storey cut's 6 ms for its rarest kind is in scope 1, which is small.
+- **Hub nodes make `incident` heavy-tailed.** The median is a few µs, but the
+  shared owner-history, units and common directions are referenced by up to
+  40,000 claims, so p99 reaches 44 ms. `rooted`, where nearly every claim
+  references the one owner history, averages 14,000 rows per call.
+- **A floor is a natural unit of work.** The storey tag finds the 9,565
+  elements on 1.etg in about 1 ms. Walking everything they reach, 302k
+  claims, takes about 0.4 s, at about 700k claims/s.
+
+## Reproduce
+
+```sh
+cargo build --release -p infinite-db-ifcbench
+B=target/release/ifcbench
+F=HITOS_070308.ifc
+$B bench $F --json hitos.json                                  # about 20 minutes
+$B bench $F --cuts pct:25 --sessions 1,2,4 --no-reads
+$B bench $F --cuts pct:10 --batch 100 --no-reads
+$B bench $F --cuts pct:10 --batch 10000 --no-reads
+$B bench $F --cuts all --ids sequential
+```

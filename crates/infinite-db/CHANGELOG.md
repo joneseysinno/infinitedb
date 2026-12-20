@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Committed claims are no longer lost when concurrent sessions commit to a
+shard that seals. A seal truncated the shard's tail file while another
+session's batch was flushed there but not yet published. That batch was not
+in the new block, the next checkpoint counted it as resident, and a reopen
+dropped it. The full HITOS IFC model (1.1M claims) written by four sessions
+lost 1,820 claims this way. Seal now writes flushed, unpublished batches back
+to the tail and syncs it.
+
 Commits no longer slow down as sessions pile up (D-050-45). Committing
 10,000 claims, each in its own session, takes 17 s instead of 59 s, and
 the per-commit cost stays flat at about 2 ms (30,000 take 59 s) instead of
