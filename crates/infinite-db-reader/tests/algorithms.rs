@@ -11,12 +11,14 @@ use infinite_db::tags::TagSet;
 use infinite_db::traversal::{TraversalDirection, TraversalMode, TraversalSpec, traverse};
 use infinite_db_reader::admit;
 use infinite_db_reader::algo::analytics::{center_periphery, constellations};
-use infinite_db_reader::algo::components::{cycle_nodes, strong_components, topological};
+use infinite_db_reader::algo::components::{
+    cycle_nodes, strong_components, topological, weak_components,
+};
 use infinite_db_reader::algo::faces::faces;
 use infinite_db_reader::algo::flow::{
     DirectionBox, flow_vectors, group_by_direction, outside_box, quantize_axis,
 };
-use infinite_db_reader::algo::traverse::{bfs, dijkstra};
+use infinite_db_reader::algo::traverse::{bfs, dfs, dijkstra};
 use infinite_db_reader::claim_graph::ClaimGraph;
 use infinite_db_reader::family::chart::ChartView;
 use infinite_db_reader::family::graph::simple_graph;
@@ -347,4 +349,26 @@ fn place_payload(edge: u128, parent: u128, child: u128, payload: Vec<u8>) -> Cla
         Endpoint::new(Role::new("child"), id(child)).with_polarity(Polarity::Head),
     ])
     .with_payload(payload)
+}
+
+// M1: these walks recursed once per hop and overflowed the stack on long
+// chains. A 100,000-hop chain must now finish with the expected answers.
+#[test]
+fn deep_chains_do_not_overflow_the_stack() {
+    let hops = 100_000u128;
+    let mut claims: Vec<Claim> = (0..hops).map(|i| arrow(1_000_000 + i, i, i + 1)).collect();
+    let view = digraph(&claims);
+    assert_eq!(dfs(view.value(), id(0)).len(), hops as usize + 1);
+    assert_eq!(
+        strong_components(&view).value().len(),
+        hops as usize + 1,
+        "a chain is all singleton components"
+    );
+    assert_eq!(weak_components(&view).value().len(), 1);
+    // Close the chain into one big cycle.
+    claims.push(arrow(9_000_000, hops, 0));
+    let ring = digraph(&claims);
+    let strong = strong_components(&ring).into_parts().0;
+    assert_eq!(strong.len(), 1);
+    assert_eq!(strong[0].len(), hops as usize + 1);
 }

@@ -46,23 +46,23 @@ pub fn bfs_dir<G: Adjacency>(graph: &G, start: NodeId, dir: Dir) -> BTreeMap<Nod
 
 /// Depth-first preorder from `start`.
 pub fn dfs<G: Adjacency>(graph: &G, start: NodeId) -> Vec<NodeId> {
+    // Iterative, so a deep chain costs heap, not call stack (M1).
     let mut seen = BTreeSet::new();
-    let mut order = Vec::new();
-    fn walk<G: Adjacency>(
-        graph: &G,
-        node: NodeId,
-        seen: &mut BTreeSet<NodeId>,
-        order: &mut Vec<NodeId>,
-    ) {
-        if !seen.insert(node) {
-            return;
-        }
-        order.push(node);
-        for next in graph.neighbours(node, Dir::Out) {
-            walk(graph, next, seen, order);
+    let mut order = vec![start];
+    seen.insert(start);
+    let mut frames = vec![graph.neighbours(start, Dir::Out).into_iter()];
+    while let Some(rest) = frames.last_mut() {
+        match rest.next() {
+            Some(next) if seen.insert(next) => {
+                order.push(next);
+                frames.push(graph.neighbours(next, Dir::Out).into_iter());
+            }
+            Some(_) => {}
+            None => {
+                frames.pop();
+            }
         }
     }
-    walk(graph, start, &mut seen, &mut order);
     order
 }
 

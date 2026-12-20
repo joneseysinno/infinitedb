@@ -529,3 +529,52 @@ fn higraph_reads_claims_already_admitted_at_the_cut() {
         Resolved::Known(Some(parent)) if parent == id(1)
     ));
 }
+
+// M1: a 200,000-deep containment chain overflowed the stack in the
+// recursive cycle walk. Building it and asking every depth must be cheap.
+#[cfg(feature = "place")]
+#[test]
+fn a_very_deep_place_chain_builds_and_answers_depths() {
+    use infinite_db::claim::Endpoint;
+    use infinite_db::kind::{Directionality, Polarity, Role};
+    use infinite_db_reader::cap::Containment;
+    use infinite_db_reader::family::place::PlaceForest;
+    use infinite_db_reader::mono::Resolved;
+    use infinite_db_reader::profile::Profile;
+    let depth: u128 = 200_000;
+    let claims: Vec<_> = (0..depth)
+        .map(|i| {
+            infinite_db::Claim::new(
+                infinite_db::NodeId::from_raw(10_000_000 + i),
+                infinite_db::RevisionId::legacy(1),
+                infinite_db::SpaceId(1),
+                infinite_db::Kind::new("place"),
+            )
+            .with_directionality(Directionality::Directed)
+            .with_endpoints(vec![
+                Endpoint::new(Role::new("container"), infinite_db::NodeId::from_raw(i + 1))
+                    .with_polarity(Polarity::Tail),
+                Endpoint::new(Role::new("child"), infinite_db::NodeId::from_raw(i))
+                    .with_polarity(Polarity::Head),
+            ])
+        })
+        .collect();
+    let cut = infinite_db::SealedCut::at_ceiling(infinite_db::RevisionId::legacy(1));
+    let forest = PlaceForest::from_claims(
+        &infinite_db_reader::admit(&claims, &cut),
+        &Profile::place_forest(),
+    )
+    .into_parts()
+    .0;
+    assert!(forest.report().cycles.is_empty());
+    assert_eq!(
+        forest.depth_of(infinite_db::NodeId::from_raw(0)),
+        Resolved::Known(depth as usize)
+    );
+    for i in (0..depth).step_by(997) {
+        assert_eq!(
+            forest.depth_of(infinite_db::NodeId::from_raw(i)),
+            Resolved::Known((depth - i) as usize)
+        );
+    }
+}

@@ -48,6 +48,9 @@ pub struct PlaceForest {
     place_claims: Vec<Claim>,
     /// Child, container, raw place payload. Decoded by the chart feature.
     placed: BTreeMap<NodeId, Vec<(NodeId, Vec<u8>)>>,
+    /// Depth of every node whose chain to a root is single-parent and off
+    /// every cycle, built once so `depth_of` is O(log n), not O(depth) (M1).
+    depths: BTreeMap<NodeId, usize>,
 }
 
 impl PlaceForest {
@@ -147,6 +150,7 @@ impl PlaceForest {
             unresolved,
             cycles,
         };
+        let depths = known_depths(&parents, &nodes, &cycle_nodes);
         Self {
             parents,
             children,
@@ -156,6 +160,7 @@ impl PlaceForest {
             links: ClaimGraph::from_claims(claims, profile),
             place_claims,
             placed,
+            depths,
         }
     }
 
@@ -223,6 +228,9 @@ impl Containment for PlaceForest {
     }
 
     fn depth_of(&self, node: NodeId) -> Resolved<usize> {
+        if let Some(depth) = self.depths.get(&node) {
+            return Resolved::Known(*depth);
+        }
         match self.chain(node) {
             Resolved::Known(chain) => Resolved::Known(chain.len()),
             Resolved::Unresolved { node, candidates } => Resolved::Unresolved { node, candidates },
@@ -279,52 +287,56 @@ fn endpoint(claim: &Claim, polarity: Polarity, profile: &Profile) -> Option<Node
         .map(|end| end.node())
 }
 
+/// Depths of the nodes whose path to a root is known: one parent at every
+/// step and no cycle node on the way. Each node is walked once.
+fn known_depths(
+    parents: &BTreeMap<NodeId, Vec<NodeId>>,
+    nodes: &BTreeSet<NodeId>,
+    cycle_nodes: &BTreeSet<NodeId>,
+) -> BTreeMap<NodeId, usize> {
+    let mut depths: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut unknown: BTreeSet<NodeId> = BTreeSet::new();
+    let mut path = Vec::new();
+    for start in nodes {
+        let mut cursor = *start;
+        // Walk up until a node whose answer is already known.
+        let base = loop {
+            if let Some(depth) = depths.get(&cursor) {
+                break Some(*depth);
+            }
+            if unknown.contains(&cursor) || cycle_nodes.contains(&cursor) {
+                break None;
+            }
+            path.push(cursor);
+            match parents.get(&cursor).map(Vec::as_slice) {
+                None | Some([]) => break Some(usize::MAX),
+                Some([parent]) => cursor = *parent,
+                Some(_) => break None,
+            }
+        };
+        match base {
+            // `path` ends at the root, which has depth 0.
+            Some(usize::MAX) => {
+                for (from_root, node) in path.drain(..).rev().enumerate() {
+                    depths.insert(node, from_root);
+                }
+            }
+            Some(depth) => {
+                for (step, node) in path.drain(..).rev().enumerate() {
+                    depths.insert(node, depth + step + 1);
+                }
+            }
+            None => unknown.extend(path.drain(..)),
+        }
+    }
+    depths
+}
+
 fn find_cycles(
     parents: &BTreeMap<NodeId, Vec<NodeId>>,
     nodes: &BTreeSet<NodeId>,
 ) -> Vec<Vec<NodeId>> {
-    let mut color: BTreeMap<NodeId, u8> = BTreeMap::new();
-    let mut stack = Vec::new();
-    let mut found = Vec::new();
-    let mut ordered: Vec<NodeId> = nodes.iter().copied().collect();
-    ordered.sort();
-    for node in ordered {
-        walk(node, parents, &mut color, &mut stack, &mut found);
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
-fn walk(
-    node: NodeId,
-    parents: &BTreeMap<NodeId, Vec<NodeId>>,
-    color: &mut BTreeMap<NodeId, u8>,
-    stack: &mut Vec<NodeId>,
-    found: &mut Vec<Vec<NodeId>>,
-) {
-    match color.get(&node).copied() {
-        Some(1) => {
-            if let Some(at) = stack.iter().position(|stacked| *stacked == node) {
-                let mut cycle = stack[at..].to_vec();
-                cycle.sort();
-                cycle.dedup();
-                found.push(cycle);
-            }
-            return;
-        }
-        Some(2) => return,
-        _ => {}
-    }
-    color.insert(node, 1);
-    stack.push(node);
-    if let Some(list) = parents.get(&node) {
-        for parent in list {
-            walk(*parent, parents, color, stack, found);
-        }
-    }
-    stack.pop();
-    color.insert(node, 2);
+    crate::algo::components::back_edge_cycles(parents, nodes.iter().copied())
 }
 
 #[cfg(feature = "chart")]

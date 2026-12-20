@@ -288,46 +288,7 @@ fn directed_cycles(out: &BTreeMap<NodeId, Vec<NodeId>>) -> Vec<Vec<NodeId>> {
     for next in out.values() {
         nodes.extend(next.iter().copied());
     }
-    let mut color = BTreeMap::new();
-    let mut stack = Vec::new();
-    let mut found = Vec::new();
-    for node in nodes {
-        walk(node, out, &mut color, &mut stack, &mut found);
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
-fn walk(
-    node: NodeId,
-    out: &BTreeMap<NodeId, Vec<NodeId>>,
-    color: &mut BTreeMap<NodeId, u8>,
-    stack: &mut Vec<NodeId>,
-    found: &mut Vec<Vec<NodeId>>,
-) {
-    match color.get(&node).copied() {
-        Some(1) => {
-            if let Some(at) = stack.iter().position(|stacked| *stacked == node) {
-                let mut cycle = stack[at..].to_vec();
-                cycle.sort();
-                cycle.dedup();
-                found.push(cycle);
-            }
-            return;
-        }
-        Some(2) => return,
-        _ => {}
-    }
-    color.insert(node, 1);
-    stack.push(node);
-    if let Some(next) = out.get(&node) {
-        for child in next {
-            walk(*child, out, color, stack, found);
-        }
-    }
-    stack.pop();
-    color.insert(node, 2);
+    crate::algo::components::back_edge_cycles(out, nodes)
 }
 
 fn decompositions(claims: &[Claim], profile: &Profile) -> BTreeMap<NodeId, Decomp> {
