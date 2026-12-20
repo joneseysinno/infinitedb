@@ -221,7 +221,7 @@ mod tests {
             }
         }
         assert_eq!(list.to_vec(), (0..200).collect::<Vec<_>>());
-        assert_eq!(list.iter().rev().next(), Some(&199));
+        assert_eq!(list.iter().next_back(), Some(&199));
         assert_eq!(list.last(), Some(&199));
         assert_eq!(list.first(), Some(&0));
         for (i, snapshot) in snapshots.iter().enumerate() {
