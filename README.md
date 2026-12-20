@@ -9,8 +9,9 @@ The library is [`crates/infinite-db`](crates/infinite-db). Vector keys are
 [`crates/infinite-db-vkey`](crates/infinite-db-vkey). The claim reader is
 [`crates/infinite-db-reader`](crates/infinite-db-reader)
 ([crates.io](https://crates.io/crates/infinite-db-reader)). Decisions are in
-`crates/infinite-db/SEMANTICS.md`. The stored shape is `STORAGE_CONTRACT.md`
-in the parent directory of this workspace.
+`crates/infinite-db/SEMANTICS.md`. The decisions cite a storage contract,
+`STORAGE_CONTRACT.md`, that is not in this repository; until it is,
+`SEMANTICS.md` is the reference for the stored shape.
 
 ## Four tiers
 

@@ -83,6 +83,11 @@ grants, so bind such a server to a trusted address; with a `TokenAuth`, a
 connection must send `Hello` with a known token first. Idle connections close
 after `ServerConfig::idle_timeout`.
 
+The `fault-injection` feature exposes the `testing_*` hooks on `Database`,
+which fail syncs, skip checkpoints, and observe commit stages. They switch
+durability off, so only tests should turn it on; the crate's own
+integration tests do.
+
 ## From 0.4
 
 See [`docs/from_0_4.md`](../../docs/from_0_4.md). There is no data migrator:
