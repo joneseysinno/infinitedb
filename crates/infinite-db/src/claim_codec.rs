@@ -29,6 +29,13 @@ pub enum ClaimCodecError {
     BadTags,
     TrailingBytes,
     BadAbsenceTag(u8),
+    /// A flag byte that must be 0 or 1 held another value (CF4).
+    BadFlag(u8),
+    /// The bytes decode, but are not the one spelling the encoder writes for
+    /// that claim (CF4): a version 2 claim whose extension is all defaults.
+    NonCanonical,
+    /// Provenance flags name a part this version does not know.
+    BadProvenanceFlags(u8),
 }
 
 impl std::fmt::Display for ClaimCodecError {
@@ -42,6 +49,11 @@ impl std::fmt::Display for ClaimCodecError {
             ClaimCodecError::BadTags => f.write_str("bad tag set"),
             ClaimCodecError::TrailingBytes => f.write_str("trailing bytes after claim"),
             ClaimCodecError::BadAbsenceTag(v) => write!(f, "bad absence extension tag {v}"),
+            ClaimCodecError::BadFlag(v) => write!(f, "flag byte {v} is not 0 or 1"),
+            ClaimCodecError::NonCanonical => f.write_str("claim bytes are not in canonical form"),
+            ClaimCodecError::BadProvenanceFlags(v) => {
+                write!(f, "unknown provenance flags {v:#04x}")
+            }
         }
     }
 }
@@ -65,7 +77,7 @@ pub fn encode_claim(claim: &Claim) -> Vec<u8> {
         Directionality::Undirected => 0,
         Directionality::Directed => 1,
     });
-    write_u32(&mut out, claim.endpoints().len() as u32);
+    write_len(&mut out, claim.endpoints().len());
     for endpoint in claim.endpoints() {
         write_str(&mut out, endpoint.role().as_str());
         out.extend_from_slice(&endpoint.node().raw().to_le_bytes());
@@ -75,13 +87,13 @@ pub fn encode_claim(claim: &Claim) -> Vec<u8> {
             Polarity::Neutral => 2,
         });
         let tags = endpoint.tags().encode();
-        write_u32(&mut out, tags.len() as u32);
+        write_len(&mut out, tags.len());
         out.extend_from_slice(&tags);
     }
     let tags = claim.tags().encode();
-    write_u32(&mut out, tags.len() as u32);
+    write_len(&mut out, tags.len());
     out.extend_from_slice(&tags);
-    write_u32(&mut out, claim.payload().len() as u32);
+    write_len(&mut out, claim.payload().len());
     out.extend_from_slice(claim.payload());
     encode_provenance(&mut out, claim.provenance());
     match claim.valid_to() {
@@ -166,6 +178,18 @@ struct Absence {
     headstone: Option<Headstone>,
     exhumation: Option<Exhumation>,
     world: Option<WorldValidity>,
+}
+
+impl Absence {
+    /// Every field at its default: the encoder writes such a claim as
+    /// version 1, so a version 2 spelling of it is not canonical.
+    fn is_default(&self) -> bool {
+        self.payload_state == PayloadState::Value
+            && !self.denied
+            && self.headstone.is_none()
+            && self.exhumation.is_none()
+            && self.world.is_none()
+    }
 }
 
 fn decode_absence(cur: &mut Cursor<'_>) -> Result<Absence, ClaimCodecError> {
@@ -279,9 +303,9 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
         1 => Some(RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(
             cur.u128()?,
         ))),
-        _ => return Err(ClaimCodecError::Truncated),
+        other => return Err(ClaimCodecError::BadFlag(other)),
     };
-    let tombstone = cur.u8()? != 0;
+    let tombstone = cur.flag()?;
     let absence = if extended {
         Some(decode_absence(&mut cur)?)
     } else {
@@ -301,6 +325,7 @@ pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
         .with_tombstone(tombstone);
     Ok(match absence {
         None => claim,
+        Some(absence) if absence.is_default() => return Err(ClaimCodecError::NonCanonical),
         Some(absence) => claim
             .with_payload_state(absence.payload_state)
             .with_denied(absence.denied)
@@ -324,7 +349,7 @@ fn encode_provenance(out: &mut Vec<u8>, provenance: &Provenance) {
         out.extend_from_slice(&authoring.as_of.stamp().pack().to_le_bytes());
     }
     if let Some(computation) = &provenance.computation {
-        write_u32(out, computation.inputs.len() as u32);
+        write_len(out, computation.inputs.len());
         for pin in &computation.inputs {
             out.extend_from_slice(&pin.node.raw().to_le_bytes());
             out.extend_from_slice(&pin.revision.stamp().pack().to_le_bytes());
@@ -334,6 +359,9 @@ fn encode_provenance(out: &mut Vec<u8>, provenance: &Provenance) {
 
 fn decode_provenance(cur: &mut Cursor<'_>) -> Result<Provenance, ClaimCodecError> {
     let flags = cur.u8()?;
+    if flags & !0b11 != 0 {
+        return Err(ClaimCodecError::BadProvenanceFlags(flags));
+    }
     let authoring = if flags & 1 != 0 {
         Some(AuthoringFrameProvenance {
             frame_id: FrameId(cur.u64()?),
@@ -372,6 +400,14 @@ impl Cursor<'_> {
         let b = *self.bytes.get(self.at).ok_or(ClaimCodecError::Truncated)?;
         self.at += 1;
         Ok(b)
+    }
+    /// A boolean byte: exactly 0 or 1 (CF4).
+    fn flag(&mut self) -> Result<bool, ClaimCodecError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(ClaimCodecError::BadFlag(other)),
+        }
     }
     fn u32(&mut self) -> Result<u32, ClaimCodecError> {
         let raw = self.bytes(4)?;
@@ -434,8 +470,16 @@ fn write_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+/// A length prefix. `validate::check_envelope` bounds every field well
+/// below `u32::MAX`, so this never truncates; a claim that skipped those
+/// checks stops here rather than writing a wrong length (CF6).
+fn write_len(out: &mut Vec<u8>, len: usize) {
+    let len = u32::try_from(len).expect("claim field longer than u32::MAX bytes");
+    write_u32(out, len);
+}
+
 fn write_str(out: &mut Vec<u8>, value: &str) {
-    write_u32(out, value.len() as u32);
+    write_len(out, value.len());
     out.extend_from_slice(value.as_bytes());
 }
 

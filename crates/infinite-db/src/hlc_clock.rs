@@ -17,6 +17,9 @@ pub enum ClockSkewError {
     PoisonedPhysical { wall_ms: u64, last_physical_ms: u64 },
     /// Wall clock precedes the legacy-embedding ceiling.
     PreEpochWall { wall_ms: u64 },
+    /// The session has issued `u32::MAX` revisions. Wrapping would reuse a
+    /// sequence number (CF2); open a new session instead.
+    SequenceExhausted { session: u32 },
 }
 
 impl std::fmt::Display for ClockSkewError {
@@ -32,6 +35,10 @@ impl std::fmt::Display for ClockSkewError {
             ClockSkewError::PreEpochWall { wall_ms } => {
                 write!(f, "wall clock {wall_ms} is inside the legacy epoch")
             }
+            ClockSkewError::SequenceExhausted { session } => write!(
+                f,
+                "session {session} has used every revision sequence; open a new session"
+            ),
         }
     }
 }
@@ -83,8 +90,9 @@ impl HlcClock {
     pub fn stamp(&mut self) -> Result<HlcStamp, ClockSkewError> {
         let physical = wall_clock_ms()?;
         self.validate_wall(physical)?;
+        let sequence = self.next_sequence()?;
         self.advance_hlc(physical);
-        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence = sequence;
         Ok(HlcStamp {
             physical_ms: self.last_physical_ms,
             logical: self.last_logical,
@@ -115,6 +123,15 @@ impl HlcClock {
                 self.last_logical = next_logical;
             }
         }
+    }
+
+    /// The next sequence number, refusing to wrap (CF2).
+    fn next_sequence(&self) -> Result<u32, ClockSkewError> {
+        self.sequence
+            .checked_add(1)
+            .ok_or(ClockSkewError::SequenceExhausted {
+                session: self.session.0,
+            })
     }
 
     fn validate_wall(&self, wall_ms: u64) -> Result<(), ClockSkewError> {
@@ -154,8 +171,9 @@ mod tests {
 
         fn stamp_with_wall(&mut self, wall_ms: u64) -> Result<HlcStamp, ClockSkewError> {
             self.validate_wall(wall_ms)?;
+            let sequence = self.next_sequence()?;
             self.advance_hlc(wall_ms);
-            self.sequence = self.sequence.wrapping_add(1);
+            self.sequence = sequence;
             Ok(HlcStamp {
                 physical_ms: self.last_physical_ms,
                 logical: self.last_logical,
@@ -207,6 +225,20 @@ mod tests {
         let stamp = clock.stamp_with_wall(TEST_WALL + 7_200_000).unwrap();
         assert_eq!(stamp.physical_ms, TEST_WALL + 7_200_000);
         assert_eq!(stamp.logical, 0);
+    }
+
+    #[test]
+    fn sequence_exhaustion_refuses_instead_of_wrapping() {
+        let mut clock = HlcClock::new(SessionId(4)).with_max_drift_ms(u64::MAX);
+        clock.last_physical_ms = TEST_WALL;
+        clock.sequence = u32::MAX - 1;
+        let last = clock.stamp_with_wall(TEST_WALL).unwrap();
+        assert_eq!(last.sequence, u32::MAX);
+        assert_eq!(
+            clock.stamp_with_wall(TEST_WALL).unwrap_err(),
+            ClockSkewError::SequenceExhausted { session: 4 }
+        );
+        assert_eq!(clock.sequence, u32::MAX, "a refused stamp changes nothing");
     }
 
     #[test]

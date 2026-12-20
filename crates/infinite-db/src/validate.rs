@@ -60,6 +60,99 @@ pub enum ValidateError {
     },
     Computation(crate::computation::ComputationValidationError),
     Kind(CatalogError),
+    /// `session` names a different writer than the revision stamp does
+    /// (CF4). Only a legacy global-stream revision may carry another session.
+    SessionMismatch {
+        session: u32,
+        revision_session: u32,
+    },
+    /// A length is past what the format may hold (CF6). `field` names it.
+    TooLarge {
+        field: &'static str,
+        len: usize,
+        max: usize,
+    },
+    /// A kind or role is not in Unicode NFC, or has leading or trailing
+    /// whitespace, so it would not compare equal to the same word typed
+    /// elsewhere (CF7).
+    LabelNotNormalized {
+        label: String,
+    },
+}
+
+/// Largest payload a claim may carry: 1 GiB. A whole encoded claim must fit
+/// a `u32` length in blocks, the WAL and the wire (CF6).
+pub const MAX_PAYLOAD_BYTES: usize = 1 << 30;
+/// Largest kind or role, in bytes.
+pub const MAX_LABEL_BYTES: usize = 64 * 1024;
+/// Largest free-text reason (burial or exhumation), in bytes.
+pub const MAX_REASON_BYTES: usize = 1 << 20;
+/// Most endpoints one claim may name.
+pub const MAX_ENDPOINTS: usize = 1 << 20;
+/// Most computation input pins one claim may carry.
+pub const MAX_INPUT_PINS: usize = 1 << 20;
+
+/// The checks every stored claim must pass, wherever it came from: lengths
+/// that fit the format and one writer identity (CF4, CF6). `validate_claim`
+/// runs them, and so does `merge_claims`, which skips the rest because
+/// imported claims were validated where they were written.
+pub fn check_envelope(claim: &Claim) -> Result<(), ValidateError> {
+    let revision_session = claim.revision().session();
+    if !claim.revision().is_global_legacy() && claim.session().0 != revision_session {
+        return Err(ValidateError::SessionMismatch {
+            session: claim.session().0,
+            revision_session,
+        });
+    }
+    let limit = |field: &'static str, len: usize, max: usize| {
+        if len > max {
+            Err(ValidateError::TooLarge { field, len, max })
+        } else {
+            Ok(())
+        }
+    };
+    limit("payload", claim.payload().len(), MAX_PAYLOAD_BYTES)?;
+    limit("kind", claim.kind().as_str().len(), MAX_LABEL_BYTES)?;
+    limit("endpoints", claim.endpoints().len(), MAX_ENDPOINTS)?;
+    for endpoint in claim.endpoints() {
+        limit("role", endpoint.role().as_str().len(), MAX_LABEL_BYTES)?;
+    }
+    if let Some(computation) = &claim.provenance().computation {
+        limit("input pins", computation.inputs.len(), MAX_INPUT_PINS)?;
+    }
+    if let Some(crate::claim::Headstone {
+        reason: crate::claim::BurialReason::Other(text),
+        ..
+    }) = claim.headstone()
+    {
+        limit("burial reason", text.len(), MAX_REASON_BYTES)?;
+    }
+    if let Some(exhumation) = claim.exhumation() {
+        limit(
+            "exhumation reason",
+            exhumation.reason.len(),
+            MAX_REASON_BYTES,
+        )?;
+    }
+    Ok(())
+}
+
+/// A label compares equal to the same word typed anywhere only in NFC and
+/// without surrounding whitespace (CF7).
+fn check_label(label: &str) -> Result<(), ValidateError> {
+    use unicode_normalization::{IsNormalized, is_nfc_quick};
+    let trimmed = label.trim();
+    let normal = match is_nfc_quick(label.chars()) {
+        IsNormalized::Yes => true,
+        IsNormalized::No => false,
+        IsNormalized::Maybe => unicode_normalization::is_nfc(label),
+    };
+    if trimmed.len() != label.len() || !normal {
+        return Err(ValidateError::LabelNotNormalized {
+            label: label.to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for ValidateError {
@@ -81,6 +174,11 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
         .any(|ep| ep.role().as_str().trim().is_empty())
     {
         return Err(ValidateError::EmptyEndpointRole);
+    }
+    check_envelope(claim)?;
+    check_label(claim.kind().as_str())?;
+    for endpoint in claim.endpoints() {
+        check_label(endpoint.role().as_str())?;
     }
     if let Some(valid_to) = claim.valid_to() {
         if valid_to < claim.revision() {
