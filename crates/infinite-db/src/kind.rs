@@ -5,14 +5,18 @@
 //! edge. It is not a reader tag: it changes which shapes storage accepts.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// Open relationship or record kind. Storage interprets only the reserved ones.
+///
+/// Shared: every claim, index row, and snapshot that names a kind holds a
+/// reference, so a clone is a refcount bump and not a string copy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Kind(String);
+pub struct Kind(Arc<str>);
 
 impl Kind {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Arc::from(value.into()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -26,13 +30,14 @@ impl fmt::Display for Kind {
     }
 }
 
-/// Open endpoint role. A reader may treat it as a port name.
+/// Open endpoint role. A reader may treat it as a port name. Shared like
+/// [`Kind`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Role(String);
+pub struct Role(Arc<str>);
 
 impl Role {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Arc::from(value.into()))
     }
 
     pub fn as_str(&self) -> &str {

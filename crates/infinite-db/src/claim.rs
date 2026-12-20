@@ -1,6 +1,8 @@
 //! One stored shape (D-SC1). Fields are private. Nothing here edits a claim in
 //! place: a change is a new value, and a delete is a tombstone revision.
 
+use std::sync::Arc;
+
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Directionality, Kind, Polarity, Role};
@@ -113,17 +115,31 @@ pub struct WorldValidity {
 /// A stored assertion. Construct it, encode it, or build a new revision.
 /// There is no method that writes back into an existing value through `&mut self`
 /// except the crate-private builder used by the codec.
+///
+/// A claim is shared: the value is one pointer, and a clone is a refcount
+/// bump. The tail, the segments, the latest map, the feed, and every
+/// snapshot hold the same body instead of a copy each. A builder or a new
+/// revision copies the small body once; endpoints and payload stay shared.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Claim(Arc<ClaimBody>);
+
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Claim {
+struct ClaimBody {
     id: NodeId,
     revision: RevisionId,
     session: SessionId,
     scope: SpaceId,
     kind: Kind,
     directionality: Directionality,
-    endpoints: Vec<Endpoint>,
+    endpoints: Arc<[Endpoint]>,
     tags: TagSet,
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
     provenance: Provenance,
     valid_to: Option<RevisionId>,
     tombstone: bool,
@@ -149,78 +165,85 @@ impl AbsenceFields {
 
 impl Claim {
     pub fn new(id: NodeId, revision: RevisionId, scope: SpaceId, kind: Kind) -> Self {
-        Self {
+        Self(Arc::new(ClaimBody {
             id,
             revision,
             session: SessionId(revision.session()),
             scope,
             kind,
             directionality: Directionality::Undirected,
-            endpoints: Vec::new(),
+            endpoints: Arc::from([]),
             tags: TagSet::new(),
-            payload: Vec::new(),
+            payload: Arc::from([]),
             provenance: Provenance::default(),
             valid_to: None,
             tombstone: false,
             absence: None,
-        }
+        }))
+    }
+
+    /// The body to edit. A builder owns its value, so this copies only when
+    /// the claim is already shared.
+    fn body(&mut self) -> &mut ClaimBody {
+        Arc::make_mut(&mut self.0)
     }
 
     pub fn with_session(mut self, session: SessionId) -> Self {
-        self.session = session;
+        self.body().session = session;
         self
     }
 
     pub fn with_directionality(mut self, directionality: Directionality) -> Self {
-        self.directionality = directionality;
+        self.body().directionality = directionality;
         self
     }
 
     pub fn with_endpoints(mut self, endpoints: Vec<Endpoint>) -> Self {
-        self.endpoints = endpoints;
+        self.body().endpoints = Arc::from(endpoints);
         self
     }
 
     pub fn with_tags(mut self, tags: TagSet) -> Self {
-        self.tags = tags;
+        self.body().tags = tags;
         self
     }
 
     pub fn with_payload(mut self, payload: Vec<u8>) -> Self {
-        self.payload = payload;
+        self.body().payload = Arc::from(payload);
         self
     }
 
     pub fn with_provenance(mut self, provenance: Provenance) -> Self {
-        self.provenance = provenance;
+        self.body().provenance = provenance;
         self
     }
 
     pub fn with_valid_to(mut self, valid_to: Option<RevisionId>) -> Self {
-        self.valid_to = valid_to;
+        self.body().valid_to = valid_to;
         self
     }
 
     pub fn with_tombstone(mut self, tombstone: bool) -> Self {
-        self.tombstone = tombstone;
+        self.body().tombstone = tombstone;
         self
     }
 
     /// Bury this id: a tombstone with a headstone that says why.
     pub fn with_burial(mut self, reason: BurialReason, buries: Option<RevisionId>) -> Self {
-        self.tombstone = true;
+        self.body().tombstone = true;
         self.edit_absence(|fields| fields.headstone = Some(Headstone { reason, buries }))
     }
 
     fn edit_absence(mut self, edit: impl FnOnce(&mut AbsenceFields)) -> Self {
-        let mut fields = self.absence.take().map(|boxed| *boxed).unwrap_or_default();
+        let body = self.body();
+        let mut fields = body.absence.take().map(|boxed| *boxed).unwrap_or_default();
         edit(&mut fields);
-        self.absence = (!fields.is_default()).then(|| Box::new(fields));
+        body.absence = (!fields.is_default()).then(|| Box::new(fields));
         self
     }
 
     fn fields(&self) -> Option<&AbsenceFields> {
-        self.absence.as_deref()
+        self.0.absence.as_deref()
     }
 
     /// The headstone alone. A headstone on a claim that is not a tombstone
@@ -250,53 +273,54 @@ impl Claim {
     /// A new revision of the same id. The receiver is not changed.
     pub fn at_revision(&self, revision: RevisionId) -> Self {
         let mut next = self.clone();
-        next.revision = revision;
-        next.session = SessionId(revision.session());
+        let body = next.body();
+        body.revision = revision;
+        body.session = SessionId(revision.session());
         next
     }
 
     pub fn id(&self) -> NodeId {
-        self.id
+        self.0.id
     }
     pub fn revision(&self) -> RevisionId {
-        self.revision
+        self.0.revision
     }
     pub fn session(&self) -> SessionId {
-        self.session
+        self.0.session
     }
     pub fn scope(&self) -> SpaceId {
-        self.scope
+        self.0.scope
     }
     pub fn kind(&self) -> &Kind {
-        &self.kind
+        &self.0.kind
     }
     pub fn directionality(&self) -> Directionality {
-        self.directionality
+        self.0.directionality
     }
     pub fn endpoints(&self) -> &[Endpoint] {
-        &self.endpoints
+        &self.0.endpoints
     }
     pub fn tags(&self) -> &TagSet {
-        &self.tags
+        &self.0.tags
     }
     pub fn payload(&self) -> &[u8] {
-        &self.payload
+        &self.0.payload
     }
     pub fn provenance(&self) -> &Provenance {
-        &self.provenance
+        &self.0.provenance
     }
     pub fn valid_to(&self) -> Option<RevisionId> {
-        self.valid_to
+        self.0.valid_to
     }
     pub fn tombstone(&self) -> bool {
-        self.tombstone
+        self.0.tombstone
     }
     pub fn headstone(&self) -> Option<&Headstone> {
         self.fields().and_then(|fields| fields.headstone.as_ref())
     }
     /// Why this tombstone buries its id. `None` when this is not a tombstone.
     pub fn burial_reason(&self) -> Option<&BurialReason> {
-        if !self.tombstone {
+        if !self.0.tombstone {
             return None;
         }
         Some(
@@ -331,12 +355,12 @@ impl Claim {
     }
     /// True when the codec must write the extended (version 2) form.
     pub fn has_absence_extension(&self) -> bool {
-        self.absence.is_some()
+        self.0.absence.is_some()
     }
 
     /// What residence keys on. Tag *values* are not part of it (INV-TAG-OPAQUE).
     pub fn residence_key(&self) -> (NodeId, RevisionId) {
-        (self.id, self.revision)
+        (self.0.id, self.0.revision)
     }
 }
 
