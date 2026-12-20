@@ -68,6 +68,9 @@ pub struct Database {
     commits: CommitLog,
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
+    /// The newest stamp any commit in this process has published, packed.
+    /// A session opened later starts its clock past it (D-050-50).
+    newest_committed: Mutex<u128>,
     checkpoint_commits: u64,
     /// Adaptive checkpoint pacing (D-050-49): how long the last checkpoint
     /// took, and when it ended, in nanoseconds since `opened`.
@@ -163,6 +166,7 @@ impl Database {
             commits,
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
+            newest_committed: Mutex::new(0),
             checkpoint_commits: recovered.options.checkpoint_commits,
             checkpoint_pacing: recovered.options.checkpoint_overhead,
             opened: std::time::Instant::now(),
@@ -402,10 +406,15 @@ impl Database {
     }
 
     pub fn open_session(&self) -> Result<WriteSession, EngineError> {
-        Ok(WriteSession::open(
-            &self.watermarks,
-            Arc::clone(&self.store),
-        )?)
+        let session = WriteSession::open(&self.watermarks, Arc::clone(&self.store))?;
+        // Causality (D-050-50): whatever committed before this session
+        // opened stamps older than what it asserts, even inside one
+        // millisecond, where per-session logical counters would decide.
+        let newest = *unwrap_lock(&self.newest_committed);
+        if newest != 0 {
+            session.receive(crate::hlc::HlcStamp::unpack(newest));
+        }
+        Ok(session)
     }
 
     pub fn assert_claim(
@@ -626,6 +635,14 @@ impl Database {
         });
         for claim in &claims {
             session.retire(claim.revision());
+        }
+        if let Some(newest) = claims
+            .iter()
+            .map(|claim| claim.revision().stamp().pack())
+            .max()
+        {
+            let mut held = unwrap_lock(&self.newest_committed);
+            *held = (*held).max(newest);
         }
         if let Some(last) = claims.last() {
             let through = last.revision();

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+A session opened after a commit now always stamps after that commit
+(D-050-50). Before, a new session could stamp before an older session's
+commit made in the same millisecond, so the older claim read as the
+latest. `open_session` now seeds the new session's clock past the newest
+committed stamp.
+
 Streams of small commits are much cheaper (D-050-49). On ifcbench with one
 claim per commit (4 vCPU), 1 session went from 2.2k to 3.4k claims/s, 4
 sessions from 3.2k to 10.8k, and 8 sessions from 1.6k to 13.1k. Batches of

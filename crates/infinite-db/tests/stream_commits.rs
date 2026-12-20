@@ -106,3 +106,41 @@ fn pacing_off_checkpoints_on_the_count_alone() {
     }
     assert_eq!(seen.len(), 4, "four distinct checkpoints");
 }
+
+#[test]
+fn a_session_opened_after_a_commit_stamps_after_it() {
+    // Per-session clocks share nothing, so a new session's first stamp
+    // could sort before what an older session already committed: inside
+    // one millisecond (logical counters decide) or when the older clock
+    // ran ahead. D-050-50 seeds every new clock past the newest commit.
+    // Pushing the first clock two seconds ahead makes the race certain.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_with(dir.path(), OpenOptions::default()).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let target = id(1);
+    let first = db.open_session().unwrap();
+    first.receive(infinite_db::HlcStamp {
+        physical_ms: now_ms + 2_000,
+        logical: 40,
+        session: u32::MAX - 7,
+        sequence: 0,
+    });
+    let older = db
+        .assert_claim(&first, member(target).with_payload(vec![1]))
+        .unwrap();
+    db.commit(&first).unwrap();
+    let second = db.open_session().unwrap();
+    let newer = db
+        .assert_claim(&second, member(target).with_payload(vec![2]))
+        .unwrap();
+    assert!(newer > older, "{newer} stamps before {older}");
+    db.commit(&second).unwrap();
+    let latest = db
+        .live_view()
+        .fetch_latest(NodeId::from_raw(target))
+        .unwrap();
+    assert_eq!(latest.payload(), &[2], "the later session lost");
+}
