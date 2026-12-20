@@ -275,3 +275,99 @@ fn a_new_database_records_its_shard_count() {
     );
     drop(Database::open_with(dir.path(), with_shards(3)).unwrap());
 }
+
+fn block_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.join("shards")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "blk") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn sealed_db(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let db = Database::open_with(root, with_shards(2)).unwrap();
+    commit_all(&db, (0..40u128).map(|id| member(id, 1)).collect());
+    db.seal().unwrap();
+    drop(db);
+    let blocks = block_files(root);
+    assert_eq!(blocks.len(), 2, "one block per shard");
+    blocks
+}
+
+// M6: one bad block used to fail all of open through `?`.
+#[test]
+fn a_block_with_a_bad_checksum_is_quarantined_and_the_rest_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = sealed_db(dir.path());
+    let mut bytes = std::fs::read(&blocks[0]).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x40;
+    std::fs::write(&blocks[0], &bytes).unwrap();
+
+    let db = Database::open_with(dir.path(), with_shards(2)).unwrap();
+    let quarantined = db.quarantined_blocks().to_vec();
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    let visible = db.query(SpaceId(1)).len();
+    assert!(
+        visible > 0 && visible < 40,
+        "the other shard still reads: {visible}"
+    );
+    // New blocks are numbered past the quarantined file, which stays as found.
+    commit_all(&db, (100..140u128).map(|id| member(id, 1)).collect());
+    db.seal().unwrap();
+    assert_eq!(std::fs::read(&blocks[0]).unwrap(), bytes);
+}
+
+#[test]
+fn a_block_count_past_its_bytes_does_not_allocate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = sealed_db(dir.path());
+    let mut bytes = std::fs::read(&blocks[0]).unwrap();
+    // The id count sits after magic (8), shard (2), and block number (8).
+    bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&blocks[0], &bytes).unwrap();
+    let db = Database::open_with(dir.path(), with_shards(2)).unwrap();
+    assert_eq!(db.quarantined_blocks().len(), 1);
+}
+
+#[test]
+fn a_block_without_the_checksum_trailer_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = sealed_db(dir.path());
+    for block in &blocks {
+        let bytes = std::fs::read(block).unwrap();
+        // Blocks from before the trailer end after the last claim.
+        std::fs::write(block, &bytes[..bytes.len() - 40]).unwrap();
+    }
+    let db = Database::open_with(dir.path(), with_shards(2)).unwrap();
+    assert!(db.quarantined_blocks().is_empty());
+    assert_eq!(db.query(SpaceId(1)).len(), 40);
+}
+
+#[test]
+fn a_shard_tail_length_past_the_file_is_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open_with(dir.path(), with_shards(1)).unwrap();
+        commit_all(&db, (0..5u128).map(|id| member(id, 1)).collect());
+    }
+    let tail = dir.path().join("shards").join("0.log");
+    let mut bytes = std::fs::read(&tail).unwrap();
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&[7u8; 16]);
+    std::fs::write(&tail, &bytes).unwrap();
+    let db = Database::open_with(dir.path(), with_shards(1)).unwrap();
+    assert_eq!(db.query(SpaceId(1)).len(), 5);
+}

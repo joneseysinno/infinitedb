@@ -48,7 +48,9 @@ impl ShardState {
         seal_claims: usize,
         seal_bytes: usize,
     ) -> io::Result<Self> {
-        let blocks = load_shard_blocks(root, shard)?;
+        let loaded = load_shard_blocks(root, shard)?;
+        let newest_local = loaded.newest_local;
+        let blocks = loaded.blocks;
         let present: std::collections::HashSet<_> = blocks
             .iter()
             .flat_map(|block| block.claims.iter().map(Claim::residence_key))
@@ -58,12 +60,8 @@ impl ShardState {
                 .filter(|claim| !present.contains(&claim.residence_key()))
                 .collect(),
         );
-        let next_local = blocks
-            .iter()
-            .map(|block| block.id.local)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        // Past every block file, readable or quarantined (M6).
+        let next_local = newest_local.unwrap_or(0).saturating_add(1);
         let state = Self {
             root: root.to_path_buf(),
             shard,

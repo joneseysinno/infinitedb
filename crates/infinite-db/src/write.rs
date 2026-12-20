@@ -55,6 +55,8 @@ pub struct Database {
     next_snapshot: AtomicU64,
     fail_sync: Arc<AtomicBool>,
     fail_shard_hold: Arc<AtomicBool>,
+    /// Blocks open could not read, left on disk (M6).
+    quarantined_blocks: Vec<(crate::block::BlockId, String)>,
     fail_checkpoint: Arc<AtomicBool>,
     fail_next_checkpoint: Arc<AtomicBool>,
     last_checkpoint_error: Mutex<Option<String>>,
@@ -128,6 +130,7 @@ impl Database {
             catalog: ScopeCatalog::new(),
             watermarks: recovered.watermarks,
             store: recovered.store,
+            quarantined_blocks: recovered.quarantined_blocks.clone(),
             shards,
             branches,
             indexes: Indexes::empty(),
@@ -1041,6 +1044,14 @@ impl Database {
 
     pub fn quarantined_session_wals(&self) -> BTreeMap<u32, String> {
         self.store.quarantined()
+    }
+
+    /// Blocks that failed to read at open (bad magic, a count past the
+    /// file's bytes, a checksum mismatch), by shard and block number, with
+    /// the reason. Their claims are not visible; the files are kept for
+    /// recovery by hand, and new blocks are numbered past them.
+    pub fn quarantined_blocks(&self) -> &[(crate::block::BlockId, String)] {
+        &self.quarantined_blocks
     }
 
     /// Session WALs that recovery replayed only up to a torn frame, with
