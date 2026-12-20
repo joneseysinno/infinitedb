@@ -205,6 +205,7 @@ dependencies = [
  "crossbeam-channel",
  "getrandom 0.3.4",
  "imbl",
+ "infinite-db",
  "infinite-db-vkey",
  "tempfile",
  "tokio",

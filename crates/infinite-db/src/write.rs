@@ -163,24 +163,28 @@ impl Database {
         Ok(db)
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next `sync_session_wal` returns an I/O error. The spec fault-injection
     /// rows use this; a caller that does not set it sees the real sync.
     pub fn testing_fail_next_sync(&self) {
         self.fail_sync.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next two-phase shard hold fails after the first shard is written.
     /// Readers still see none of the intent. Reopen replays the checkpoint.
     pub fn testing_fail_next_shard_hold(&self) {
         self.fail_shard_hold.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Embedded checkpoints are skipped until the handle drops without
     /// clearing this flag. Recovery then rebuilds from the session WAL.
     pub fn testing_skip_checkpoint(&self) {
         self.fail_checkpoint.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Next `checkpoint` returns an I/O error. `commit` still returns `Ok`.
     pub fn testing_fail_next_checkpoint(&self) {
         self.fail_next_checkpoint.store(true, Ordering::SeqCst);
@@ -191,6 +195,7 @@ impl Database {
         unwrap_lock(&self.last_checkpoint_error).clone()
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Test-only: whether `session` still holds the unpublished guard.
     #[doc(hidden)]
     pub fn testing_session_held(&self, session: SessionId) -> bool {
@@ -201,6 +206,7 @@ impl Database {
         *unwrap_lock(&self.last_checkpoint_error) = Some(err.to_string());
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Run `hook` inside `commit` at each [`CommitStage`]. Test-only.
     #[doc(hidden)]
     pub fn testing_on_commit_stage(&self, hook: impl Fn(CommitStage) + Send + Sync + 'static) {
@@ -263,7 +269,13 @@ impl Database {
     /// can hold a chart and the places that need it in any order. One commit
     /// is recorded per source session (M7). Branch merges do not come here:
     /// they commit through a session.
+    ///
+    /// Each call checkpoints once, so pass a large batch rather than calling
+    /// it per claim. An empty batch does nothing.
     pub fn merge_claims(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
+        if claims.is_empty() {
+            return Ok(());
+        }
         let admitted = claims;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
@@ -708,7 +720,51 @@ impl Database {
     }
 
     /// Session-0 allocator. One legacy stream, applied directly to its shard.
+    ///
+    /// Legacy writes have no session WAL, so each call is made durable by a
+    /// checkpoint, which fsyncs every shard. For a bulk load use
+    /// [`Database::insert_legacy_many`], which checkpoints once.
     pub fn insert_legacy(
+        &self,
+        scope: SpaceId,
+        payload: Vec<u8>,
+    ) -> Result<RevisionId, EngineError> {
+        let revision = self.insert_legacy_unsynced(scope, payload)?;
+        if self.embedded() {
+            self.checkpoint()?;
+        }
+        Ok(revision)
+    }
+
+    /// [`Database::insert_legacy`] for many payloads, with one checkpoint at
+    /// the end instead of one per payload. On an error the payloads before
+    /// it are published, and they are made durable before the error returns.
+    pub fn insert_legacy_many(
+        &self,
+        scope: SpaceId,
+        payloads: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Vec<RevisionId>, EngineError> {
+        let mut revisions = Vec::new();
+        let mut failed = None;
+        for payload in payloads {
+            match self.insert_legacy_unsynced(scope, payload) {
+                Ok(revision) => revisions.push(revision),
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        if self.embedded() && !revisions.is_empty() {
+            self.checkpoint()?;
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(revisions),
+        }
+    }
+
+    fn insert_legacy_unsynced(
         &self,
         scope: SpaceId,
         payload: Vec<u8>,
@@ -731,9 +787,6 @@ impl Database {
         self.watermarks.note_legacy_revision(revision)?;
         self.record_commit(SessionId(0), revision, revision)?;
         drop(gate);
-        if self.embedded() {
-            self.checkpoint()?;
-        }
         Ok(revision)
     }
 

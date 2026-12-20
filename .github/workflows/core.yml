@@ -1,0 +1,20 @@
+name: core
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # check.sh builds with --offline, so fetch the dependencies first.
+      - name: fetch
+        run: cargo fetch
+      - name: core gate
+        run: bash scripts/check.sh --ci

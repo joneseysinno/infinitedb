@@ -1,8 +1,9 @@
 # Reader semantics
 
-Decisions for `infinite-db-reader`. The plan is `docs/READERS_PLAN.md` in the
-workspace that holds this repo. Storage behaviour is `SEMANTICS.md` and
-`STORAGE_CONTRACT.md` in the core. This crate does not change storage.
+Decisions for `infinite-db-reader`. The plan these decisions came from,
+`READERS_PLAN.md`, is not in this repository; the decisions here and
+[`READERS_LEDGER.md`](READERS_LEDGER.md) are what the crate follows. Storage
+behaviour is the core's `SEMANTICS.md`. This crate does not change storage.
 
 ## Vocabulary
 
@@ -30,8 +31,8 @@ its own crate only if its dependencies diverge (G-R-SPLIT).
 
 ## D-R2 — Independent versioning
 
-The crate starts at `0.1.0`. Version `0.1.2` depends on `infinite-db` 0.5.1
-and `infinite-db-vkey` 0.5.0. 0.1 publishes when G-R-PUBLISH is green.
+The crate starts at `0.1.0`. Version `0.1.2` depends on `infinite-db` 0.5.2
+and `infinite-db-vkey` 0.6.0. 0.1 publishes when G-R-PUBLISH is green.
 
 ## D-R3 — The reader never writes, except profile claims
 

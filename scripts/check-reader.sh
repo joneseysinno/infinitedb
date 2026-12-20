@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Publish gate for infinite-db-reader. See docs/READERS_PUBLISH_PLAN.md.
+# Publish gate for infinite-db-reader: G-R-PUBLISH in
+# crates/infinite-db-reader/docs/READERS_SEMANTICS.md.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

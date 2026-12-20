@@ -9,7 +9,8 @@
 //! interpretations, composition, and geometric statistics. Those are readers
 //! of the claim feed. Replication is not in this release.
 //!
-//! Decisions: `SEMANTICS.md`. The storage shape is `STORAGE_CONTRACT.md`.
+//! Decisions: `SEMANTICS.md`, which is also the in-repo reference for the
+//! storage shape (`STORAGE_CONTRACT.md` is not in this repository).
 
 /// Crate version. 0.5.2 is the storage-contract core plus F-1 through F-13.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

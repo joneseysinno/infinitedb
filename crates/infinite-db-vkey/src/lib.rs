@@ -30,5 +30,5 @@ pub mod simd_neon;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use dispatch::batch_contains;
-pub use key::{Lane, VectorKey};
+pub use key::{Lane, LaneTooLong, VectorKey};
 pub use scalar::{BoxQuery, LaneSpan, contains, intersects_box};

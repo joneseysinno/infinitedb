@@ -516,3 +516,39 @@ fn quarantined_corrupt_wal_is_not_garbage_collected() {
     assert!(wal_path.exists());
     assert_eq!(reopened.query(SpaceId(1)).len(), 1);
 }
+
+#[test]
+fn insert_legacy_many_checkpoints_once_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let revisions = {
+        let db = Database::open(dir.path()).unwrap();
+        let revisions = db
+            .insert_legacy_many(SpaceId(1), (0..50u8).map(|n| vec![n]))
+            .unwrap();
+        assert_eq!(revisions.len(), 50);
+        assert!(revisions.windows(2).all(|pair| pair[0] < pair[1]));
+        // The handle drops without another checkpoint: the one at the end
+        // of the batch is what makes it durable.
+        db.testing_skip_checkpoint();
+        revisions
+    };
+    let db = Database::open(dir.path()).unwrap();
+    let payloads: Vec<Vec<u8>> = db
+        .live_ids(SpaceId(1), None, infinite_db::ReadView::Live)
+        .into_iter()
+        .flat_map(|id| db.claims_for(id))
+        .map(|claim| claim.payload().to_vec())
+        .collect();
+    assert_eq!(payloads.len(), revisions.len());
+}
+
+#[test]
+fn merging_an_empty_batch_records_no_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    db.insert_legacy(SpaceId(1), vec![1]).unwrap();
+    let commits = dir.path().join("meta").join("commits.bin");
+    let before = std::fs::read(&commits).unwrap();
+    db.merge_claims(Vec::new()).unwrap();
+    assert_eq!(std::fs::read(&commits).unwrap(), before);
+}

@@ -15,13 +15,24 @@ pub fn ordinal_code(ordinal: u32, width_bits: u16) -> Lane {
     Lane::from_bools(&bits, true)
 }
 
+/// Join `segments` into one lane; it is closed if the last segment is.
+///
+/// Builds the bits once rather than pushing them one at a time, which
+/// reallocated the spill every eighth bit (audit L5).
+///
+/// # Panics
+///
+/// If the segments hold more than [`Lane::MAX_BITS`] bits together.
 pub fn concat(segments: &[Lane]) -> Lane {
-    let mut out = Lane::empty(true);
+    let total: usize = segments
+        .iter()
+        .map(|segment| segment.len_bits as usize)
+        .sum();
+    let mut bits = Vec::with_capacity(total);
+    let mut closed = true;
     for segment in segments {
-        for i in 0..segment.len_bits {
-            out.push_bit(segment.bit(i));
-        }
-        out.closed = segment.closed;
+        bits.extend((0..segment.len_bits).map(|i| segment.bit(i)));
+        closed = segment.closed;
     }
-    out
+    Lane::from_bools(&bits, closed)
 }

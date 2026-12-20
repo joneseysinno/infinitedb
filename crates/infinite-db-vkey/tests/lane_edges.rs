@@ -209,3 +209,44 @@ fn contains_still_respects_closed_lanes_at_depth() {
     assert!(contains(&open, &longer));
     assert!(!contains(&closed, &longer));
 }
+
+#[test]
+fn a_lane_past_max_bits_is_an_error_not_a_wrapped_length() {
+    use infinite_db_vkey::LaneTooLong;
+    let bits = vec![true; Lane::MAX_BITS + 1];
+    assert_eq!(
+        Lane::try_from_bools(&bits, true).unwrap_err(),
+        LaneTooLong {
+            bits: Lane::MAX_BITS + 1
+        }
+    );
+    let full = Lane::try_from_bools(&bits[..Lane::MAX_BITS], true).unwrap();
+    assert_eq!(full.len_bits as usize, Lane::MAX_BITS);
+}
+
+#[test]
+fn pushing_onto_a_full_lane_leaves_it_unchanged() {
+    let mut bits = vec![false; Lane::MAX_BITS];
+    bits[Lane::MAX_BITS - 1] = true;
+    let mut lane = Lane::from_bools(&bits, true);
+    let before = lane.clone();
+    assert!(lane.try_push_bit(false).is_err());
+    assert_eq!(lane, before);
+    assert!(lane.bit((Lane::MAX_BITS - 1) as u16));
+}
+
+#[test]
+fn concat_matches_bit_by_bit_pushes() {
+    use infinite_db_vkey::structural::concat;
+    let a = Lane::from_bools(&[true; 70], true);
+    let b = Lane::from_bools(&[false, true, true], false);
+    let joined = concat(&[a.clone(), b.clone()]);
+    let mut pushed = Lane::empty(true);
+    for lane in [&a, &b] {
+        for i in 0..lane.len_bits {
+            pushed.push_bit(lane.bit(i));
+        }
+    }
+    pushed.closed = false;
+    assert_eq!(joined, pushed);
+}

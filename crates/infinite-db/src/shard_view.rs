@@ -288,9 +288,10 @@ impl ShardViewHandle {
         self.view.load_full()
     }
 
-    /// Replace blocks and the sealed id index. The tail becomes one segment.
+    /// Replace blocks and the sealed id index. The tail becomes one segment
+    /// (more past `MAX_SEGMENT_CLAIMS`).
     pub fn publish_full(&self, blocks: &[SealedBlock], tail: &[Claim]) {
-        let segment: Arc<[Claim]> = Arc::from(tail.to_vec());
+        let segments = split_segment(tail);
         let mut all = Vec::new();
         for block in blocks {
             all.extend(block.claims.iter().cloned());
@@ -300,16 +301,11 @@ impl ShardViewHandle {
         let view = ShardView {
             index: Arc::new(IdIndex::from_blocks(blocks)),
             blocks: Arc::from(blocks.to_vec()),
-            tail_ids: if segment.is_empty() {
-                Arc::from([])
-            } else {
-                Arc::from([Arc::new(index_segment(&segment))])
-            },
-            segments: if segment.is_empty() {
-                Arc::from([])
-            } else {
-                Arc::from([segment])
-            },
+            tail_ids: segments
+                .iter()
+                .map(|segment| Arc::new(index_segment(segment)))
+                .collect(),
+            segments: Arc::from(segments),
             latest: Arc::new(derived.latest),
             since_tombstone: Arc::new(derived.since_tombstone),
             revision_total: Arc::new(derived.revision_total),
@@ -327,19 +323,22 @@ impl ShardViewHandle {
             return;
         }
         let prev = self.view.load_full();
-        let segment: Arc<[Claim]> = Arc::from(claims);
         let mut segments = Vec::with_capacity(prev.segments.len() + 1);
         segments.extend(prev.segments.iter().cloned());
-        segments.push(Arc::clone(&segment));
         let mut tail_ids = Vec::with_capacity(prev.tail_ids.len() + 1);
         tail_ids.extend(prev.tail_ids.iter().cloned());
-        tail_ids.push(Arc::new(index_segment(&segment)));
+        for segment in split_segment(&claims) {
+            tail_ids.push(Arc::new(index_segment(&segment)));
+            segments.push(segment);
+        }
         // Log-structured: merge while the newest run is at least as large as
         // the one before it. Point lookup then probes O(log n) maps, not one
         // map per write group.
         while segments.len() >= 2 {
             let last = segments.len() - 1;
-            if segments[last].len() < segments[last - 1].len() {
+            if segments[last].len() < segments[last - 1].len()
+                || segments[last].len() + segments[last - 1].len() > MAX_SEGMENT_CLAIMS
+            {
                 break;
             }
             let right = segments.pop().expect("last segment");
@@ -366,7 +365,7 @@ impl ShardViewHandle {
             ids_by_scope: Arc::clone(&prev.ids_by_scope),
             revisions: Arc::clone(&prev.revisions),
         };
-        refresh_ids(&mut next, segment.as_ref());
+        refresh_ids(&mut next, &claims);
         self.view.store(Arc::new(next));
     }
 }
@@ -377,12 +376,24 @@ impl Default for ShardViewHandle {
     }
 }
 
+/// The most claims one tail segment holds: its id map stores `u32`
+/// offsets. A larger tail is split, and merging stops below this, so an
+/// offset never saturates (audit L8). Small under `cfg(test)` so the split
+/// paths run.
+const MAX_SEGMENT_CLAIMS: usize = if cfg!(test) { 4096 } else { u32::MAX as usize };
+
+fn split_segment(claims: &[Claim]) -> Vec<Arc<[Claim]>> {
+    claims
+        .chunks(MAX_SEGMENT_CLAIMS)
+        .map(Arc::<[Claim]>::from)
+        .collect()
+}
+
 fn index_segment(segment: &[Claim]) -> HashMap<NodeId, Vec<u32>> {
     let mut map: HashMap<NodeId, Vec<u32>> = HashMap::new();
     for (offset, claim) in segment.iter().enumerate() {
-        map.entry(claim.id())
-            .or_default()
-            .push(u32::try_from(offset).unwrap_or(u32::MAX));
+        let offset = u32::try_from(offset).expect("segments are split at MAX_SEGMENT_CLAIMS");
+        map.entry(claim.id()).or_default().push(offset);
     }
     map
 }
@@ -674,6 +685,28 @@ mod tests {
             SpaceId(1),
             Kind::new("member"),
         )
+    }
+
+    #[test]
+    fn a_tail_past_the_segment_limit_is_split_and_still_found() {
+        let handle = ShardViewHandle::new();
+        let tail: Vec<Claim> = (1..=5000).map(|n| claim(n, n as u64)).collect();
+        handle.publish_full(&[], &tail);
+        let more: Vec<Claim> = (5001..=9000).map(|n| claim(n, n as u64)).collect();
+        handle.append_segment(more);
+        for n in 9001..=9200 {
+            handle.append_segment(vec![claim(n, n as u64)]);
+        }
+        let view = handle.load();
+        assert!(
+            view.segments
+                .iter()
+                .all(|segment| segment.len() <= MAX_SEGMENT_CLAIMS)
+        );
+        assert_eq!(view.segments.len(), view.tail_ids.len());
+        for n in 1..=9200u128 {
+            assert_eq!(claims_for(&view, NodeId::from_raw(n)).len(), 1, "id {n}");
+        }
     }
 
     #[test]
