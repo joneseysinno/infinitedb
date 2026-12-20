@@ -116,7 +116,7 @@ pub use lock_audit::{local_acquisitions, reset_lock_audit, shared_acquisitions};
 pub use options::OpenOptions;
 #[allow(deprecated)]
 pub use presence::VoidOr;
-pub use presence::{Presence, SilentOr, SilentState, Standing};
+pub use presence::{Presence, SilencePolicy, SilentOr, SilentState, Standing};
 pub use provenance::FrameId;
 pub use sealed_cut::{ReadView, SealedCut};
 pub use session::{DurableIntent, VersionVector, WriteSession};

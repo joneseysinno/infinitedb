@@ -4,6 +4,9 @@
 
 - `FeedSource::presence` and `FeedSource::buried` tell buried ids from
   silent ones (infinite-db D-050-39).
+- New `absence` module: `Template`, `Slot`, `expect` and `empty_slots`
+  compute template-driven empty slots; `contested` lists subjects a
+  `Conflict` judgment pins (infinite-db D-050-41, D-050-43).
 - Graph walks are iterative: `dfs`, strongly connected components, union
   find, place depths, and cycle finding no longer overflow the stack on
   deep chains (audit M1). A 200k-deep place chain builds and answers depths.

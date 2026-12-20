@@ -22,6 +22,8 @@ Absence vocabulary (D-050-36 to D-050-38).
 - Denials (`Claim::with_denied`, `Presence::Denied`) and `WorldValidity`
   with `Claim::ended_at_ms` (D-050-42). Server presence tags 3 and 4.
 - New `ValidateError` variants for the absence fields.
+- `SilentOr<bool>` gains Kleene `and`, `or` and `not`; `SilencePolicy` and
+  `presence::aggregate` fold with a named silence policy (D-050-43).
 
 - `CompactionPolicy::LatestOnly` is removed and the enum is
   `#[non_exhaustive]`. Compaction keeps every revision (D-050-36).

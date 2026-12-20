@@ -155,6 +155,71 @@ impl<T> SilentOr<T> {
     }
 }
 
+/// Kleene logic: an answer that does not depend on the silent input is
+/// still known (D-050-43). `false AND silent` is false; `true OR silent`
+/// is true.
+impl SilentOr<bool> {
+    pub fn and(self, other: SilentOr<bool>) -> SilentOr<bool> {
+        match (self, other) {
+            (SilentOr::Known(false), _) | (_, SilentOr::Known(false)) => SilentOr::Known(false),
+            (SilentOr::Known(true), SilentOr::Known(true)) => SilentOr::Known(true),
+            _ => SilentOr::Silent,
+        }
+    }
+
+    pub fn or(self, other: SilentOr<bool>) -> SilentOr<bool> {
+        match (self, other) {
+            (SilentOr::Known(true), _) | (_, SilentOr::Known(true)) => SilentOr::Known(true),
+            (SilentOr::Known(false), SilentOr::Known(false)) => SilentOr::Known(false),
+            _ => SilentOr::Silent,
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(self) -> SilentOr<bool> {
+        self.map(|value| !value)
+    }
+}
+
+/// How an aggregate treats silent inputs (D-050-43). There is no default:
+/// each aggregate names its policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilencePolicy {
+    /// Any silent input makes the result silent.
+    Strict,
+    /// Silent inputs are left out. With no known input the result is silent.
+    SkipSilent,
+}
+
+/// Fold `items` with `step`, under `policy`.
+pub fn aggregate<T, A>(
+    items: impl IntoIterator<Item = SilentOr<T>>,
+    policy: SilencePolicy,
+    init: A,
+    mut step: impl FnMut(A, T) -> A,
+) -> SilentOr<A> {
+    let mut acc = init;
+    let mut known = 0usize;
+    for item in items {
+        match item {
+            SilentOr::Known(value) => {
+                acc = step(acc, value);
+                known += 1;
+            }
+            SilentOr::Silent => {
+                if policy == SilencePolicy::Strict {
+                    return SilentOr::Silent;
+                }
+            }
+        }
+    }
+    if known == 0 {
+        SilentOr::Silent
+    } else {
+        SilentOr::Known(acc)
+    }
+}
+
 pub trait SilentState {
     /// True when the container has never held a claim. A buried history is not silent.
     fn is_silent(&self) -> bool;
@@ -246,5 +311,31 @@ mod tests {
             }
             .is_silent()
         );
+    }
+
+    #[test]
+    fn kleene_logic_keeps_answers_that_do_not_depend_on_silence() {
+        let t = SilentOr::Known(true);
+        let f = SilentOr::Known(false);
+        let s = SilentOr::<bool>::Silent;
+        assert_eq!(f.and(s), f);
+        assert_eq!(s.and(f), f);
+        assert!(t.and(s).is_silent());
+        assert_eq!(t.or(s), t);
+        assert!(f.or(s).is_silent());
+        assert!(s.not().is_silent());
+        assert_eq!(t.and(t), t);
+    }
+
+    #[test]
+    fn aggregates_name_their_silence_policy() {
+        let items = || vec![SilentOr::Known(2u64), SilentOr::Silent, SilentOr::Known(3)];
+        assert!(aggregate(items(), SilencePolicy::Strict, 0, |a, b| a + b).is_silent());
+        assert_eq!(
+            aggregate(items(), SilencePolicy::SkipSilent, 0, |a, b| a + b),
+            SilentOr::Known(5)
+        );
+        let none: Vec<SilentOr<u64>> = vec![SilentOr::Silent];
+        assert!(aggregate(none, SilencePolicy::SkipSilent, 0, |a, b| a + b).is_silent());
     }
 }

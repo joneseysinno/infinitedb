@@ -692,7 +692,8 @@ and blank carry no bytes. The latest revision being pending makes the id
 `Presence::Empty`; blank stays `Presence::Present`. A later revision with a
 value moves the id from empty to present. Template-driven empty, where a
 template expects a variable that a worksheet has not said, is computed by
-the reader, not stored (`infinite_db_reader::expect`).
+the reader, not stored (`infinite_db_reader::absence::expect`, with the
+template pinned to a revision).
 
 ### D-050-42 — Denial and world validity
 
@@ -709,4 +710,15 @@ claim that uses none of them is still written as version 1, byte for byte.
 The server wire keeps version 1 and adds presence tags 3 (empty) and 4
 (denied); an older client reading one of those gets "unknown presence".
 Merges carry the new fields from the donor claim.
+
+### D-050-43 — Silence in calculations, and contested subjects
+
+`SilentOr<bool>` follows Kleene logic: an answer that does not depend on
+the silent input stays known, so `false AND silent` is false and
+`true OR silent` is true. Aggregates name how they treat silence with
+`SilencePolicy`: `Strict` (any silent input makes the result silent) or
+`SkipSilent` (silent inputs are left out; no known input is silent).
+`presence::aggregate` folds under a named policy; there is no default.
+Contested is a reader lens: `infinite_db_reader::absence::contested` lists
+subjects that a `Conflict` judgment pins, with those judgments.
 
