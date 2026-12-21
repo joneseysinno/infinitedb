@@ -173,7 +173,7 @@ impl ShardState {
         let block = SealedBlock::seal(self.shard, self.next_local, claims);
         self.next_local = self.next_local.saturating_add(1);
         let path = block_codec::block_path(&self.root, block.id());
-        let layout = block_codec::write_block(&path, &block)?;
+        let layout = block_codec::write_block_in(&self.root, &block)?;
         truncate_tail(tail_file)?;
         self.blocks.push(block.clone());
         self.view.publish_sealed(&self.blocks, &block);
@@ -220,7 +220,7 @@ impl ShardState {
         let mut paths = Vec::with_capacity(rewritten.blocks.len());
         for block in &rewritten.blocks {
             let path = block_codec::block_path(&self.root, block.id());
-            let layout = block_codec::write_block(&path, block)?;
+            let layout = block_codec::write_block_in(&self.root, block)?;
             paths.push((path, layout));
         }
         // A view loaded before this compaction still names the old blocks.

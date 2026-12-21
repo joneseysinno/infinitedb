@@ -322,8 +322,8 @@ impl crate::write::Database {
     }
 
     /// The claim as its writer wrote it: every revision back in the
-    /// writer's own session numbering and no origin. Signatures cover these
-    /// bytes ([`crate::claim_codec::signing_bytes`] of this form).
+    /// writer's own session numbering and no origin. Signatures cover a
+    /// related form, [`Self::signing_bytes`].
     pub fn origin_form(&self, claim: &Claim) -> Result<Claim, crate::engine_error::EngineError> {
         self.with_writers(|map| {
             let mapped = claim

@@ -22,7 +22,7 @@ use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
 use crate::error_record_codec::encode_error_record;
-use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V7, FORMAT_VERSION_V8};
+use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V9};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
@@ -108,6 +108,14 @@ pub struct OpenOptions {
     /// differs from the record fails with
     /// `StorageError::SystemKindNamesMismatch`.
     pub system_kind_names: Option<crate::kind::SystemKindNames>,
+    /// Write blocks as LZ4-compressed pages (D-050-63, claim format audit
+    /// CF6): about half the bytes on disk, the claim bytes inside
+    /// unchanged. `None` (the default) compresses in a new database and
+    /// keeps an existing one as it is. `Some(true)` turns it on for an
+    /// existing database, which moves it to format 9 so older builds no
+    /// longer open it. `Some(false)` creates a database with plain blocks;
+    /// once a database compresses, it keeps compressing.
+    pub block_compression: Option<bool>,
 }
 
 impl Default for OpenOptions {
@@ -125,6 +133,7 @@ impl Default for OpenOptions {
             memory_budget: None,
             index_memory_bytes: None,
             system_kind_names: None,
+            block_compression: None,
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
@@ -149,13 +158,10 @@ pub(crate) struct Recovered {
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
     if root.exists() {
         if let Some(found) = format::read_format(root)? {
-            if !matches!(
-                found,
-                FORMAT_VERSION_V6 | FORMAT_VERSION_V7 | FORMAT_VERSION_V8
-            ) {
+            if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V9).contains(&found) {
                 return Err(StorageError::UnsupportedFormat {
                     found,
-                    supported: FORMAT_VERSION_V8,
+                    supported: FORMAT_VERSION_V9,
                 }
                 .into());
             }
@@ -164,6 +170,9 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     crate::fsio::create_dir_all(root)?;
     let creating = format::read_format(root)?.is_none();
     format::ensure_v6(root)?;
+    if options.block_compression.unwrap_or(creating) {
+        format::ensure_v9(root)?;
+    }
     crate::checkpoint::discard_tmp(root);
     crate::commit_log::discard_tmp(root);
     let converted_v1 = crate::commit_log::convert_old_if_needed(root)?;

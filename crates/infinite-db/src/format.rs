@@ -15,6 +15,10 @@ pub const FORMAT_VERSION_V7: u32 = 7;
 /// first such claim reaches the WAL or a shard, so an older build refuses
 /// the database instead of quarantining blocks it cannot read.
 pub const FORMAT_VERSION_V8: u32 = 8;
+/// Format 8 plus blocks in LZ4-compressed pages (block format 7,
+/// D-050-63). New databases start here; an older one moves here only when
+/// opened with `OpenOptions::block_compression = Some(true)`.
+pub const FORMAT_VERSION_V9: u32 = 9;
 
 const FILE_NAME: &str = "format_version.bin";
 
@@ -43,7 +47,7 @@ pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
 pub fn ensure_v6(root: &Path) -> io::Result<()> {
     if matches!(
         read_format(root)?,
-        Some(FORMAT_VERSION_V6 | FORMAT_VERSION_V7 | FORMAT_VERSION_V8)
+        Some(FORMAT_VERSION_V6..=FORMAT_VERSION_V9)
     ) {
         return Ok(());
     }
@@ -61,10 +65,18 @@ pub fn ensure_v7(root: &Path) -> io::Result<()> {
 
 /// Write format 8 before the first codec version 3 claim is stored.
 pub fn ensure_v8(root: &Path) -> io::Result<()> {
-    if read_format(root)? == Some(FORMAT_VERSION_V8) {
+    if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V8) {
         return Ok(());
     }
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V8.to_le_bytes())
+}
+
+/// Write format 9 before the first compressed block is written.
+pub fn ensure_v9(root: &Path) -> io::Result<()> {
+    if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V9) {
+        return Ok(());
+    }
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V9.to_le_bytes())
 }
 
 const SHARD_COUNT_FILE: &str = "shard_count.bin";

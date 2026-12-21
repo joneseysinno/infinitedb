@@ -2035,10 +2035,7 @@ impl SplitWriter {
         }
         let block = crate::block::SealedBlock::seal(self.ids[side], self.next_local[side], claims);
         self.next_local[side] += 1;
-        crate::block_codec::write_block(
-            &crate::block_codec::block_path(&self.root, block.id()),
-            &block,
-        )?;
+        crate::block_codec::write_block_in(&self.root, &block)?;
         Ok(())
     }
 

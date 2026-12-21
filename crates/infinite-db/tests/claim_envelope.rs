@@ -10,7 +10,7 @@ use infinite_db::claim::{
     WorldValidity,
 };
 use infinite_db::claim_codec::{
-    ClaimCodecError, claim_digest, decode_claim, encode_claim, extension, signing_bytes,
+    ClaimCodecError, claim_digest, decode_claim, encode_claim, extension,
 };
 use infinite_db::hlc::HlcStamp;
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
@@ -163,18 +163,6 @@ fn signatures_and_origin_round_trip() {
 }
 
 #[test]
-fn signing_bytes_leave_out_the_signatures_and_nothing_else() {
-    let unsigned = member().with_origin(Some(origin()));
-    let signed = unsigned.clone().with_signatures(vec![ClaimSignature {
-        scheme: "ed25519".into(),
-        key: vec![1; 32],
-        signature: vec![2; 64],
-    }]);
-    assert_eq!(signing_bytes(&signed), encode_claim(&unsigned));
-    assert_ne!(signing_bytes(&signed), encode_claim(&signed));
-}
-
-#[test]
 fn the_digest_follows_the_one_spelling() {
     let a = member();
     let b = decode_claim(&encode_claim(&a)).unwrap();
@@ -271,8 +259,13 @@ fn marker(dir: &std::path::Path) -> u32 {
 #[test]
 fn the_first_version_3_claim_raises_the_format_marker_to_8() {
     let dir = tempfile::tempdir().unwrap();
+    // Plain blocks, so the database starts below 8 (D-050-63).
+    let plain = infinite_db::open::OpenOptions {
+        block_compression: Some(false),
+        ..Default::default()
+    };
     {
-        let db = Database::open(dir.path()).unwrap();
+        let db = Database::open_with(dir.path(), plain.clone()).unwrap();
         db.merge_claims(vec![member()]).unwrap();
         assert!(marker(dir.path()) < 8, "old claims leave the marker alone");
         db.merge_claims(vec![
@@ -287,7 +280,7 @@ fn the_first_version_3_claim_raises_the_format_marker_to_8() {
         .unwrap();
         assert_eq!(marker(dir.path()), 8);
     }
-    let db = Database::open(dir.path()).unwrap();
+    let db = Database::open_with(dir.path(), plain).unwrap();
     assert_eq!(marker(dir.path()), 8);
     let back = db.claims_for(NodeId::from_raw(0xCD));
     assert_eq!(back.len(), 1);

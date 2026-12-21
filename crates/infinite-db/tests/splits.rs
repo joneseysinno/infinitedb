@@ -21,9 +21,12 @@ fn commit_all(db: &Database, claims: Vec<Claim>) {
     db.commit_session_intent(&session, &durable).unwrap();
 }
 
+/// Plain blocks, so the format markers these tests check stay 6 and 7.
+/// `tests/block_compression.rs` splits a compressed database.
 fn base(count: usize) -> OpenOptions {
     OpenOptions {
         shard_count: count,
+        block_compression: Some(false),
         ..OpenOptions::default()
     }
 }

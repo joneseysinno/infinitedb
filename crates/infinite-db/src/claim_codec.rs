@@ -161,13 +161,6 @@ pub fn claim_digest(claim: &Claim) -> [u8; 32] {
     *blake3::hash(&encode_claim(claim)).as_bytes()
 }
 
-/// What a signature signs (CF11): the claim's canonical bytes with its
-/// signatures removed, so adding a signature does not change what the
-/// others sign.
-pub fn signing_bytes(claim: &Claim) -> Vec<u8> {
-    encode_claim(&claim.clone().with_signatures(Vec::new()))
-}
-
 fn put_varint(out: &mut Vec<u8>, mut n: u64) {
     loop {
         let byte = (n & 0x7f) as u8;

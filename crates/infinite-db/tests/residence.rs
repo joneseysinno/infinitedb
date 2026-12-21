@@ -167,7 +167,7 @@ fn opening_a_v4_or_v5_directory_writes_nothing() {
         match err {
             EngineError::Storage(StorageError::UnsupportedFormat { found, supported }) => {
                 assert_eq!(found, version);
-                assert_eq!(supported, infinite_db::format::FORMAT_VERSION_V8);
+                assert_eq!(supported, infinite_db::format::FORMAT_VERSION_V9);
             }
             other => panic!("unexpected error: {other}"),
         }

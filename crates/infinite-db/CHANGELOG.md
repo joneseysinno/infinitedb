@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Signatures are checked and blocks are stored compressed (D-050-63).
+
+- `signature` module: `Database::sign_ed25519`, `verify_signatures`,
+  `signing_bytes`; `SignatureCheck`, `CheckedSignature`. Signatures cover a
+  replica-neutral form, so they survive stamping and imports. Replaces
+  `claim_codec::signing_bytes`. New dependency `ed25519-dalek`.
+- Block format 7: LZ4-compressed 16 KiB pages (`lz4_flex`, pure Rust).
+  `OpenOptions::block_compression`; `format::FORMAT_VERSION_V9`. New
+  databases compress; existing ones opt in. About 1.6x smaller blocks on
+  HITOS.
+- `ifcbench sizes` reports where claim bytes go; `--plain-blocks`.
+
 Claim codec version 3 (D-050-62), phases 2 to 4 of the claim format audit.
 Claims without the new facets encode as before; a database moves to format
 8 only when it first stores a version 3 claim, and older builds then refuse

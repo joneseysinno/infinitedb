@@ -50,6 +50,10 @@ pub struct PageRef {
     /// block was written or opened, so a page read back is checked without
     /// the whole-file checksum.
     pub sum: [u8; 16],
+    /// Zero for a plain page. Otherwise the page is LZ4-compressed and this
+    /// is the length of its records once decompressed (block format 7,
+    /// D-050-63).
+    pub raw_len: u32,
 }
 
 /// Where each page of a block file sits. Ordinary pages come first, in
@@ -97,6 +101,7 @@ impl Layout {
                 offset,
                 len,
                 sum,
+                raw_len: 0,
             });
             if end <= block.place_from {
                 ordinary_pages = pages.len();
@@ -105,6 +110,38 @@ impl Layout {
         }
         Self {
             pages: pages.into_boxed_slice(),
+            ordinary_pages,
+            places: block.places.clone(),
+        }
+    }
+
+    /// The layout of a compressed block: `pages` gives each page's first
+    /// claim, claim count, and the file range of its compressed bytes, with
+    /// its decompressed length.
+    pub fn from_pages(block: &DecodedBlock, pages: &[CompressedPage], file: &[u8]) -> Self {
+        let mut out = Vec::with_capacity(pages.len());
+        let mut ordinary_pages = 0;
+        for page in pages {
+            let at = page.offset as usize;
+            let hash = blake3::hash(&file[at..at + page.len as usize]);
+            let mut sum = [0u8; 16];
+            sum.copy_from_slice(&hash.as_bytes()[..16]);
+            let claim = &block.claims[page.start as usize];
+            out.push(PageRef {
+                first: (claim.id(), claim.revision()),
+                start: page.start,
+                count: page.count,
+                offset: page.offset,
+                len: page.len,
+                sum,
+                raw_len: page.raw_len,
+            });
+            if (page.start + page.count) as usize <= block.place_from {
+                ordinary_pages = out.len();
+            }
+        }
+        Self {
+            pages: out.into_boxed_slice(),
             ordinary_pages,
             places: block.places.clone(),
         }
@@ -147,6 +184,16 @@ impl Layout {
         out.dedup();
         out
     }
+}
+
+/// Where one compressed page sits in a block file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressedPage {
+    pub start: u32,
+    pub count: u32,
+    pub offset: u64,
+    pub len: u32,
+    pub raw_len: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

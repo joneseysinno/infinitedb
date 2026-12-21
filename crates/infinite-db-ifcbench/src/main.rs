@@ -3,6 +3,7 @@
 
 mod bench;
 mod model;
+mod sizes;
 mod stats;
 mod step;
 
@@ -26,6 +27,9 @@ USAGE:
   ifcbench bench   <file.ifc> [options]
   ifcbench convert <file.ifc> <db-dir> [--cut CUT] [--batch N] [--shards N] [--ids MODE]
   ifcbench export  <db-dir> <out.ifc> [--shards N]
+  ifcbench sizes   <file.ifc> [--ids MODE]
+                  where each claim's bytes go, and what dictionary packing
+                  or page compression would save (CF6)
   ifcbench open    <db-dir> [<file.ifc>] [--shards N] [--samples N] [--block-cache SIZE]
                   open a converted database, report open time and RSS, and
                   (given the IFC file it came from) time cold and warm fetches
@@ -73,6 +77,7 @@ BENCH OPTIONS:
                       one per CPU
   --durability-window MS  commits are visible at once and durable within
                       MS milliseconds (D-050-52); default: durable on return
+  --plain-blocks      write uncompressed blocks (default: LZ4 pages, D-050-63)
   --json PATH         also write the results as JSON
 ";
 
@@ -84,6 +89,7 @@ fn main() -> ExitCode {
         Some("convert") => convert(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("open") => open_db(&args[1..]),
+        Some("sizes") => sizes(&args[1..]),
         _ => {
             print!("{USAGE}");
             return ExitCode::from(2);
@@ -189,6 +195,7 @@ impl Flags {
                 Some(_) => Some(self.num("durability-window", 5)?),
                 None => None,
             },
+            plain_blocks: self.has("plain-blocks"),
         })
     }
 
@@ -244,6 +251,14 @@ fn load(path: &str, ids: IdMode) -> Result<Model, String> {
         );
     }
     Ok(model)
+}
+
+fn sizes(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args);
+    let path = flags.positional.first().ok_or("sizes needs <file.ifc>")?;
+    let model = load(path, flags.ids()?)?;
+    sizes::report(&model);
+    Ok(())
 }
 
 fn inspect(args: &[String]) -> Result<(), String> {

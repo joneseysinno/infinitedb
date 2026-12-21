@@ -26,9 +26,11 @@ fault-injection = []
 arc-swap = "1"
 blake3 = "1"
 crossbeam-channel = { version = "0.5", optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 getrandom = "0.3"
 imbl = "6"
 infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.6.0" }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
 unicode-normalization = "0.1"
 
