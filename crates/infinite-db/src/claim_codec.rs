@@ -48,6 +48,7 @@ pub mod extension {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClaimCodecError {
     UnknownVersion(u8),
     Truncated,

@@ -37,6 +37,9 @@ pub fn on_feed_error(err: &FeedError) -> FeedAction {
     match err {
         FeedError::BehindRetention { .. } => FeedAction::Rebuild,
         FeedError::NotCaughtUp => FeedAction::Rebuild,
+        // A feed error this reader does not know yet: bootstrapping again is
+        // always correct.
+        _ => FeedAction::Rebuild,
     }
 }
 

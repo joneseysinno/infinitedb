@@ -2,6 +2,8 @@
 
 ## 0.6.0
 
+- `CodecError` and `MeasuredError` are `#[non_exhaustive]`.
+
 Fixes from audit M2 to M5. Breaking for callers on 0.5.0, so the version
 is now 0.6.0; `infinite-db` and `infinite-db-reader` require it.
 

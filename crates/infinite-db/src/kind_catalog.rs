@@ -171,6 +171,7 @@ impl LabelType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CatalogError {
     UnknownLabel {
         label_type: LabelType,

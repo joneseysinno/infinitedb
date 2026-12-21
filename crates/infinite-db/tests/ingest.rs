@@ -184,3 +184,35 @@ fn a_failing_lane_stops_the_ingest_and_keeps_what_committed() {
     assert!(!committed.is_empty());
     assert!(committed.iter().all(|p| p == &vec![9; 256]));
 }
+
+/// Every lane can fail while the reader of the claims is blocked handing
+/// over a batch on a full queue. The ingest must still return the error
+/// instead of waiting for a lane that is gone.
+#[test]
+fn every_lane_failing_never_strands_the_producer() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with(
+            dir.path(),
+            OpenOptions {
+                capacity_bytes: Some(256 << 10),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let err = db
+            .ingest(
+                (0..1_000_000u128).map(|i| member(id(i), vec![9; 256])),
+                IngestOptions {
+                    lanes: 1,
+                    max_batch_claims: 1,
+                    ..IngestOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, infinite_db::EngineError::CapacityFull { .. }),
+            "{err:?}"
+        );
+    }
+}

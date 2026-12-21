@@ -15,6 +15,7 @@ pub struct MeasuredAxis {
 
 /// Why a value has no measured key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MeasuredError {
     /// The value, or the mapped fraction, is NaN. NaN has no place in the
     /// order, so it gets no cell instead of landing in the first one (M5).

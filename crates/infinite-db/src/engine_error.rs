@@ -14,6 +14,7 @@ use crate::storage_error::StorageError;
 use crate::validate::ValidateError;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EngineError {
     Validation(ValidateError),
     Clock(ClockSkewError),

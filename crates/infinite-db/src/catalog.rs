@@ -110,6 +110,7 @@ impl Default for CatalogSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CatalogAdmitError {
     ChartImmutable(NodeId),
 }

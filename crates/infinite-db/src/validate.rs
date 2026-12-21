@@ -10,6 +10,7 @@ use crate::kind::{Directionality, Polarity, SYSTEM_KIND_PREFIX, SystemKind};
 use crate::kind_catalog::CatalogError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidateError {
     EmptyKind,
     EmptyEndpointRole,

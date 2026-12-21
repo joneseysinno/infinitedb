@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::claim::Claim;
@@ -205,11 +205,15 @@ impl Database {
         };
 
         let (tx, rx) = sync_channel::<Batch>(lanes * QUEUE_DEPTH);
-        let rx = Mutex::new(rx);
+        // Only the lanes hold the receiver. When the last lane returns, the
+        // receiver drops and a send blocked on a full queue fails instead
+        // of waiting forever.
+        let rx = Arc::new(Mutex::new(rx));
         let claims_seen = std::thread::scope(|scope| {
             for _ in 0..lanes {
-                let (budget, batch_size, stop, commits, fail, rx, cost) =
-                    (&budget, &batch_size, &stop, &commits, &fail, &rx, &cost);
+                let rx = Arc::clone(&rx);
+                let (budget, batch_size, stop, commits, fail, cost) =
+                    (&budget, &batch_size, &stop, &commits, &fail, &cost);
                 scope.spawn(move || {
                     let session = match self.open_session() {
                         Ok(session) => session,
@@ -254,6 +258,8 @@ impl Database {
                     }
                 });
             }
+
+            drop(rx);
 
             // A batch is also sent early once it holds a fair share of the
             // budget, so a small budget still bounds memory.

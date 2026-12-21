@@ -10,6 +10,7 @@ use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use crate::key::{Lane, VectorKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CodecError {
     Truncated,
     BadSpill,

@@ -18,6 +18,7 @@ struct RequestJob {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubmitError {
     /// The job channel is full. Unreachable when capacity is at least the
     /// connection limit and each connection has one outstanding request.

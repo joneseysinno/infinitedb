@@ -98,6 +98,7 @@ pub struct FrameCheck<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameValidationError {
     DuplicateName(String),
     DuplicateId(FrameId),
