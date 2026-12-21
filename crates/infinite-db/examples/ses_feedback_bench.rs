@@ -14,6 +14,7 @@ use infinite_db::claim::Endpoint;
 use infinite_db::kind::{Directionality, Polarity, Role};
 use infinite_db::{
     Claim, InfiniteDb, Kind, NodeId, OpenOptions, ReadView, RevisionId, SpaceId, TagId, TagSet,
+    VersionVector,
 };
 
 const RECORDS: SpaceId = SpaceId(21);
@@ -309,6 +310,47 @@ fn main() {
         .collect();
     rows.push(Row {
         name: "find_tag (find_by_tag)",
+        samples,
+    });
+
+    let samples = (0..1000).map(|_| time(|| db.read().cut()).1).collect();
+    rows.push(Row {
+        name: "pinned: take a cut (read().cut(), F-16)",
+        samples,
+    });
+    let samples = (0..200)
+        .map(|_| {
+            apply(&db, vec![node(fresh(), RECORDS, payload())]);
+            time(|| db.seal(Duration::from_secs(10)).unwrap()).1
+        })
+        .collect();
+    rows.push(Row {
+        name: "seal right after an apply (F-16)",
+        samples,
+    });
+    let samples = (0..1000)
+        .map(|_| time(|| db.last_commit(RECORDS).unwrap()).1)
+        .collect();
+    rows.push(Row {
+        name: "last_commit of a scope (F-14)",
+        samples,
+    });
+    let mut cursor = VersionVector::default();
+    let mut samples = Vec::new();
+    loop {
+        let (more, took) = time(|| {
+            let mut stream = db.subscribe(&cursor).unwrap();
+            stream.next_chunk(1000);
+            cursor = stream.cursor();
+            stream.remaining() > 0
+        });
+        samples.push(took);
+        if !more {
+            break;
+        }
+    }
+    rows.push(Row {
+        name: "feed catch-up, one page of 1,000 (F-15)",
         samples,
     });
 

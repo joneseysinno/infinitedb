@@ -372,7 +372,8 @@ confirmed through it. Embedded `commit` now records those facts itself.
   replication. `Required` waits for an explicit replication mark.
 
 Embedded `commit` certifies those marks in memory. A checkpoint (every 64
-commits, and on seal, compact, and drop of the database) fsyncs shard tails
+commits, and on compact and drop of the database; on seal too until
+D-050-64) fsyncs shard tails
 and `commits.bin`, persists the `.retire` markers (`Required` only since
 D-050-54), then truncates live
 session WALs and deletes idle finished logs. Until that checkpoint the WAL
@@ -452,7 +453,8 @@ A checkpoint failure is stored in `checkpoint_health` and retried on the
 next commit. A `commits.bin` append failure after publish is treated the
 same way; until the next checkpoint rewrites the log from the WALs,
 `cut_for_revision` for that commit returns an error. Explicit
-`checkpoint`, `seal`, `compact`, and close still return the error.
+`checkpoint`, `compact`, and close still return the error (`seal` does not
+checkpoint since D-050-64).
 `Required` still propagates both failures.
 
 `commit_seq` is taken before the WAL sync; `commits.bin` is appended in
@@ -949,7 +951,7 @@ not with the commits it covers. A fixed count of 64 one-claim commits from
 count-triggered checkpoint waits until the time since the last one is at
 least 20 times that one's measured cost, and still runs at 64 times the
 count, which bounds WAL replay. The same probe then runs 11.6k commits/s.
-`None` restores the count alone. Checkpoints on seal, compact, close and
+`None` restores the count alone. Checkpoints on compact, close and
 drop are not paced.
 ### D-050-50 — A session opened after a commit stamps after it
 
@@ -1506,3 +1508,48 @@ The two items D-050-62 deferred.
    moves it to 9, after which new and rewritten blocks compress and old
    plain blocks still read. `Some(false)` creates a plain database. Once at
    9 a database keeps compressing. Builds before this one refuse format 9.
+
+### D-050-64 — A cut is a bookmark, not a checkpoint
+
+SES feedback F-14, F-15 and F-16. Nothing on disk changes.
+
+1. **A seal does not checkpoint (F-16).** `seal_vector` called `checkpoint`
+   from 0.5.2 on, so taking a cut cost an fsync per shard and held commits
+   back. No read needs it. What a cut covers is durable before it is visible
+   (D-050-23), and a sealed index read waits for the indexes itself. Under a
+   durability window (D-050-52) a cut can name commits a crash would lose:
+   call `flush_durable` first if the cut has to outlive one. `ReadTxn::cut`
+   returns the cut at once and cannot fail.
+2. **A captured vector is one instant.** A commit's revisions used to become
+   stable one by one, so a vector captured meanwhile admitted part of the
+   commit. They now become stable under one lock. The vector also reads its
+   sessions' ceilings one after another, so it could hold a commit and miss
+   one that returned before that commit began. A capture that a commit
+   overlaps now starts over. So D-050-21 holds for cuts as it does for
+   `live_view`: a commit is in a cut whole or not at all.
+3. **A feed stream names its place (F-15).** `FeedStream::cursor` covers what
+   was subscribed from plus exactly what has been handed out. The stream
+   holds keys and reads claims a chunk at a time, so a page of a long
+   backlog does not read all of it. The feed is ordered by session, so
+   midway a cursor is a place in the feed and can fall inside a commit; with
+   `remaining() == 0` it covers whole commits. Sessions the catch-up has
+   finished are written folded (D-050-45), so a cursor does not grow with
+   the sessions it passed. A stream whose indexes do not catch up in time
+   stays where it is.
+4. **The last commit of a scope (F-14).** `last_commit(scope)` is the commit
+   that last wrote a claim in the scope or moved an id out of it: session,
+   last revision and cut. Equal values mean an unchanged scope. The vector
+   alone would not do: an import adds to a finished session, which every
+   vector already admits in full. It is worked out at open from the claims
+   and `commits.bin`, and is the same value after a clean reopen. After a
+   crash, or for claims older than the commit log, it can differ with no
+   change, never the reverse.
+5. **Commit order is one order.** Taking a commit's vector, queueing its
+   `commits.bin` record and updating the scope map happen under one short
+   lock (`commit_order`), so the newest record's vector covers every earlier
+   one. Like `newest_committed` it is shared by all writers. It is held for
+   no file write; replicated mode waits for its commit log fsync outside it.
+
+Known gap, older than this decision: importing twice from one writer adds
+claims to a finished local session, so a cut or feed cursor taken between
+the imports already admits the second one.
