@@ -1405,3 +1405,64 @@ change.
    under one. `ValidateError::TooFewEndpoints` is no longer raised.
 5. **Tags are index keys.** A tag is one `u64` per id, by design: strings,
    lists and decimals go in the payload or in their own claims.
+
+### D-050-62 — Claim codec version 3: typed extensions, one digest, replicas keep their writers apart
+
+Phases 2 to 4 of the claim format audit (CF2, CF3, CF4, CF8, CF10, CF11).
+Claims that use none of the new facets are written exactly as before
+(versions 1 and 2), so existing databases and the golden corpus do not
+change.
+
+1. **Version 3 envelope (CF3).** A version 3 claim is the version 2 body
+   and absence block, then a varint count and that many
+   `(type varint, length varint, bytes)` extensions in strictly increasing
+   type order. The core layout is frozen: new meaning arrives only as new
+   extension types. An odd type is *critical*: a build that does not know
+   it refuses the claim with `ClaimCodecError::TooNew(type)`, which says
+   "written by a newer build", not "corrupt". An even type is optional: an
+   older build keeps its bytes (`Claim::unknown_extensions`) and writes them
+   back unchanged. Types so far: 1 world time (critical), 2 origin, 3
+   endpoint pins (critical), 4 signatures.
+2. **Format 8.** The first version 3 claim written marks the database
+   format 8 (`meta/format_version.bin`) before the claim reaches the WAL, so
+   a build that predates version 3 refuses to open it instead of
+   quarantining blocks it cannot read. A database with no version 3 claim
+   stays at 6 or 7.
+3. **One spelling, one digest (CF4).** Decoding refuses every second
+   spelling (`NonCanonical`): a count of zero, types out of order, a
+   non-minimal varint, general world time that the 1970-millisecond form can
+   say, or a pin past the last endpoint (`BadExtension`).
+   `claim_codec::claim_digest` is blake3 of the canonical bytes: a content
+   address for dedup, sync and signing. `signing_bytes` is the encoding
+   with signatures removed.
+4. **World time for any era (CF8).** `WorldTime { from, to }` of
+   `WorldInstant { ms: i64, precision }`, with `TimePrecision` from
+   millisecond to millennium. A span that `WorldValidity` can say exactly
+   is stored as `WorldValidity`, so each claim has one spelling.
+   `ValidateError::InvalidWorldTime` when it ends before it starts.
+5. **Endpoint pins (CF10).** `Endpoint::with_pin(Some(revision))` points at
+   one revision of a node ("approval of drawing rev 7"). Pins are part of a
+   claim's facets in merges.
+6. **Signatures (CF11).** `ClaimSignature { scheme, key, signature }` over
+   `signing_bytes` of the claim's origin form (7). Storage keeps them and
+   never checks them; at most 64, each part at most 64 KiB. A merge does
+   not carry signatures or origin to the merged claim: it is a new
+   statement.
+7. **Replicas keep their writers apart (CF2, aj's choice "re-stamp
+   imports, keep origin").** Each database has a random `ReplicaId`
+   (`meta/replica_id.bin`, minted at first use). `Database::export_batch`
+   packages claims with a writer table naming, for every session they
+   mention, the replica and session that really wrote it.
+   `Database::import_batch` maps each foreign writer to one local session
+   it mints for that writer (kept in `meta/writers.bin`, saved before the
+   claims), re-stamps every revision in the batch (the claim's own,
+   `valid_to`, provenance, headstone, exhumation, pins) keeping time and
+   sequence, and records `ClaimOrigin { origin, stamp }` on each claim. So
+   a writer reached by two paths lands on one session, a re-sent claim is
+   the same bytes and a no-op, a claim coming home gets its own stamp back,
+   and a session the batch does not name is `EngineError::UnknownWriter`.
+   `Database::origin_form` gives a claim back as its writer wrote it;
+   `writer_of` names a session's true writer. Revisions stay 128 bits.
+   `merge_claims` is unchanged: a trusted, same-numbering restore.
+
+Deferred: a variable-width core (CF6 compaction) and checking signatures.

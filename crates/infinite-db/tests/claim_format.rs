@@ -5,7 +5,10 @@
 
 use infinite_db::EngineError;
 use infinite_db::catalog::CatalogSnapshot;
-use infinite_db::claim::{BurialReason, Claim, Endpoint, Exhumation, PayloadState, WorldValidity};
+use infinite_db::claim::{
+    BurialReason, Claim, ClaimOrigin, ClaimSignature, Endpoint, Exhumation, PayloadState,
+    TimePrecision, WorldInstant, WorldTime, WorldValidity,
+};
 use infinite_db::claim_codec::{ClaimCodecError, decode_claim, encode_claim};
 use infinite_db::computation::{ComputationProvenance, InputPin};
 use infinite_db::hlc::{HlcStamp, SessionId};
@@ -340,6 +343,39 @@ fn golden_claims() -> Vec<(&'static str, Claim)> {
                 from_ms: Some(1_600_000_000_000),
                 to_ms: Some(1_700_000_000_000),
             })),
+        ),
+        (
+            "v3-world-time",
+            base().with_world_time(Some(WorldTime {
+                from: Some(WorldInstant {
+                    ms: -28_502_668_800_000,
+                    precision: TimePrecision::Day,
+                }),
+                to: Some(WorldInstant {
+                    ms: -28_000_000_000_000,
+                    precision: TimePrecision::Year,
+                }),
+            })),
+        ),
+        (
+            "v3-pins",
+            base().with_endpoints(vec![
+                Endpoint::new(Role::new("of"), NodeId::from_raw(10)),
+                Endpoint::new(Role::new("at"), NodeId::from_raw(11)).with_pin(Some(stamp(42, 2))),
+            ]),
+        ),
+        (
+            "v3-origin-signed",
+            base()
+                .with_origin(Some(ClaimOrigin {
+                    origin: 0x5EED_0000_0000_0000_0000_0000_0000_0001,
+                    stamp: stamp(3, 4),
+                }))
+                .with_signatures(vec![ClaimSignature {
+                    scheme: "ed25519".into(),
+                    key: vec![0x11; 32],
+                    signature: vec![0x22; 64],
+                }]),
         ),
     ]
 }

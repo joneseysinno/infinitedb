@@ -45,7 +45,7 @@ use crate::write_queue::ShardQueue;
 pub struct Database {
     pub(crate) root: PathBuf,
     catalog: ScopeCatalog,
-    watermarks: Arc<SessionWatermarks>,
+    pub(crate) watermarks: Arc<SessionWatermarks>,
     store: Arc<SessionWalStore>,
     /// Which shard holds an id (D-050-48). `shards[i]` is `router.leaves()[i]`.
     /// Router and shard queues, swapped together by an online split
@@ -97,7 +97,13 @@ pub struct Database {
     split_gate: RwLock<()>,
     /// `merge_claims` holds it from the twin check through publish, so two
     /// imports cannot both admit a different claim under one key (CF1).
-    import_gate: Mutex<()>,
+    pub(crate) import_gate: Mutex<()>,
+    /// The database is marked format 8 (D-050-62).
+    v3_marked: AtomicBool,
+    /// This database's replica id and its foreign-writer map, loaded at
+    /// first use (CF2, D-050-62).
+    pub(crate) replica: Mutex<Option<crate::replica::ReplicaId>>,
+    pub(crate) writers: Mutex<Option<crate::replica::WriterMap>>,
     /// The threads every shard's I/O runs on (D-050-55).
     io_pool: Arc<crate::write_queue::IoPool>,
     /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
@@ -274,6 +280,9 @@ impl Database {
             commit_gate: Arc::new(RwLock::new(())),
             split_gate: RwLock::new(()),
             import_gate: Mutex::new(()),
+            v3_marked: AtomicBool::new(false),
+            replica: Mutex::new(None),
+            writers: Mutex::new(None),
             io_pool,
             memory_budget: recovered.options.memory_budget,
             index_plan: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -605,10 +614,16 @@ impl Database {
             return Ok(());
         }
         let _import = self.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.merge_claims_locked(claims)
+    }
+
+    /// [`Self::merge_claims`] under the import gate.
+    pub(crate) fn merge_claims_locked(&self, claims: Vec<Claim>) -> Result<(), EngineError> {
         let admitted = self.without_twins(claims)?;
         if admitted.is_empty() {
             return Ok(());
         }
+        self.note_codec(&admitted)?;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
         let mut spans: BTreeMap<SessionId, (RevisionId, RevisionId)> = BTreeMap::new();
@@ -630,6 +645,17 @@ impl Database {
             self.checkpoint()?;
         }
         self.after_commit()
+    }
+
+    /// Mark the database format 8 before the first codec version 3 claim
+    /// is written anywhere (D-050-62).
+    fn note_codec(&self, claims: &[Claim]) -> std::io::Result<()> {
+        if self.v3_marked.load(Ordering::Acquire) || !claims.iter().any(Claim::needs_v3) {
+            return Ok(());
+        }
+        crate::format::ensure_v8(&self.root)?;
+        self.v3_marked.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Drop claims already stored byte for byte; refuse a twin (CF1).
@@ -806,6 +832,10 @@ impl Database {
         if let Err(err) = self.check_slot(&claim, &snapshot) {
             session.retire_failed(revision, err.to_string());
             return Err(err);
+        }
+        if let Err(err) = self.note_codec(std::slice::from_ref(&claim)) {
+            session.retire_failed(revision, err.to_string());
+            return Err(err.into());
         }
         if let Err(err) = session.append_wal(&claim) {
             session.retire_failed(revision, err.to_string());

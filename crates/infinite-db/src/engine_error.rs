@@ -59,6 +59,11 @@ pub enum EngineError {
         id: NodeId,
         revision: crate::ids::RevisionId,
     },
+    /// An import batch mentions a session its writer table does not name
+    /// (CF2). Nothing was written.
+    UnknownWriter {
+        session: crate::hlc::SessionId,
+    },
     /// A counter that names writers or revisions reached the end of its
     /// space and would have wrapped onto a value already used (CF2).
     /// Nothing was written.
@@ -119,6 +124,11 @@ impl std::fmt::Display for EngineError {
                 f,
                 "a different claim is already stored as {id:?} at revision {revision}"
             ),
+            EngineError::UnknownWriter { session } => write!(
+                f,
+                "the import batch names no writer for its session {}",
+                session.0
+            ),
             EngineError::IdSpaceExhausted { what } => {
                 write!(f, "{what} space is exhausted; refusing to reuse a value")
             }
@@ -140,6 +150,7 @@ impl std::error::Error for EngineError {
             | EngineError::SlotOccupied { .. }
             | EngineError::KindNotIndexed { .. }
             | EngineError::TwinRevision { .. }
+            | EngineError::UnknownWriter { .. }
             | EngineError::IdSpaceExhausted { .. } => None,
             EngineError::Storage(err) => Some(err),
             EngineError::CommittedWithError(err) => Some(err.as_ref()),

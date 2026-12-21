@@ -68,6 +68,13 @@ fn facets_of(claim: Option<&Claim>, names: SystemKindNames) -> Facets {
         });
         content.extend_from_slice(endpoint.role().as_str().as_bytes());
         content.push(0);
+        match endpoint.pin() {
+            None => content.push(0),
+            Some(pin) => {
+                content.push(1);
+                content.extend_from_slice(&pin.stamp().pack().to_le_bytes());
+            }
+        }
     }
     if !is_place {
         content.extend_from_slice(claim.payload());
@@ -198,7 +205,13 @@ fn combine(
     .with_exhumation(donor.exhumation().cloned())
     .with_payload_state(donor.payload_state())
     .with_denied(donor.denied())
-    .with_world_validity(donor.world_validity());
+    // Signatures and an import origin vouch for the donor's exact bytes,
+    // which the merged claim does not keep, so they are not carried.
+    ;
+    claim = match donor.world_validity() {
+        Some(validity) => claim.with_world_validity(Some(validity)),
+        None => claim.with_world_time(donor.world_time()),
+    };
     if names.is(donor.kind().as_str(), SystemKind::Place) {
         let payload = position.map(Claim::payload).unwrap_or_default();
         claim = claim.with_payload(payload.to_vec());

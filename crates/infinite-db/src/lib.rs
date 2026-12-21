@@ -66,6 +66,7 @@ pub mod options;
 pub mod persisted_counters;
 pub mod presence;
 pub mod provenance;
+pub mod replica;
 pub mod replication_gate;
 pub mod reshard;
 pub mod revision_codec;

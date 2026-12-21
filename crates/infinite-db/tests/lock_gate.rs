@@ -77,6 +77,10 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     // One ingest call's own byte budget and batch queue (D-050-55); no
     // other session or ingest ever takes them.
     "ingest.rs",
+    // The replica id and foreign-writer map (CF2, D-050-62). Only a
+    // cross-replica import, export or origin lookup takes them, never a
+    // session's own commit.
+    "replica.rs",
 ];
 
 #[test]

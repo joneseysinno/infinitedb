@@ -88,7 +88,16 @@ pub enum ValidateError {
     /// An `idb:kind_definition` claim whose payload is not a definition
     /// (CF9).
     KindDefinitionMalformed(crate::kind_definition::KindDefinitionError),
+    /// General world time ends before it starts (CF8).
+    InvalidWorldTime {
+        from_ms: i64,
+        to_ms: i64,
+    },
 }
+
+/// Most signatures one claim may carry, and the largest key or signature.
+pub const MAX_SIGNATURES: usize = 64;
+pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 
 /// Largest payload a claim may carry: 1 GiB. A whole encoded claim must fit
 /// a `u32` length in blocks, the WAL and the wire (CF6).
@@ -144,6 +153,18 @@ pub fn check_envelope(claim: &Claim) -> Result<(), ValidateError> {
             MAX_REASON_BYTES,
         )?;
     }
+    limit("signatures", claim.signatures().len(), MAX_SIGNATURES)?;
+    for signature in claim.signatures() {
+        limit("signature scheme", signature.scheme.len(), MAX_LABEL_BYTES)?;
+        limit("signature key", signature.key.len(), MAX_SIGNATURE_BYTES)?;
+        limit("signature", signature.signature.len(), MAX_SIGNATURE_BYTES)?;
+    }
+    let unknown: usize = claim
+        .unknown_extensions()
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    limit("unknown extensions", unknown, MAX_PAYLOAD_BYTES)?;
     Ok(())
 }
 
@@ -262,6 +283,15 @@ fn validate_absence(claim: &Claim) -> Result<(), ValidateError> {
         if let (Some(from_ms), Some(to_ms)) = (world.from_ms, world.to_ms) {
             if to_ms < from_ms {
                 return Err(ValidateError::InvalidWorldValidity { from_ms, to_ms });
+            }
+        }
+    } else if let Some(world) = claim.world_time() {
+        if let (Some(from), Some(to)) = (world.from, world.to) {
+            if to.ms < from.ms {
+                return Err(ValidateError::InvalidWorldTime {
+                    from_ms: from.ms,
+                    to_ms: to.ms,
+                });
             }
         }
     }
