@@ -73,6 +73,7 @@ pub mod revision_codec;
 pub mod routing;
 pub mod sealed_cut;
 pub mod session;
+pub mod signature;
 pub mod session_wal;
 pub mod session_wal_store;
 pub mod shard;

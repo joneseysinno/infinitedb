@@ -233,9 +233,10 @@ impl WorldValidity {
     }
 }
 
-/// A signature over [`crate::claim_codec::signing_bytes`] (CF11). Storage
-/// keeps it and never checks it: `scheme` names the algorithm
-/// (`"ed25519"`), `key` the signer's public key.
+/// A signature over [`crate::signature::signing_bytes`] (CF11). Storage
+/// keeps it and never refuses a claim over it; `Database::verify_signatures`
+/// checks it. `scheme` names the algorithm (`"ed25519"`), `key` the
+/// signer's public key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClaimSignature {
     pub scheme: String,

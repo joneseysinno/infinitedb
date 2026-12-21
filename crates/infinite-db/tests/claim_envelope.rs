@@ -10,7 +10,7 @@ use infinite_db::claim::{
     WorldValidity,
 };
 use infinite_db::claim_codec::{
-    ClaimCodecError, claim_digest, decode_claim, encode_claim, extension, signing_bytes,
+    ClaimCodecError, claim_digest, decode_claim, encode_claim, extension,
 };
 use infinite_db::hlc::HlcStamp;
 use infinite_db::ids::{NodeId, RevisionId, SpaceId};
@@ -160,18 +160,6 @@ fn signatures_and_origin_round_trip() {
     assert_eq!(back, claim);
     assert_eq!(back.origin(), Some(origin()));
     assert_eq!(back.signatures().len(), 1);
-}
-
-#[test]
-fn signing_bytes_leave_out_the_signatures_and_nothing_else() {
-    let unsigned = member().with_origin(Some(origin()));
-    let signed = unsigned.clone().with_signatures(vec![ClaimSignature {
-        scheme: "ed25519".into(),
-        key: vec![1; 32],
-        signature: vec![2; 64],
-    }]);
-    assert_eq!(signing_bytes(&signed), encode_claim(&unsigned));
-    assert_ne!(signing_bytes(&signed), encode_claim(&signed));
 }
 
 #[test]
