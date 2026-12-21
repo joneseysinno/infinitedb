@@ -117,6 +117,7 @@ pub enum Response {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiError {
     Unauthorized,
     CutRequired,

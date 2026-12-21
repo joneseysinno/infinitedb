@@ -38,6 +38,7 @@ impl fmt::Debug for AuthToken {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenError {
     /// The token is shorter than [`MIN_TOKEN_LEN`] bytes.
     TooShort,

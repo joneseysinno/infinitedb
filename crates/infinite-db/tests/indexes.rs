@@ -188,6 +188,7 @@ fn a_cursor_behind_the_floor_yields_no_claims() {
         }
         Ok(_) => panic!("a cursor behind retention returned claims"),
         Err(FeedError::NotCaughtUp) => panic!("derivation did not catch up"),
+        Err(other) => panic!("unexpected feed error: {other:?}"),
     }
 }
 

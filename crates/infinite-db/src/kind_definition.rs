@@ -41,6 +41,7 @@ pub struct KindDefinitionClaim {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KindDefinitionError {
     BadMagic,
     UnknownVersion(u8),

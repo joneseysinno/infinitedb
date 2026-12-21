@@ -7,6 +7,7 @@ use crate::hlc::HlcStamp;
 use crate::ids::{RevisionId, SpaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorRecordCodecError {
     Truncated,
     BadKind(u8),

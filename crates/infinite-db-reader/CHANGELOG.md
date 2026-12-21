@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Requires `infinite-db` 0.6.0, which is breaking, so the reader moves to
+0.2.0. 0.1.2 was never published; its entry below ships in 0.2.0. Stored
+profiles are encoding version 3; versions 1 and 2 still decode.
+
 
 - `FeedSource::presence` and `FeedSource::buried` tell buried ids from
   silent ones (infinite-db D-050-39).

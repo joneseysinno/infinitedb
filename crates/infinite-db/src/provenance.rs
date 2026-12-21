@@ -19,6 +19,7 @@ pub struct AuthoringFrameProvenance {
 /// `AsOfExceedsCommit` needs the session's commit ceiling, which is not part of
 /// local claim validation. The session path (W1) is what raises it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProvenanceError {
     AsOfExceedsCommit {
         as_of: RevisionId,

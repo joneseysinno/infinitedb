@@ -6,6 +6,7 @@
 use std::io;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StorageError {
     UnsupportedFormat {
         found: u32,

@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+Breaking for callers on 0.5.1. 0.5.2 was never published; everything listed
+under it below ships in 0.6.0. Requires `infinite-db-vkey` 0.6.0.
+
+Breaking changes, in short:
+
+- `VersionVector` is a struct with accessors and names only open sessions
+  (D-050-45); `FrameVersionPin` is `VersionVector`. The commit log is v3.
+- `idb:` kinds are reserved; an unknown `idb:` kind is refused.
+- `infinite-db-vkey` 0.6.0 is required (its `Trie::insert` and
+  `encode_measured` return `Result`).
+- On-disk format: new databases are format 9 (compressed blocks). A 0.5.1
+  database (format 6) opens and stays 6 until a shard splits (7), it
+  stores a version 3 claim (8), or it is opened with
+  `block_compression = Some(true)` (9). 0.5.x builds refuse 7 and above.
+- Every public error enum is `#[non_exhaustive]` (`EngineError`,
+  `ValidateError`, `StorageError`, `ClaimCodecError`, `FeedError`,
+  `ApiError` and the rest), so a `match` on one needs a `_` arm. New
+  variants are then additive in later releases.
+
+Fixed: `Database::ingest` could hang when every lane failed (for example
+`CapacityFull`) while the claim reader was blocked on a full queue. The
+receiver now drops with the last lane, so the ingest returns the error.
 
 Signatures are checked and blocks are stored compressed (D-050-63).
 
@@ -455,7 +478,7 @@ The `server` feature is hardened against hostile clients (audit C1).
 - `ServerConfig` gains `idle_timeout` and `auth`. Struct literals need
   `..ServerConfig::default()`.
 
-## 0.5.2
+## 0.5.2 (not published; ships in 0.6.0)
 
 Embedded `commit` fsyncs the session WAL once (feedback F-11, D-050-23).
 Claim frames are buffered and written as one batch. Shard tails,

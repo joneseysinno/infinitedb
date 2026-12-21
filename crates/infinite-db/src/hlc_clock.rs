@@ -12,6 +12,7 @@ pub const DEFAULT_MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
 
 /// Clock refused to issue a stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockSkewError {
     /// `last_physical` exceeds wall by more than the drift bound.
     PoisonedPhysical { wall_ms: u64, last_physical_ms: u64 },

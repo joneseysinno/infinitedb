@@ -1,4 +1,4 @@
-//! InfiniteDB 0.5 core.
+//! InfiniteDB 0.6 core.
 //!
 //! A durable, parallel ledger of claims plus their physical residence.
 //! Four tiers: claims, the truth layer (frames, judgments, sealed cuts),
@@ -7,12 +7,14 @@
 //!
 //! Not storage: path analysis, the place forest, zoom, hypergraph and bigraph
 //! interpretations, composition, and geometric statistics. Those are readers
-//! of the claim feed. Replication is not in this release.
+//! of the claim feed. Replication is batch export and import (`replica`);
+//! there is no network sync in this release.
 //!
 //! Decisions: `SEMANTICS.md`, which is also the in-repo reference for the
 //! storage shape (`STORAGE_CONTRACT.md` is not in this repository).
 
-/// Crate version. 0.5.2 is the storage-contract core plus F-1 through F-13.
+/// Crate version. 0.6.0 is the storage-contract core, F-1 through F-13, and
+/// claim codec v3, signatures, replication batches and compressed blocks.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -150,7 +152,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_5_2() {
-        assert_eq!(crate::VERSION, "0.5.2");
+    fn crate_version_is_0_6_0() {
+        assert_eq!(crate::VERSION, "0.6.0");
     }
 }

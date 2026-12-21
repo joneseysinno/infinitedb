@@ -8,6 +8,7 @@ use crate::ids::RevisionId;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FeedError {
     BehindRetention {
         oldest_available: VersionVector,
