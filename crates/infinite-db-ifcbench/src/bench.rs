@@ -47,6 +47,8 @@ pub struct Options {
     pub index_partitions: usize,
     /// Durability window in ms (D-050-52); `None` syncs every commit.
     pub durability_window_ms: Option<u64>,
+    /// `--plain-blocks`: write uncompressed blocks (D-050-63).
+    pub plain_blocks: bool,
 }
 
 impl Options {
@@ -61,6 +63,7 @@ impl Options {
             io_threads: self.io_threads,
             memory_budget: self.memory_budget,
             index_memory_bytes: self.index_memory,
+            block_compression: self.plain_blocks.then_some(false),
             ..OpenOptions::default()
         }
     }

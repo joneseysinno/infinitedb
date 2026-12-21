@@ -259,8 +259,13 @@ fn marker(dir: &std::path::Path) -> u32 {
 #[test]
 fn the_first_version_3_claim_raises_the_format_marker_to_8() {
     let dir = tempfile::tempdir().unwrap();
+    // Plain blocks, so the database starts below 8 (D-050-63).
+    let plain = infinite_db::open::OpenOptions {
+        block_compression: Some(false),
+        ..Default::default()
+    };
     {
-        let db = Database::open(dir.path()).unwrap();
+        let db = Database::open_with(dir.path(), plain.clone()).unwrap();
         db.merge_claims(vec![member()]).unwrap();
         assert!(marker(dir.path()) < 8, "old claims leave the marker alone");
         db.merge_claims(vec![
@@ -275,7 +280,7 @@ fn the_first_version_3_claim_raises_the_format_marker_to_8() {
         .unwrap();
         assert_eq!(marker(dir.path()), 8);
     }
-    let db = Database::open(dir.path()).unwrap();
+    let db = Database::open_with(dir.path(), plain).unwrap();
     assert_eq!(marker(dir.path()), 8);
     let back = db.claims_for(NodeId::from_raw(0xCD));
     assert_eq!(back.len(), 1);

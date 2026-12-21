@@ -119,7 +119,10 @@ pub fn check(signature: &ClaimSignature, bytes: &[u8]) -> SignatureCheck {
 impl crate::write::Database {
     /// The bytes a signature on `claim` covers, here. The same claim gives
     /// the same bytes on every replica that holds it.
-    pub fn signing_bytes(&self, claim: &Claim) -> Result<Vec<u8>, crate::engine_error::EngineError> {
+    pub fn signing_bytes(
+        &self,
+        claim: &Claim,
+    ) -> Result<Vec<u8>, crate::engine_error::EngineError> {
         let here = self.replica_id()?;
         let mut writers = std::collections::HashMap::new();
         let mut sessions = std::collections::BTreeSet::new();

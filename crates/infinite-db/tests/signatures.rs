@@ -127,13 +127,9 @@ fn signatures_survive_crossing_replicas_with_their_references() {
     });
     write(&a, a.sign_ed25519(derived, &BOB).unwrap());
 
-    let batch = a
-        .export_batch(vec![stored(&a, 1), stored(&a, 2)])
-        .unwrap();
+    let batch = a.export_batch(vec![stored(&a, 1), stored(&a, 2)]).unwrap();
     b.import_batch(batch).unwrap();
-    let batch = b
-        .export_batch(vec![stored(&b, 1), stored(&b, 2)])
-        .unwrap();
+    let batch = b.export_batch(vec![stored(&b, 1), stored(&b, 2)]).unwrap();
     c.import_batch(batch).unwrap();
 
     for db in [&a, &b, &c] {

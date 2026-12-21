@@ -1465,4 +1465,44 @@ change.
    `writer_of` names a session's true writer. Revisions stay 128 bits.
    `merge_claims` is unchanged: a trusted, same-numbering restore.
 
-Deferred: a variable-width core (CF6 compaction) and checking signatures.
+Deferred then, done in D-050-63: compact storage (CF6) and checking
+signatures.
+
+### D-050-63 — Signatures are checked; blocks are stored compressed
+
+The two items D-050-62 deferred.
+
+1. **Checking signatures (CF11).** `Database::sign_ed25519(claim, secret)`
+   signs before the claim is asserted; `Database::verify_signatures`
+   reports each signature as `Valid`, `Invalid`, `Malformed` or
+   `UnknownScheme`. Storage still never refuses a claim over a signature:
+   which keys count is the caller's policy.
+2. **What a signature covers.** `Database::signing_bytes`: a domain
+   prefix, then the canonical encoding of the claim with its own revision
+   and session zeroed and no origin or signatures, then the replica id of
+   every revision it points at. Every reference (`valid_to`, provenance,
+   headstone, exhumation, pins) is given in its true writer's own session
+   numbering. So the writer can sign before the database stamps the claim,
+   an import's re-stamping (D-050-62 item 7) changes nothing signed, and a
+   reference means the same revision on every replica. The same content
+   under another revision of the same id verifies too: a signature vouches
+   for what is said, and the ledger says when. `claim_codec::signing_bytes`
+   (D-050-62) is replaced by `signature::signing_bytes`.
+3. **Compressed blocks (CF6).** Measured on HITOS (1.1 M claims,
+   175 B/claim canonical): the fixed-width fields are 56% of the bytes, but
+   most of that is random 128-bit ids and endpoint nodes, which nothing
+   shrinks. Packing the claim itself (varints, a kind dictionary) was
+   estimated at 1.71x and would give each claim a second spelling, against
+   item 3 of D-050-62. Compressing each 16 KiB block page with LZ4 gives
+   1.87x without touching a claim byte. So the canonical claim stays fixed
+   width (easy to read by hand in 2080, one spelling, one digest) and
+   storage compresses. Block format 7 (`IDB_BLK7`) stores the same records
+   in LZ4 pages; a point read still decodes one page. HITOS: blocks
+   198 MiB to 122 MiB, load time unchanged, a cold page fetch p50 167 to
+   173 us.
+4. **Format 9.** A database whose blocks may be compressed is format 9.
+   New databases start there (`OpenOptions::block_compression = None`). An
+   existing database stays as it is unless opened with `Some(true)`, which
+   moves it to 9, after which new and rewritten blocks compress and old
+   plain blocks still read. `Some(false)` creates a plain database. Once at
+   9 a database keeps compressing. Builds before this one refuse format 9.

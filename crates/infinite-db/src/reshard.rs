@@ -15,7 +15,7 @@ use std::io;
 use std::path::Path;
 
 use crate::block::SealedBlock;
-use crate::block_codec::{block_path, load_shard_blocks, write_block};
+use crate::block_codec::{load_shard_blocks, write_block_in};
 use crate::claim::Claim;
 use crate::engine_error::EngineError;
 use crate::open::{OpenOptions, recover};
@@ -86,7 +86,7 @@ pub fn split_shard(
         clear_shard_files(root, child)?;
         for (local, chunk) in (1u64..).zip(half.chunks(SPLIT_BLOCK_CLAIMS)) {
             let block = SealedBlock::seal(child, local, chunk.to_vec());
-            write_block(&block_path(root, block.id()), &block)?;
+            write_block_in(root, &block)?;
         }
     }
     crate::fsio::sync_parent(&shard_path(root, 0))?;

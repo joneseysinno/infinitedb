@@ -4,27 +4,49 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::block::{BlockId, DecodedBlock, Layout, PageRef, SealedBlock};
+use crate::block::{BlockId, CompressedPage, DecodedBlock, Layout, PageRef, SealedBlock};
 use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
 use std::collections::HashSet;
 
 const MAGIC: &[u8; 8] = b"IDB_BLK6";
+/// Block format 7 (D-050-63): the same claims, in LZ4-compressed pages.
+/// The canonical claim bytes inside a page do not change.
+const MAGIC_COMPRESSED: &[u8; 8] = b"IDB_BLK7";
 const SUM_MAGIC: &[u8; 8] = b"IDB_BSUM";
 const TRAILER_LEN: usize = 8 + 32;
 
-/// Write `block` durably at `path` and return its page layout.
+/// Write `block` durably at `path`, plain, and return its page layout.
 pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<Layout> {
-    write_decoded(path, block.id(), &block.decoded())
+    write_decoded(path, block.id(), &block.decoded(), false)
 }
 
-fn write_decoded(path: &Path, id: BlockId, block: &DecodedBlock) -> io::Result<Layout> {
+/// Write `block` into the database at `root`: compressed when the
+/// database is format 9, so a build that cannot read compressed blocks
+/// never opens it (D-050-63).
+pub fn write_block_in(root: &Path, block: &SealedBlock) -> io::Result<Layout> {
+    let compress = crate::format::read_format(root)?
+        .is_some_and(|found| found >= crate::format::FORMAT_VERSION_V9);
+    write_decoded(
+        &block_path(root, block.id()),
+        block.id(),
+        &block.decoded(),
+        compress,
+    )
+}
+
+fn write_decoded(
+    path: &Path,
+    id: BlockId,
+    block: &DecodedBlock,
+    compress: bool,
+) -> io::Result<Layout> {
     if let Some(parent) = path.parent() {
         crate::fsio::create_dir_all(parent)?;
     }
     let ids = sorted_ids(block.claims());
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(if compress { MAGIC_COMPRESSED } else { MAGIC });
     bytes.extend_from_slice(&id.shard.to_le_bytes());
     bytes.extend_from_slice(&id.local.to_le_bytes());
     bytes.extend_from_slice(&(ids.len() as u32).to_le_bytes());
@@ -32,17 +54,35 @@ fn write_decoded(path: &Path, id: BlockId, block: &DecodedBlock) -> io::Result<L
         bytes.extend_from_slice(&id.raw().to_le_bytes());
     }
     bytes.extend_from_slice(&(block.len() as u32).to_le_bytes());
-    let mut spans = Vec::with_capacity(block.len());
-    for claim in block.claims() {
-        let encoded = encode_claim(claim);
-        let len = u32::try_from(encoded.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
-        })?;
-        spans.push((bytes.len() as u64, len + 4));
-        bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(&encoded);
-    }
-    let layout = Layout::build(block, &spans, &bytes);
+    let layout = if compress {
+        // Records as a plain block would hold them, paged as a plain block
+        // pages them; then each page is compressed on its own, so a point
+        // read still decodes one page.
+        let mut plain = Vec::new();
+        let spans = records(block, &mut plain)?;
+        let paged = Layout::build(block, &spans, &plain);
+        bytes.extend_from_slice(&(paged.pages.len() as u32).to_le_bytes());
+        let mut pages = Vec::with_capacity(paged.pages.len());
+        for page in paged.pages.iter() {
+            let raw = &plain[page.offset as usize..(page.offset + u64::from(page.len)) as usize];
+            let packed = lz4_flex::block::compress(raw);
+            bytes.extend_from_slice(&page.count.to_le_bytes());
+            bytes.extend_from_slice(&page.len.to_le_bytes());
+            bytes.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            pages.push(CompressedPage {
+                start: page.start,
+                count: page.count,
+                offset: bytes.len() as u64,
+                len: packed.len() as u32,
+                raw_len: page.len,
+            });
+            bytes.extend_from_slice(&packed);
+        }
+        Layout::from_pages(block, &pages, &bytes)
+    } else {
+        let spans = records(block, &mut bytes)?;
+        Layout::build(block, &spans, &bytes)
+    };
     // Trailer (M6): a reader that predates it stops after the last claim
     // and never reads these bytes, so the block format stays 6.
     let sum = blake3::hash(&bytes);
@@ -60,6 +100,22 @@ fn write_decoded(path: &Path, id: BlockId, block: &DecodedBlock) -> io::Result<L
     Ok(layout)
 }
 
+/// Append each claim's length-prefixed record to `out`; return where each
+/// sits in `out`.
+fn records(block: &DecodedBlock, out: &mut Vec<u8>) -> io::Result<Spans> {
+    let mut spans = Vec::with_capacity(block.len());
+    for claim in block.claims() {
+        let encoded = encode_claim(claim);
+        let len = u32::try_from(encoded.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
+        })?;
+        spans.push((out.len() as u64, len + 4));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&encoded);
+    }
+    Ok(spans)
+}
+
 /// Read one page of a block file back and check it against the sum taken
 /// when the block was written or opened (D-050-51).
 pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Claim>> {
@@ -71,6 +127,11 @@ pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Cl
     if blake3::hash(&bytes).as_bytes()[..16] != page.sum {
         return Err(corrupt("block page checksum mismatch"));
     }
+    let bytes = if page.raw_len == 0 {
+        bytes
+    } else {
+        inflate(&bytes, page.raw_len as usize)?
+    };
     let mut cursor = Cursor {
         bytes: &bytes,
         at: 0,
@@ -86,6 +147,24 @@ pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Cl
     }
     Ok(claims)
 }
+
+/// Decompress one page to exactly `raw_len` bytes.
+fn inflate(packed: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
+    // A page is at most a few PAGE_BYTES of records; a length far past that
+    // is corruption, refused before anything is allocated.
+    if raw_len > MAX_RAW_PAGE {
+        return Err(corrupt("compressed page is too large"));
+    }
+    let mut out = vec![0u8; raw_len];
+    match lz4_flex::block::decompress_into(packed, &mut out) {
+        Ok(n) if n == raw_len => Ok(out),
+        _ => Err(corrupt("compressed page does not decompress")),
+    }
+}
+
+/// The largest decompressed page accepted: one claim may exceed
+/// `PAGE_BYTES` on its own, so this bounds a page by the largest claim.
+const MAX_RAW_PAGE: usize = crate::validate::MAX_PAYLOAD_BYTES + (64 << 20);
 
 /// Bounds-checked reads over a block's bytes. Every count and length is
 /// checked against the bytes left before anything is allocated (M6).
@@ -156,8 +235,11 @@ pub fn read_block(path: &Path) -> io::Result<SealedBlock> {
 /// [`read_block`], with the file's page layout.
 pub fn read_block_with_layout(path: &Path) -> io::Result<(SealedBlock, Layout)> {
     let bytes = fs::read(path)?;
-    let (id, decoded, spans) = decode_block(&bytes)?;
-    let layout = Layout::build(&decoded, &spans, &bytes);
+    let (id, decoded, paging) = decode_block(&bytes)?;
+    let layout = match &paging {
+        Paging::Plain(spans) => Layout::build(&decoded, spans, &bytes),
+        Paging::Compressed(pages) => Layout::from_pages(&decoded, pages, &bytes),
+    };
     Ok((
         SealedBlock::from_decoded(id, std::sync::Arc::new(decoded)),
         layout,
@@ -176,12 +258,22 @@ pub fn read_decoded(path: &Path, expect: BlockId) -> io::Result<DecodedBlock> {
 /// Where each claim's record sits in a block file: byte offset, length.
 type Spans = Vec<(u64, u32)>;
 
-/// The block, and where each claim's record sits, in decoded order.
-fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
+/// How a block file's claims sit on disk.
+enum Paging {
+    /// A plain block: each claim's record, offset and length.
+    Plain(Spans),
+    /// A compressed block: its pages.
+    Compressed(Vec<CompressedPage>),
+}
+
+/// The block, and where its claims sit, in decoded order.
+fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Paging)> {
     let mut cursor = Cursor { bytes, at: 0 };
-    if cursor.take(8)? != MAGIC {
-        return Err(corrupt("block magic mismatch"));
-    }
+    let compressed = match cursor.take(8)? {
+        magic if magic == MAGIC => false,
+        magic if magic == MAGIC_COMPRESSED => true,
+        _ => return Err(corrupt("block magic mismatch")),
+    };
     let shard = cursor.u16()?;
     let local = cursor.u64()?;
     let id_count = cursor.count(16)?;
@@ -189,17 +281,53 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
     for _ in 0..id_count {
         ids.push(NodeId::from_raw(cursor.u128()?));
     }
-    let claim_count = cursor.count(4)?;
-    let mut claims = Vec::with_capacity(claim_count);
-    let mut spans = Vec::with_capacity(claim_count);
-    for _ in 0..claim_count {
-        let at = cursor.at as u64;
-        let len = cursor.u32()? as usize;
-        let encoded = cursor.take(len)?;
-        let claim = decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?;
-        spans.push((at, len as u32 + 4));
-        claims.push(claim);
-    }
+    let mut claims = Vec::new();
+    let paging = if compressed {
+        let claim_count = cursor.u32()? as usize;
+        let page_count = cursor.count(12)?;
+        let mut pages = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            let count = cursor.u32()?;
+            let raw_len = cursor.u32()?;
+            let len = cursor.u32()?;
+            let offset = cursor.at as u64;
+            let raw = inflate(cursor.take(len as usize)?, raw_len as usize)?;
+            let mut inner = Cursor { bytes: &raw, at: 0 };
+            let start = u32::try_from(claims.len()).map_err(|_| corrupt("too many claims"))?;
+            for _ in 0..count {
+                let n = inner.u32()? as usize;
+                let encoded = inner.take(n)?;
+                claims.push(decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?);
+            }
+            if inner.left() != 0 || count == 0 || raw_len == 0 {
+                return Err(corrupt("compressed page does not hold its claims"));
+            }
+            pages.push(CompressedPage {
+                start,
+                count,
+                offset,
+                len,
+                raw_len,
+            });
+        }
+        if claims.len() != claim_count {
+            return Err(corrupt("block claim count does not match its pages"));
+        }
+        Paging::Compressed(pages)
+    } else {
+        let claim_count = cursor.count(4)?;
+        claims.reserve(claim_count);
+        let mut spans = Vec::with_capacity(claim_count);
+        for _ in 0..claim_count {
+            let at = cursor.at as u64;
+            let len = cursor.u32()? as usize;
+            let encoded = cursor.take(len)?;
+            let claim = decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?;
+            spans.push((at, len as u32 + 4));
+            claims.push(claim);
+        }
+        Paging::Plain(spans)
+    };
     let body_end = cursor.at;
     match cursor.left() {
         // A block written before the checksum trailer.
@@ -222,6 +350,10 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
     // are reordered with it.
     let decoded = DecodedBlock::new(claims.clone());
     if decoded.claims() != claims.as_slice() {
+        let Paging::Plain(mut spans) = paging else {
+            // Pages cover runs of claims in block order; nothing re-sorts them.
+            return Err(corrupt("compressed block is not in block order"));
+        };
         let mut order: Vec<usize> = (0..claims.len()).collect();
         let position: std::collections::HashMap<_, _> = decoded
             .claims()
@@ -231,8 +363,9 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Spans)> {
             .collect();
         order.sort_by_key(|at| position[&claims[*at].residence_key()]);
         spans = order.into_iter().map(|at| spans[at]).collect();
+        return Ok((BlockId { shard, local }, decoded, Paging::Plain(spans)));
     }
-    Ok((BlockId { shard, local }, decoded, spans))
+    Ok((BlockId { shard, local }, decoded, paging))
 }
 
 pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
@@ -329,7 +462,7 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
             // The file must hold what memory holds: an evicted block is
             // read back from it (D-050-51). The claims dropped here are
             // durable in a newer block, so rewriting in place loses none.
-            let layout = write_block(&path, &trimmed)?;
+            let layout = write_block_in(root, &trimmed)?;
             (trimmed, layout)
         };
         seen.extend(
