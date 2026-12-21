@@ -6,7 +6,7 @@
 
 use crate::claim::{Claim, Endpoint};
 use crate::ids::{NodeId, RevisionId};
-use crate::kind::{Directionality, KIND_PLACE, Kind};
+use crate::kind::{Directionality, KIND_PLACE, Kind, SystemKind, SystemKindNames};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
@@ -38,14 +38,15 @@ struct Facets {
     position: Vec<u8>,
 }
 
-fn facets_of(claim: Option<&Claim>) -> Facets {
+fn facets_of(claim: Option<&Claim>, names: SystemKindNames) -> Facets {
     let Some(claim) = claim else {
         return Facets {
             content: Vec::new(),
             position: Vec::new(),
         };
     };
-    let position = if claim.kind().as_str() == KIND_PLACE {
+    let is_place = names.is(claim.kind().as_str(), SystemKind::Place);
+    let position = if is_place {
         claim.payload().to_vec()
     } else {
         Vec::new()
@@ -68,7 +69,7 @@ fn facets_of(claim: Option<&Claim>) -> Facets {
         content.extend_from_slice(endpoint.role().as_str().as_bytes());
         content.push(0);
     }
-    if claim.kind().as_str() != KIND_PLACE {
+    if !is_place {
         content.extend_from_slice(claim.payload());
     }
     Facets { content, position }
@@ -89,9 +90,29 @@ pub fn merge_id(
     source: Option<Claim>,
     strategy: MergeStrategy,
 ) -> Result<Option<Claim>, Box<MergeConflict>> {
-    let base_facets = facets_of(base.as_ref());
-    let target_facets = facets_of(target.as_ref());
-    let source_facets = facets_of(source.as_ref());
+    merge_id_named(
+        id,
+        base,
+        target,
+        source,
+        strategy,
+        SystemKindNames::default(),
+    )
+}
+
+/// [`merge_id`] in a database whose system kinds are spelled `names`
+/// (D-050-61): only a system `place` splits into content and position.
+pub fn merge_id_named(
+    id: NodeId,
+    base: Option<Claim>,
+    target: Option<Claim>,
+    source: Option<Claim>,
+    strategy: MergeStrategy,
+    names: SystemKindNames,
+) -> Result<Option<Claim>, Box<MergeConflict>> {
+    let base_facets = facets_of(base.as_ref(), names);
+    let target_facets = facets_of(target.as_ref(), names);
+    let source_facets = facets_of(source.as_ref(), names);
     let content_conflict = target_facets.content != base_facets.content
         && source_facets.content != base_facets.content
         && target_facets.content != source_facets.content;
@@ -125,6 +146,7 @@ pub fn merge_id(
         source.as_ref(),
         content_from_source,
         position_from_source,
+        names,
     )))
 }
 
@@ -147,6 +169,7 @@ fn combine(
     source: Option<&Claim>,
     content_from_source: bool,
     position_from_source: bool,
+    names: SystemKindNames,
 ) -> Claim {
     let content = if content_from_source { source } else { target };
     let position = if position_from_source { source } else { target };
@@ -176,7 +199,7 @@ fn combine(
     .with_payload_state(donor.payload_state())
     .with_denied(donor.denied())
     .with_world_validity(donor.world_validity());
-    if donor.kind().as_str() == KIND_PLACE {
+    if names.is(donor.kind().as_str(), SystemKind::Place) {
         let payload = position.map(Claim::payload).unwrap_or_default();
         claim = claim.with_payload(payload.to_vec());
     } else {
@@ -194,10 +217,19 @@ fn max_revision(target: Option<&Claim>, source: Option<&Claim>) -> RevisionId {
 }
 
 pub fn merge_ids(rows: Vec<IdSides>, strategy: MergeStrategy) -> MergeResult {
+    merge_ids_named(rows, strategy, SystemKindNames::default())
+}
+
+/// [`merge_ids`] in a database whose system kinds are spelled `names`.
+pub fn merge_ids_named(
+    rows: Vec<IdSides>,
+    strategy: MergeStrategy,
+    names: SystemKindNames,
+) -> MergeResult {
     let mut applied = Vec::new();
     let mut conflicts = Vec::new();
     for row in rows {
-        match merge_id(row.id, row.base, row.target, row.source, strategy) {
+        match merge_id_named(row.id, row.base, row.target, row.source, strategy, names) {
             Ok(Some(claim)) => applied.push(claim),
             Ok(None) => {}
             Err(conflict) => conflicts.push(*conflict),

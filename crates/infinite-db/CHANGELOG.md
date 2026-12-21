@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+System kinds, kind definitions and unary claims (D-050-61), phase 1 of the
+claim format audit. Claim bytes do not change; a default database is
+unchanged on disk.
+
+- `idb:` is the reserved system namespace: `idb:place` is the place kind
+  in every database, and an unknown `idb:` kind is refused
+  (`ValidateError::ReservedKind`). `kind::SystemKind`, `SystemKindNames`.
+- `OpenOptions::system_kind_names`: `BareAndPrefixed` (default, as before)
+  or `PrefixedOnly`, where `place`, `chart` and the other bare names are
+  ordinary user kinds. Fixed at creation (`meta/system_kinds.bin`);
+  `StorageError::SystemKindNamesMismatch`. `Database::system_kind_names()`.
+- `_named` variants: `IndexRecipe::claim_named`, `resolve_frame_named`,
+  `judgments_by_subject_named`, `merge_ids_named`, `merge_id_named`,
+  `BranchOverlay::merge_sources_named`, `ChartIndex::from_claims_named`,
+  `JudgmentIndex::from_claims_named`, `chart::container_of_named`,
+  `IndexPlan::from_sorted_claims_named`.
+- `kind_definition::KindDefinitionClaim` and `Database::kind_definitions()`:
+  kinds that record their payload encoding, roles, owner and meaning.
+  `ValidateError::KindDefinitionMalformed`.
+- A generic claim may have one endpoint.
+
 The tag index and scope sets spill to sorted run files too (D-050-60).
 Past their share of `index_memory_bytes` (half of it, split across the
 shards), each shard writes its tag and scope entries to sorted runs and

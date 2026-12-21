@@ -26,7 +26,7 @@ use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::index::Indexes;
 use crate::intent::IntentOperationKind;
 use crate::io_thread::{IoStats, IoThreadConfig};
-use crate::kind::{KIND_ERROR, Kind};
+use crate::kind::{Kind, SystemKind, SystemKindNames};
 use crate::open::{self, OpenOptions};
 use crate::replication_gate::ReplicationGatePolicy;
 use crate::routing::Router;
@@ -230,7 +230,9 @@ impl Database {
         let floor = crate::index::read_floor(&recovered.root);
         let db = Self {
             root: recovered.root,
-            catalog: ScopeCatalog::new(),
+            catalog: ScopeCatalog::with_kind_names(
+                recovered.options.system_kind_names.unwrap_or_default(),
+            ),
             watermarks: recovered.watermarks,
             store: recovered.store,
             layout: Arc::new(arc_swap::ArcSwap::from_pointee(Layout {
@@ -240,7 +242,12 @@ impl Database {
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             block_cache,
             branches,
-            indexes: Indexes::new(partitions, recovered.options.reverse_index.clone(), spill),
+            indexes: Indexes::new(
+                partitions,
+                recovered.options.reverse_index.clone(),
+                spill,
+                recovered.options.system_kind_names.unwrap_or_default(),
+            ),
             io: recovered.options.io,
             fast_path: recovered.options.fast_path,
             stats: SessionWriteStats::default(),
@@ -714,6 +721,20 @@ impl Database {
 
     pub fn catalog(&self) -> &ScopeCatalog {
         &self.catalog
+    }
+
+    /// Which spellings are system kinds in this database (D-050-61).
+    pub fn system_kind_names(&self) -> SystemKindNames {
+        self.catalog.snapshot().kind_names
+    }
+
+    /// The live `idb:kind_definition` claims, by the kind each describes
+    /// (CF9). Two live definitions of one kind are both returned, newest
+    /// first.
+    pub fn kind_definitions(
+        &self,
+    ) -> BTreeMap<String, Vec<crate::kind_definition::KindDefinitionClaim>> {
+        crate::kind_definition::live_definitions(&self.export_claims(), self.system_kind_names())
     }
 
     pub fn io_config(&self) -> &IoThreadConfig {
@@ -1304,7 +1325,10 @@ impl Database {
             let mut recipes = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
             for group in claims.chunk_by(|a, b| a.id() == b.id()) {
                 let latest = group.last().expect("chunk is not empty");
-                if latest.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE {
+                if self
+                    .system_kind_names()
+                    .is(latest.kind().as_str(), SystemKind::IndexRecipe)
+                {
                     recipes.insert(latest.id(), latest.clone());
                 }
             }
@@ -1375,7 +1399,10 @@ impl Database {
         self.indexes.admit(claims);
         let mut recipes = claims
             .iter()
-            .filter(|claim| claim.kind().as_str() == crate::index_recipe::KIND_INDEX_RECIPE)
+            .filter(|claim| {
+                self.system_kind_names()
+                    .is(claim.kind().as_str(), SystemKind::IndexRecipe)
+            })
             .peekable();
         if recipes.peek().is_some() {
             let mut registry = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
@@ -1559,8 +1586,13 @@ impl Database {
         record: OperationErrorRecord,
     ) -> Result<NodeId, EngineError> {
         let id = NodeId::generate();
-        let claim = Claim::new(id, RevisionId::ZERO, ERROR_SCOPE, Kind::new(KIND_ERROR))
-            .with_payload(encode_error_record(&record));
+        let claim = Claim::new(
+            id,
+            RevisionId::ZERO,
+            ERROR_SCOPE,
+            self.system_kind_names().kind_for(SystemKind::Error),
+        )
+        .with_payload(encode_error_record(&record));
         self.append_claim(session, claim, IntentOperationKind::General)?;
         Ok(id)
     }
@@ -1570,8 +1602,13 @@ impl Database {
         session: &WriteSession,
         id: NodeId,
     ) -> Result<RevisionId, EngineError> {
-        let claim = Claim::new(id, RevisionId::ZERO, ERROR_SCOPE, Kind::new(KIND_ERROR))
-            .with_tombstone(true);
+        let claim = Claim::new(
+            id,
+            RevisionId::ZERO,
+            ERROR_SCOPE,
+            self.system_kind_names().kind_for(SystemKind::Error),
+        )
+        .with_tombstone(true);
         self.append_claim(session, claim, IntentOperationKind::General)
     }
 
@@ -1768,11 +1805,12 @@ impl Database {
     }
 
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
+        let names = self.system_kind_names();
         let layout = self.layout();
         let mut latest: BTreeMap<NodeId, Claim> = BTreeMap::new();
         for shard in &layout.shards {
             for claim in shard.snapshot() {
-                if claim.kind().as_str() != KIND_ERROR {
+                if !names.is(claim.kind().as_str(), SystemKind::Error) {
                     continue;
                 }
                 latest

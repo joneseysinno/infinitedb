@@ -27,7 +27,6 @@ use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
 use crate::io_thread::IoThreadConfig;
-use crate::kind::{KIND_ERROR, Kind};
 use crate::replication_gate::ReplicationGatePolicy;
 use crate::routing::{self, Router};
 use crate::session::SessionWatermarks;
@@ -102,6 +101,13 @@ pub struct OpenOptions {
     /// eighth of `memory_budget`, or keeps every row in memory when that is
     /// unset too. Not stored: runs are rebuilt at every open.
     pub index_memory_bytes: Option<u64>,
+    /// Which spellings are system kinds (D-050-61), fixed when the database
+    /// is created and recorded in `meta/system_kinds.bin`. `None` (the
+    /// default) takes what the database recorded, or
+    /// `SystemKindNames::BareAndPrefixed` for a new one. `Some` that
+    /// differs from the record fails with
+    /// `StorageError::SystemKindNamesMismatch`.
+    pub system_kind_names: Option<crate::kind::SystemKindNames>,
 }
 
 impl Default for OpenOptions {
@@ -118,6 +124,7 @@ impl Default for OpenOptions {
             block_cache_bytes: None,
             memory_budget: None,
             index_memory_bytes: None,
+            system_kind_names: None,
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
@@ -152,6 +159,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         }
     }
     crate::fsio::create_dir_all(root)?;
+    let creating = format::read_format(root)?.is_none();
     format::ensure_v6(root)?;
     crate::checkpoint::discard_tmp(root);
     crate::commit_log::discard_tmp(root);
@@ -164,6 +172,11 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     let shard_count = router.len();
     let mut options = options;
     options.shard_count = router.base();
+    options.system_kind_names = Some(format::settle_system_kind_names(
+        root,
+        options.system_kind_names,
+        creating,
+    )?);
     let window_cut = crate::durability::read_cut(root)?;
     let mut tails = Vec::with_capacity(shard_count);
     let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
@@ -245,7 +258,11 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
                         &mut tails,
                         &mut fresh,
                         &mut present,
-                        vec![interrupted_claim(session, &trailing)],
+                        vec![interrupted_claim(
+                            session,
+                            &trailing,
+                            options.system_kind_names.unwrap_or_default(),
+                        )],
                     );
                 }
                 recovered_sessions.push(session);
@@ -471,7 +488,11 @@ fn stage(
     }
 }
 
-fn interrupted_claim(session: SessionId, trailing: &[Claim]) -> Claim {
+fn interrupted_claim(
+    session: SessionId,
+    trailing: &[Claim],
+    names: crate::kind::SystemKindNames,
+) -> Claim {
     let first = trailing[0].revision();
     let last = trailing[trailing.len() - 1].revision();
     let record = OperationErrorRecord {
@@ -489,6 +510,11 @@ fn interrupted_claim(session: SessionId, trailing: &[Claim]) -> Claim {
             })
             .collect(),
     };
-    Claim::new(NodeId::generate(), last, ERROR_SCOPE, Kind::new(KIND_ERROR))
-        .with_payload(encode_error_record(&record))
+    Claim::new(
+        NodeId::generate(),
+        last,
+        ERROR_SCOPE,
+        names.kind_for(crate::kind::SystemKind::Error),
+    )
+    .with_payload(encode_error_record(&record))
 }

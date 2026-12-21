@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use infinite_db::catalog::ChartSpec;
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
-use infinite_db::kind::{KIND_CHART, Polarity};
+use infinite_db::kind::{Polarity, SystemKind, SystemKindNames};
 use infinite_db_vkey::codec;
 use infinite_db_vkey::scalar::intersects_box;
 use infinite_db_vkey::{BoxQuery, VectorKey};
@@ -30,9 +30,16 @@ pub struct ChartView {
 impl ChartView {
     /// Decode chart specs and place keys.
     pub fn from_claims(claims: &[Claim], profile: &Profile) -> Self {
+        Self::from_claims_named(claims, profile, SystemKindNames::default())
+    }
+
+    /// [`Self::from_claims`] for a database whose system kinds are spelled
+    /// `names` (`Database::system_kind_names`): only a system `chart` claim
+    /// is read as a chart spec.
+    pub fn from_claims_named(claims: &[Claim], profile: &Profile, names: SystemKindNames) -> Self {
         let mut charts = BTreeMap::new();
         for claim in latest(claims) {
-            if claim.kind().as_str() != KIND_CHART {
+            if !names.is(claim.kind().as_str(), SystemKind::Chart) {
                 continue;
             }
             let Some(container) = claim.endpoints().first().map(|end| end.node()) else {

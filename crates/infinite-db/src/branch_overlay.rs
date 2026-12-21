@@ -12,7 +12,7 @@ use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
 use crate::lock_audit::unwrap_lock;
-use crate::merge::{IdSides, MergeResult, MergeStrategy, merge_ids};
+use crate::merge::{IdSides, MergeResult, MergeStrategy, merge_ids_named};
 use crate::write::Database;
 
 const REGISTRY_MAGIC: &[u8; 8] = b"IDB_BRN1";
@@ -107,6 +107,25 @@ impl BranchStore {
         target: &BTreeMap<NodeId, Claim>,
         strategy: MergeStrategy,
     ) -> Result<MergeResult, BranchError> {
+        self.merge_sources_named(
+            branch,
+            base,
+            target,
+            strategy,
+            crate::kind::SystemKindNames::default(),
+        )
+    }
+
+    /// [`Self::merge_sources`] in a database whose system kinds are
+    /// spelled `names` (D-050-61).
+    pub fn merge_sources_named(
+        &self,
+        branch: BranchId,
+        base: &BTreeMap<NodeId, Claim>,
+        target: &BTreeMap<NodeId, Claim>,
+        strategy: MergeStrategy,
+        names: crate::kind::SystemKindNames,
+    ) -> Result<MergeResult, BranchError> {
         let state = unwrap_lock(&self.inner);
         if state.registry.get(branch).is_none() {
             return Err(BranchError::NotFound(branch));
@@ -128,7 +147,7 @@ impl BranchStore {
                 source: source.get(&id).cloned(),
             })
             .collect();
-        Ok(merge_ids(rows, strategy))
+        Ok(merge_ids_named(rows, strategy, names))
     }
 }
 
@@ -348,7 +367,7 @@ impl Database {
         }
         let result = self
             .branches
-            .merge_sources(branch, &base, &target, strategy)
+            .merge_sources_named(branch, &base, &target, strategy, self.system_kind_names())
             .map_err(|err| crate::engine_error::EngineError::Intent(err.to_string()))?;
         // Commit the merge through a real session (M7): each claim gets a
         // stamp the session's watermark allocated, is validated, goes

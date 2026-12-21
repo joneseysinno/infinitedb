@@ -106,6 +106,54 @@ fn shard_floor(root: &Path) -> io::Result<usize> {
 /// first open (D-050-29). A database from before the record existed is
 /// accepted when its shard files fit in `requested`, and the count is
 /// recorded from then on.
+const SYSTEM_KINDS_FILE: &str = "system_kinds.bin";
+
+/// The database's system kind spelling rule (D-050-61). A database without
+/// the record is `BareAndPrefixed`, as every database was before it; the
+/// record is written only when the rule differs, so such a database stays
+/// byte-identical.
+pub(crate) fn settle_system_kind_names(
+    root: &Path,
+    requested: Option<crate::kind::SystemKindNames>,
+    creating: bool,
+) -> Result<crate::kind::SystemKindNames, crate::storage_error::StorageError> {
+    use crate::kind::SystemKindNames;
+    use crate::storage_error::StorageError;
+    let path = root.join("meta").join(SYSTEM_KINDS_FILE);
+    let stored = if path.exists() {
+        let bytes = fs::read(&path)?;
+        let [byte] = bytes.as_slice() else {
+            return Err(StorageError::Corrupt(
+                "system_kinds.bin must be 1 byte".into(),
+            ));
+        };
+        Some(SystemKindNames::from_byte(*byte).ok_or_else(|| {
+            StorageError::Corrupt(format!("system_kinds.bin holds unknown rule {byte}"))
+        })?)
+    } else {
+        None
+    };
+    match (stored, requested) {
+        (Some(stored), Some(requested)) if stored != requested => {
+            Err(StorageError::SystemKindNamesMismatch { stored, requested })
+        }
+        (Some(stored), _) => Ok(stored),
+        (None, None) | (None, Some(SystemKindNames::BareAndPrefixed)) => {
+            Ok(SystemKindNames::BareAndPrefixed)
+        }
+        (None, Some(requested)) => {
+            if !creating {
+                return Err(StorageError::SystemKindNamesMismatch {
+                    stored: SystemKindNames::BareAndPrefixed,
+                    requested,
+                });
+            }
+            crate::fsio::write_atomic(&path, &[requested.to_byte()])?;
+            Ok(requested)
+        }
+    }
+}
+
 pub(crate) fn settle_shard_count(
     root: &Path,
     requested: usize,

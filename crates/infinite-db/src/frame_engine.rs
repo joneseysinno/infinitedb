@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use infinite_db_vkey::{contains, intersects_box};
 
 use crate::claim::Claim;
-use crate::frame::{KIND_FRAME, TestimonySource, record_admitted_by_source};
+use crate::frame::{TestimonySource, record_admitted_by_source};
 use crate::frame_codec::{decode_definition, encode_definition};
 use crate::frame_query::{FrameQuery, FrameVersionPin};
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::judgment::{JudgmentRecord, JudgmentVerdict};
 use crate::judgment_codec::decode_record;
-use crate::kind::KIND_JUDGMENT;
+use crate::kind::{SystemKind, SystemKindNames};
 use crate::provenance::FrameId;
 use crate::sealed_cut::SealedCut;
 use crate::staleness::{ConsultedFrame, StalenessDiagnosis, diagnose_assertion};
@@ -55,12 +55,21 @@ impl Database {
             version_vector: Some(cut.version_pin()),
             options: crate::frame_query::FrameQueryOptions::default(),
         };
-        Ok(resolve_frame(&self.export_claims(), &definition, &query))
+        Ok(resolve_frame_named(
+            &self.export_claims(),
+            &definition,
+            &query,
+            self.system_kind_names(),
+        ))
     }
 
     pub fn frame_definition(&self, id: FrameId) -> Option<FrameDefinition> {
         self.export_claims().into_iter().find_map(|claim| {
-            if claim.kind().as_str() != KIND_FRAME || claim.tombstone() {
+            if !self
+                .system_kind_names()
+                .is(claim.kind().as_str(), SystemKind::Frame)
+                || claim.tombstone()
+            {
                 return None;
             }
             decode_definition(claim.payload())
@@ -81,7 +90,7 @@ impl Database {
                 .assertion_scope
                 .first_space()
                 .unwrap_or(SpaceId(0)),
-            crate::kind::Kind::new(KIND_FRAME),
+            self.system_kind_names().kind_for(SystemKind::Frame),
         )
         .with_payload(encode_definition(&definition));
         self.assert_claim(session, claim)
@@ -104,12 +113,23 @@ pub fn resolve_frame(
     definition: &FrameDefinition,
     query: &FrameQuery,
 ) -> Vec<ResolvedClaim> {
+    resolve_frame_named(claims, definition, query, SystemKindNames::default())
+}
+
+/// [`resolve_frame`] in a database whose system kinds are spelled `names`
+/// (D-050-61).
+pub fn resolve_frame_named(
+    claims: &[Claim],
+    definition: &FrameDefinition,
+    query: &FrameQuery,
+    names: SystemKindNames,
+) -> Vec<ResolvedClaim> {
     let sources =
         crate::frame::merge_admission_specs(&definition.assertion_scope, query.testimony_space);
     let pin = query.version_vector.clone().unwrap_or_default();
     let mut resolved = Vec::new();
     for source in sources {
-        for claim in visible_latest(claims, &source, query.as_of, &pin) {
+        for claim in visible_latest(claims, &source, query.as_of, &pin, names) {
             if !in_region(&claim, query) {
                 continue;
             }
@@ -122,7 +142,7 @@ pub fn resolve_frame(
             });
         }
     }
-    let judgments = judgments_by_subject(claims);
+    let judgments = judgments_by_subject_named(claims, names);
     let consulted = ConsultedFrame {
         frame_id: definition.id,
         as_of: query.as_of.unwrap_or(RevisionId::ZERO),
@@ -162,12 +182,15 @@ fn visible_latest(
     source: &TestimonySource,
     as_of: Option<RevisionId>,
     pin: &FrameVersionPin,
+    names: SystemKindNames,
 ) -> Vec<Claim> {
     let mut latest: BTreeMap<NodeId, Claim> = BTreeMap::new();
     for claim in claims {
         if claim.scope() != source.space
-            || claim.kind().as_str() == KIND_FRAME
-            || claim.kind().as_str() == KIND_JUDGMENT
+            || matches!(
+                names.of(claim.kind().as_str()),
+                Some(SystemKind::Frame | SystemKind::Judgment)
+            )
         {
             continue;
         }
@@ -202,9 +225,18 @@ fn under_ceiling(claim: &Claim, as_of: Option<RevisionId>, pin: &FrameVersionPin
 pub fn judgments_by_subject(
     claims: &[Claim],
 ) -> HashMap<crate::judgment::SubjectPin, Vec<JudgmentRecord>> {
+    judgments_by_subject_named(claims, SystemKindNames::default())
+}
+
+/// [`judgments_by_subject`] in a database whose system kinds are spelled
+/// `names` (D-050-61).
+pub fn judgments_by_subject_named(
+    claims: &[Claim],
+    names: SystemKindNames,
+) -> HashMap<crate::judgment::SubjectPin, Vec<JudgmentRecord>> {
     let mut out: HashMap<crate::judgment::SubjectPin, Vec<JudgmentRecord>> = HashMap::new();
     for claim in claims {
-        if claim.kind().as_str() != KIND_JUDGMENT || claim.tombstone() {
+        if !names.is(claim.kind().as_str(), SystemKind::Judgment) || claim.tombstone() {
             continue;
         }
         let Some(subject) = claim.endpoints().first() else {
@@ -430,7 +462,7 @@ mod tests {
             NodeId::from_raw(50),
             RevisionId::legacy(2),
             SpaceId(1),
-            Kind::new(KIND_JUDGMENT),
+            Kind::new(crate::kind::KIND_JUDGMENT),
         )
         .with_endpoints(vec![Endpoint::new(Role::new("subject"), subject.id())])
         .with_payload(encode_record(&record));
@@ -464,7 +496,7 @@ mod tests {
             NodeId::from_raw(51),
             RevisionId::legacy(2),
             SpaceId(1),
-            Kind::new(KIND_JUDGMENT),
+            Kind::new(crate::kind::KIND_JUDGMENT),
         )
         .with_endpoints(vec![Endpoint::new(Role::new("subject"), subject.id())])
         .with_payload(encode_record(&conflict));

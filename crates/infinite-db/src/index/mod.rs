@@ -57,6 +57,7 @@ use crate::feed::{FeedError, FeedStream};
 use crate::ids::{NodeId, RevisionId};
 use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
+use crate::kind::{SystemKind, SystemKindNames};
 use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
@@ -75,6 +76,8 @@ struct IndexState {
     charts: Arc<Select<NodeId>>,
     judgment: judgment::JudgmentIndex,
     feed: feed::FeedIndex,
+    /// Which spellings are system kinds in this database (D-050-61).
+    names: SystemKindNames,
 }
 
 impl Default for IndexState {
@@ -85,14 +88,15 @@ impl Default for IndexState {
             charts: Arc::new(Select::All),
             judgment: judgment::JudgmentIndex::default(),
             feed: feed::FeedIndex::default(),
+            names: SystemKindNames::default(),
         }
     }
 }
 
 /// Keep `claim` in the chart under `charts`: a place claim of a declared
 /// container, or any claim the chart ignores anyway.
-fn charted(claim: &Claim, charts: &Select<NodeId>) -> bool {
-    chart::container_of(claim).is_none_or(|container| charts.contains(&container))
+fn charted(claim: &Claim, charts: &Select<NodeId>, names: SystemKindNames) -> bool {
+    chart::container_of_named(claim, names).is_none_or(|container| charts.contains(&container))
 }
 
 /// What the derivation workers build under (D-050-56, D-050-57).
@@ -124,13 +128,23 @@ impl RebuildSource {
 }
 
 impl IndexState {
-    fn global_from(claims: &[Claim], charts: Arc<Select<NodeId>>) -> Self {
+    /// An empty state for a database whose system kinds are spelled `names`.
+    fn empty(names: SystemKindNames) -> Self {
+        Self {
+            chart: chart::ChartIndex::from_claims_named(&[], names),
+            judgment: judgment::JudgmentIndex::from_claims_named(&[], names),
+            names,
+            ..Self::default()
+        }
+    }
+
+    fn global_from(claims: &[Claim], charts: Arc<Select<NodeId>>, names: SystemKindNames) -> Self {
         let charted_claims: Vec<Claim> = if matches!(*charts, Select::All) {
             Vec::new()
         } else {
             claims
                 .iter()
-                .filter(|claim| charted(claim, &charts))
+                .filter(|claim| charted(claim, &charts, names))
                 .cloned()
                 .collect()
         };
@@ -141,10 +155,11 @@ impl IndexState {
         };
         Self {
             incidence: incidence::IncidenceIndex::default(),
-            chart: chart::ChartIndex::from_claims(chart_input),
+            chart: chart::ChartIndex::from_claims_named(chart_input, names),
             charts,
-            judgment: judgment::JudgmentIndex::from_claims(claims),
+            judgment: judgment::JudgmentIndex::from_claims_named(claims, names),
             feed: feed::FeedIndex::from_claims(claims),
+            names,
         }
     }
 
@@ -162,7 +177,7 @@ impl IndexState {
 
     fn admit_global(&mut self, claims: &[Claim]) {
         for claim in claims {
-            if charted(claim, &self.charts) {
+            if charted(claim, &self.charts, self.names) {
                 self.chart.admit_one(claim);
             }
             self.feed.admit_one(claim);
@@ -296,6 +311,8 @@ struct Inner {
     /// Where partitions spill incidence rows to sorted runs, if they do
     /// (D-050-58).
     spill: Option<Arc<runs::Spill>>,
+    /// Which spellings are system kinds in this database (D-050-61).
+    names: SystemKindNames,
 }
 
 /// One batch number and, for each partition, the last batch sent to it.
@@ -486,7 +503,12 @@ impl IndexProgress {
 impl Indexes {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        Self::new(DEFAULT_PARTITIONS, ReverseIndex::All, None)
+        Self::new(
+            DEFAULT_PARTITIONS,
+            ReverseIndex::All,
+            None,
+            SystemKindNames::default(),
+        )
     }
 
     /// A global worker and `partitions` incidence partitions, clamped to
@@ -497,6 +519,7 @@ impl Indexes {
         partitions: usize,
         policy: ReverseIndex,
         spill: Option<Arc<runs::Spill>>,
+        names: SystemKindNames,
     ) -> Self {
         let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
         let (global_tx, global_rx) = mpsc::sync_channel(QUEUE);
@@ -514,6 +537,7 @@ impl Indexes {
             dispatched: IndexProgress::new(),
             policy: ArcSwap::from_pointee(policy.clone()),
             spill,
+            names,
         });
         let mut joins = Vec::new();
         for (index, rx) in part_rx.into_iter().enumerate() {
@@ -661,7 +685,7 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
     let mut policy = inner.policy.load_full();
     let mut charts: Arc<Select<NodeId>> = Arc::new(Select::All);
     let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
-    let mut working = IndexState::default();
+    let mut working = IndexState::empty(inner.names);
     let mut seq = 0u64;
     // Claim id -> partitions holding rows of any revision of it. A new
     // revision goes there too, so rows it replaces stop being live.
@@ -754,8 +778,9 @@ fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
                 inner.dispatched.note_applied(seq);
                 let floor = working.feed.floor_vector();
                 let build_charts = Arc::clone(&charts);
+                let names = inner.names;
                 working = while_queueing(
-                    move || IndexState::global_from(&claims, build_charts),
+                    move || IndexState::global_from(&claims, build_charts, names),
                     &rx,
                     &mut pending,
                 );
@@ -965,20 +990,21 @@ impl Database {
             for (id, history) in view.revisions.iter() {
                 if history
                     .iter()
-                    .any(|meta| meta.kind.as_str() == crate::kind::KIND_PLACE)
+                    .any(|meta| state.names.is(meta.kind.as_str(), SystemKind::Place))
                 {
                     places.extend(
                         crate::shard_view::claims_for(&view, *id)
                             .into_iter()
                             .filter(|claim| {
-                                container
-                                    .is_none_or(|wanted| chart::container_of(claim) == Some(wanted))
+                                container.is_none_or(|wanted| {
+                                    chart::container_of_named(claim, state.names) == Some(wanted)
+                                })
                             }),
                     );
                 }
             }
         }
-        std::borrow::Cow::Owned(chart::ChartIndex::from_claims(&places))
+        std::borrow::Cow::Owned(chart::ChartIndex::from_claims_named(&places, state.names))
     }
 
     pub fn chart_cell(&self, container: NodeId, cell: &VectorKey) -> Vec<NodeId> {
