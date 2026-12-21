@@ -16,6 +16,9 @@ pub struct Endpoint {
     node: NodeId,
     polarity: Polarity,
     tags: TagSet,
+    /// The revision of `node` this endpoint means, when it means one
+    /// version and not whatever the node says now (CF10). Codec v3.
+    pin: Option<RevisionId>,
 }
 
 impl Endpoint {
@@ -25,7 +28,19 @@ impl Endpoint {
             node,
             polarity: Polarity::Neutral,
             tags: TagSet::new(),
+            pin: None,
         }
+    }
+
+    /// Point at one revision of the node: "approval of drawing rev 7", not
+    /// whatever the drawing says now.
+    pub fn with_pin(mut self, pin: Option<RevisionId>) -> Self {
+        self.pin = pin;
+        self
+    }
+
+    pub fn pin(&self) -> Option<RevisionId> {
+        self.pin
     }
 
     pub fn with_polarity(mut self, polarity: Polarity) -> Self {
@@ -112,6 +127,130 @@ pub struct WorldValidity {
     pub to_ms: Option<u64>,
 }
 
+/// How exactly a world instant is known (CF8). `Year` says "sometime in
+/// that year": the milliseconds name the start of the span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
+pub enum TimePrecision {
+    #[default]
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Month,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+impl TimePrecision {
+    pub fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        use TimePrecision::*;
+        [
+            Millisecond,
+            Second,
+            Minute,
+            Hour,
+            Day,
+            Month,
+            Year,
+            Decade,
+            Century,
+            Millennium,
+        ]
+        .get(usize::from(byte))
+        .copied()
+    }
+}
+
+/// A moment in the world: signed Unix milliseconds (about 292 million
+/// years either side of 1970) and how exactly it is known (CF8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldInstant {
+    pub ms: i64,
+    pub precision: TimePrecision,
+}
+
+impl WorldInstant {
+    pub fn exact(ms: i64) -> Self {
+        Self {
+            ms,
+            precision: TimePrecision::Millisecond,
+        }
+    }
+}
+
+/// When a claim holds in the world, in the general form: before 1970 and
+/// at any precision (CF8). A span that [`WorldValidity`] can say exactly
+/// is stored as one, so each claim has one spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldTime {
+    pub from: Option<WorldInstant>,
+    pub to: Option<WorldInstant>,
+}
+
+impl WorldTime {
+    /// The same span as a [`WorldValidity`], if every bound is exact and
+    /// not before 1970.
+    pub fn as_validity(&self) -> Option<WorldValidity> {
+        fn exact(instant: Option<WorldInstant>) -> Option<Option<u64>> {
+            match instant {
+                None => Some(None),
+                Some(instant) if instant.precision == TimePrecision::Millisecond => {
+                    u64::try_from(instant.ms).ok().map(Some)
+                }
+                Some(_) => None,
+            }
+        }
+        Some(WorldValidity {
+            from_ms: exact(self.from)?,
+            to_ms: exact(self.to)?,
+        })
+    }
+}
+
+impl WorldValidity {
+    /// The general form, if every bound fits a signed millisecond.
+    pub fn as_world_time(&self) -> Option<WorldTime> {
+        fn instant(ms: Option<u64>) -> Option<Option<WorldInstant>> {
+            match ms {
+                None => Some(None),
+                Some(ms) => i64::try_from(ms)
+                    .ok()
+                    .map(|ms| Some(WorldInstant::exact(ms))),
+            }
+        }
+        Some(WorldTime {
+            from: instant(self.from_ms)?,
+            to: instant(self.to_ms)?,
+        })
+    }
+}
+
+/// A signature over [`crate::claim_codec::signing_bytes`] (CF11). Storage
+/// keeps it and never checks it: `scheme` names the algorithm
+/// (`"ed25519"`), `key` the signer's public key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClaimSignature {
+    pub scheme: String,
+    pub key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// Where an imported claim was first written (CF2): the writing
+/// database's origin id and the stamp it had there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClaimOrigin {
+    pub origin: u128,
+    pub stamp: RevisionId,
+}
+
 /// A stored assertion. Construct it, encode it, or build a new revision.
 /// There is no method that writes back into an existing value through `&mut self`
 /// except the crate-private builder used by the codec.
@@ -155,6 +294,13 @@ struct AbsenceFields {
     payload_state: PayloadState,
     denied: bool,
     world: Option<WorldValidity>,
+    /// Set only when `world` cannot say it (codec v3).
+    world_time: Option<WorldTime>,
+    signatures: Vec<ClaimSignature>,
+    origin: Option<ClaimOrigin>,
+    /// Non-critical extensions this build does not know, kept byte for
+    /// byte so the claim relays unchanged (CF3).
+    unknown: Vec<(u64, Arc<[u8]>)>,
 }
 
 impl AbsenceFields {
@@ -267,7 +413,47 @@ impl Claim {
     }
 
     pub fn with_world_validity(self, world: Option<WorldValidity>) -> Self {
-        self.edit_absence(|fields| fields.world = world)
+        self.edit_absence(|fields| {
+            fields.world = world;
+            fields.world_time = None;
+        })
+    }
+
+    /// World time in the general form (CF8). A span that a
+    /// [`WorldValidity`] can say exactly is stored as one.
+    pub fn with_world_time(self, world: Option<WorldTime>) -> Self {
+        self.edit_absence(|fields| match world {
+            None => {
+                fields.world = None;
+                fields.world_time = None;
+            }
+            Some(time) => match time.as_validity() {
+                Some(validity) => {
+                    fields.world = Some(validity);
+                    fields.world_time = None;
+                }
+                None => {
+                    fields.world = None;
+                    fields.world_time = Some(time);
+                }
+            },
+        })
+    }
+
+    /// Replace the signatures (CF11).
+    pub fn with_signatures(self, signatures: Vec<ClaimSignature>) -> Self {
+        self.edit_absence(|fields| fields.signatures = signatures)
+    }
+
+    /// Record where an imported claim was first written (CF2).
+    pub fn with_origin(self, origin: Option<ClaimOrigin>) -> Self {
+        self.edit_absence(|fields| fields.origin = origin)
+    }
+
+    /// Keep a non-critical extension this build does not know. Only the
+    /// codec calls this.
+    pub(crate) fn with_unknown_extensions(self, unknown: Vec<(u64, Arc<[u8]>)>) -> Self {
+        self.edit_absence(|fields| fields.unknown = unknown)
     }
 
     /// A new revision of the same id. The receiver is not changed.
@@ -346,16 +532,103 @@ impl Claim {
     pub fn denied(&self) -> bool {
         self.fields().is_some_and(|fields| fields.denied)
     }
+    /// World time as Unix milliseconds from 1970. `None` also when the
+    /// claim's world time needs the general form; see [`Self::world_time`].
     pub fn world_validity(&self) -> Option<WorldValidity> {
         self.fields().and_then(|fields| fields.world)
+    }
+    /// World time in the general form, whichever way it was written.
+    pub fn world_time(&self) -> Option<WorldTime> {
+        let fields = self.fields()?;
+        fields
+            .world_time
+            .or_else(|| fields.world.and_then(|world| world.as_world_time()))
+    }
+    pub fn signatures(&self) -> &[ClaimSignature] {
+        self.fields().map_or(&[], |fields| &fields.signatures)
+    }
+    pub fn origin(&self) -> Option<ClaimOrigin> {
+        self.fields().and_then(|fields| fields.origin)
+    }
+    /// Non-critical extensions this build does not know, by type.
+    pub fn unknown_extensions(&self) -> &[(u64, Arc<[u8]>)] {
+        self.fields().map_or(&[], |fields| &fields.unknown)
     }
     /// When the claim stopped holding in the world, if it has ended.
     pub fn ended_at_ms(&self) -> Option<u64> {
         self.world_validity().and_then(|world| world.to_ms)
     }
-    /// True when the codec must write the extended (version 2) form.
+    /// True when the codec must write at least the extended (version 2)
+    /// form.
     pub fn has_absence_extension(&self) -> bool {
         self.0.absence.is_some()
+    }
+
+    /// True when only codec version 3 can hold this claim: general world
+    /// time, endpoint pins, signatures, an origin, or an extension this
+    /// build does not know (D-050-62).
+    pub fn needs_v3(&self) -> bool {
+        self.endpoints()
+            .iter()
+            .any(|endpoint| endpoint.pin.is_some())
+            || self.fields().is_some_and(|fields| {
+                fields.world_time.is_some()
+                    || !fields.signatures.is_empty()
+                    || fields.origin.is_some()
+                    || !fields.unknown.is_empty()
+            })
+    }
+
+    /// Every revision this claim holds, run through `map`: its own (and
+    /// the session that goes with it), `valid_to`, provenance, the
+    /// headstone, the exhumation and endpoint pins. The origin is left as
+    /// it is. Replication re-stamps an imported claim with it (CF2).
+    pub(crate) fn map_revisions<E>(
+        mut self,
+        mut map: impl FnMut(RevisionId) -> Result<RevisionId, E>,
+    ) -> Result<Self, E> {
+        let revision = map(self.0.revision)?;
+        let valid_to = self.0.valid_to.map(&mut map).transpose()?;
+        let mut provenance = self.0.provenance.clone();
+        if let Some(authoring) = &mut provenance.authoring {
+            authoring.as_of = map(authoring.as_of)?;
+        }
+        if let Some(computation) = &mut provenance.computation {
+            for pin in &mut computation.inputs {
+                pin.revision = map(pin.revision)?;
+            }
+        }
+        let mut endpoints = self.0.endpoints.to_vec();
+        for endpoint in &mut endpoints {
+            endpoint.pin = endpoint.pin.map(&mut map).transpose()?;
+        }
+        let headstone = match self.headstone().cloned() {
+            Some(mut headstone) => {
+                headstone.buries = headstone.buries.map(&mut map).transpose()?;
+                Some(headstone)
+            }
+            None => None,
+        };
+        let exhumation = match self.exhumation().cloned() {
+            Some(mut exhumation) => {
+                exhumation.restores = map(exhumation.restores)?;
+                Some(exhumation)
+            }
+            None => None,
+        };
+        {
+            let body = self.body();
+            body.revision = revision;
+            if !revision.is_global_legacy() {
+                body.session = SessionId(revision.session());
+            }
+            body.valid_to = valid_to;
+            body.provenance = provenance;
+        }
+        Ok(self
+            .with_endpoints(endpoints)
+            .with_headstone(headstone)
+            .with_exhumation(exhumation))
     }
 
     /// What residence keys on. Tag *values* are not part of it (INV-TAG-OPAQUE).

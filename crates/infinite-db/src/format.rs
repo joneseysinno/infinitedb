@@ -11,6 +11,10 @@ pub const FORMAT_VERSION_V4: u32 = 4;
 pub const FORMAT_VERSION_V5: u32 = 5;
 pub const FORMAT_VERSION_V6: u32 = 6;
 pub const FORMAT_VERSION_V7: u32 = 7;
+/// Format 7 plus claims in codec version 3 (D-050-62). Written before the
+/// first such claim reaches the WAL or a shard, so an older build refuses
+/// the database instead of quarantining blocks it cannot read.
+pub const FORMAT_VERSION_V8: u32 = 8;
 
 const FILE_NAME: &str = "format_version.bin";
 
@@ -39,7 +43,7 @@ pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
 pub fn ensure_v6(root: &Path) -> io::Result<()> {
     if matches!(
         read_format(root)?,
-        Some(FORMAT_VERSION_V6 | FORMAT_VERSION_V7)
+        Some(FORMAT_VERSION_V6 | FORMAT_VERSION_V7 | FORMAT_VERSION_V8)
     ) {
         return Ok(());
     }
@@ -49,10 +53,18 @@ pub fn ensure_v6(root: &Path) -> io::Result<()> {
 /// Write format 7, before the first split commits, so a 6 build refuses a
 /// database whose ids no longer route by `hash % shard_count`.
 pub fn ensure_v7(root: &Path) -> io::Result<()> {
-    if read_format(root)? == Some(FORMAT_VERSION_V7) {
+    if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V7) {
         return Ok(());
     }
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V7.to_le_bytes())
+}
+
+/// Write format 8 before the first codec version 3 claim is stored.
+pub fn ensure_v8(root: &Path) -> io::Result<()> {
+    if read_format(root)? == Some(FORMAT_VERSION_V8) {
+        return Ok(());
+    }
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V8.to_le_bytes())
 }
 
 const SHARD_COUNT_FILE: &str = "shard_count.bin";

@@ -22,7 +22,7 @@ use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
 use crate::error_record_codec::encode_error_record;
-use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V7};
+use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V7, FORMAT_VERSION_V8};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
@@ -149,10 +149,13 @@ pub(crate) struct Recovered {
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
     if root.exists() {
         if let Some(found) = format::read_format(root)? {
-            if found != FORMAT_VERSION_V6 && found != FORMAT_VERSION_V7 {
+            if !matches!(
+                found,
+                FORMAT_VERSION_V6 | FORMAT_VERSION_V7 | FORMAT_VERSION_V8
+            ) {
                 return Err(StorageError::UnsupportedFormat {
                     found,
-                    supported: FORMAT_VERSION_V7,
+                    supported: FORMAT_VERSION_V8,
                 }
                 .into());
             }

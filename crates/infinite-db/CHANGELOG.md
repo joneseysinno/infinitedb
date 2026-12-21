@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+Claim codec version 3 (D-050-62), phases 2 to 4 of the claim format audit.
+Claims without the new facets encode as before; a database moves to format
+8 only when it first stores a version 3 claim, and older builds then refuse
+to open it.
+
+- Version 3 extensions with a critical bit: `ClaimCodecError::TooNew`,
+  `BadExtension`; unknown optional extensions round trip
+  (`Claim::unknown_extensions`). `claim_codec::extension`.
+- `claim_codec::claim_digest` (blake3 of the canonical bytes) and
+  `signing_bytes`.
+- `WorldTime`, `WorldInstant`, `TimePrecision`: world time before 1970 and
+  at any precision. `Claim::with_world_time`, `world_time`;
+  `ValidateError::InvalidWorldTime`.
+- `Endpoint::with_pin`, `pin`: point at one revision of a node.
+- `ClaimSignature`, `Claim::with_signatures`, `signatures`.
+- Replication: `replica::{ReplicaId, Writer, ImportBatch}`,
+  `Database::replica_id`, `export_batch`, `import_batch`, `origin_form`,
+  `writer_of`; `ClaimOrigin`, `Claim::origin`; `EngineError::UnknownWriter`.
+  Imports are re-stamped into local sessions per true writer.
+- `format::FORMAT_VERSION_V8`; `UnsupportedFormat` now reports 8 as
+  supported.
+
 System kinds, kind definitions and unary claims (D-050-61), phase 1 of the
 claim format audit. Claim bytes do not change; a default database is
 unchanged on disk.
