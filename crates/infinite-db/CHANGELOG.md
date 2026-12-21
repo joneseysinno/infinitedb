@@ -23,6 +23,16 @@ unchanged on disk.
   `ValidateError::KindDefinitionMalformed`.
 - A generic claim may have one endpoint.
 
+The tag index and scope sets spill to sorted run files too (D-050-60).
+Past their share of `index_memory_bytes` (half of it, split across the
+shards), each shard writes its tag and scope entries to sorted runs and
+checks each run entry against the id's latest revision on read, so the
+answers stay the same. On HITOS a 128 MiB index budget took peak RSS from
+3.80 to 2.27 GiB.
+
+- `IndexRuns` gains `key_runs` and `key_entries`.
+- `ShardView::live_in`, `ids_in` and the new `tag_ids` return owned `Vec<NodeId>`.
+
 Claim format guards (D-050-59), phase 0 of the claim format audit. The
 bytes the encoder writes do not change.
 
@@ -42,7 +52,7 @@ bytes the encoder writes do not change.
 
 Incidence rows past a memory budget go to sorted run files (D-050-58).
 `OpenOptions::index_memory_bytes` (default: an eighth of `memory_budget`,
-or all in memory) caps the rows each index partition holds; older rows
+or all in memory; half of it goes to incidence) caps the rows each index partition holds; older rows
 are written to immutable sorted runs under `index_runs/` and merged in
 tiers. Reads return the same answers. Runs are scratch, rebuilt at every
 open. On HITOS a 64 MiB budget took peak RSS from 3.78 to 2.93 GiB.

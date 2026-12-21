@@ -414,13 +414,24 @@ impl IndexHandle {
 /// 430 bytes a row (D-050-58).
 const ROW_MEMORY: u64 = 400;
 
-/// The spill target for a database at `root`, given the bytes its
-/// incidence rows may hold (D-050-58). `None` keeps every row in memory.
+/// Memory one tag or scope set entry costs in a shard view's maps: the id
+/// in an imbl set and its share of the map nodes. Measured on HITOS: 0.66
+/// GiB for about 4.4M entries (D-050-60).
+const ENTRY_MEMORY: u64 = 160;
+
+/// Where incidence rows and tag and scope entries spill, if they do.
+pub(crate) type Spills = (Option<Arc<runs::Spill>>, Option<Arc<runs::KeySpill>>);
+
+/// The spill targets for a database at `root`, given the bytes its index
+/// rows may hold: half for incidence rows across `partitions` (D-050-58),
+/// half for the tag index and scope sets across `shards` (D-050-60).
+/// `None` keeps everything in memory.
 pub(crate) fn spill_for(
     root: &std::path::Path,
     bytes: Option<u64>,
     partitions: usize,
-) -> io::Result<Option<Arc<runs::Spill>>> {
+    shards: usize,
+) -> io::Result<Spills> {
     let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS) as u64;
     let Some(bytes) = bytes else {
         // Clear runs a spilling open left behind.
@@ -428,13 +439,19 @@ pub(crate) fn spill_for(
         if left.exists() {
             let _ = std::fs::remove_dir_all(left);
         }
-        return Ok(None);
+        return Ok((None, None));
     };
-    let rows = (bytes / ROW_MEMORY / partitions) as usize;
-    Ok(Some(Arc::new(runs::Spill::create(root, rows)?)))
+    let rows = (bytes / 2 / ROW_MEMORY / partitions) as usize;
+    let spill = Arc::new(runs::Spill::create(root, rows)?);
+    let entries = (bytes / 2 / ENTRY_MEMORY / shards.max(1) as u64) as usize;
+    let keys = Arc::new(runs::KeySpill {
+        spill: Arc::clone(&spill),
+        entries: entries.max(runs::FENCE),
+    });
+    Ok((Some(spill), Some(keys)))
 }
 
-/// Incidence rows held in sorted run files on disk (D-050-58).
+/// Index rows held in sorted run files on disk (D-050-58, D-050-60).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexRuns {
     /// Run files, across every partition.
@@ -443,6 +460,10 @@ pub struct IndexRuns {
     pub rows: u64,
     /// Spills that failed to write; their rows stayed in memory.
     pub failed_spills: u64,
+    /// Tag index and scope set run files, across every shard (D-050-60).
+    pub key_runs: usize,
+    /// Entries in them.
+    pub key_entries: u64,
 }
 
 /// The derived indexes (D-050-46).
@@ -901,7 +922,13 @@ impl Database {
     /// Incidence rows spilled to sorted run files, and spills that failed
     /// (D-050-58). All zero when every row is held in memory.
     pub fn index_runs(&self) -> IndexRuns {
-        self.indexes.run_stats()
+        let mut out = self.indexes.run_stats();
+        for view in self.shard_views() {
+            let (runs, entries) = view.key_run_stats();
+            out.key_runs += runs;
+            out.key_entries += entries;
+        }
+        out
     }
 
     /// Whether claims of `kind` get reverse-indexed rows (D-050-46).
