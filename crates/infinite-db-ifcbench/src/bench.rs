@@ -220,10 +220,10 @@ pub fn run_cut(model: &Model, cut: &Cut, opts: &Options) -> Result<CutResult, St
         .map_err(|e| format!("wait_indexes: {e:?}"))?;
     let index_catch_up = t.elapsed();
     let runs = db.inner().index_runs();
-    if runs.runs > 0 || runs.failed_spills > 0 {
+    if runs.runs > 0 || runs.failed_spills > 0 || runs.key_runs > 0 {
         println!(
-            "  incidence runs: {} files, {} rows on disk, {} failed spills",
-            runs.runs, runs.rows, runs.failed_spills
+            "  index runs: incidence {} files, {} rows; tags and scopes {} files, {} entries; {} failed spills",
+            runs.runs, runs.rows, runs.key_runs, runs.key_entries, runs.failed_spills
         );
     }
     let (rss_after, peak_rss) = rss();

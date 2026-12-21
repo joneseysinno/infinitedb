@@ -62,8 +62,12 @@ impl Spill {
     }
 
     fn next_path(&self) -> PathBuf {
+        self.next_named("run")
+    }
+
+    fn next_named(&self, prefix: &str) -> PathBuf {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        self.dir.join(format!("run-{n:08}.idx"))
+        self.dir.join(format!("{prefix}-{n:08}.idx"))
     }
 }
 
@@ -452,4 +456,294 @@ impl Runs {
         self.runs = Arc::new(runs);
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Key runs: the shard views' tag index and scope sets (D-050-60).
+// ---------------------------------------------------------------------------
+
+/// Bytes of an entry's key: a family byte, then the scope, tag and value,
+/// big-endian so byte order is numeric order.
+pub(crate) const KEY_BYTES: usize = 24;
+/// Bytes of one entry: the key, then the id.
+const ENTRY_BYTES: usize = KEY_BYTES + 16;
+
+/// A key run entry's key.
+pub(crate) type EntryKey = [u8; KEY_BYTES];
+
+const FAMILY_TAG: u8 = 0;
+const FAMILY_LIVE: u8 = 1;
+const FAMILY_EVER: u8 = 2;
+
+fn key_with(family: u8, scope: SpaceId, tag: u32, value: u64) -> EntryKey {
+    let mut key = [0u8; KEY_BYTES];
+    key[0] = family;
+    key[1..9].copy_from_slice(&scope.0.to_be_bytes());
+    key[9..13].copy_from_slice(&tag.to_be_bytes());
+    key[13..21].copy_from_slice(&value.to_be_bytes());
+    key
+}
+
+/// The key of a tag index entry: ids live in `scope` with `tag` = `value`.
+pub(crate) fn tag_key(scope: SpaceId, tag: crate::tags::TagId, value: u64) -> EntryKey {
+    key_with(FAMILY_TAG, scope, tag.0, value)
+}
+
+/// The key of a live scope set entry.
+pub(crate) fn live_key(scope: SpaceId) -> EntryKey {
+    key_with(FAMILY_LIVE, scope, 0, 0)
+}
+
+/// The key of an ever-written scope set entry.
+pub(crate) fn ever_key(scope: SpaceId) -> EntryKey {
+    key_with(FAMILY_EVER, scope, 0, 0)
+}
+
+/// What an entry's key says about its id, for checking it against the
+/// id's latest revision.
+pub(crate) enum KeyMeaning {
+    /// Live in `scope` with `tag` = `value`.
+    Tag(SpaceId, crate::tags::TagId, u64),
+    /// Live in `scope`.
+    Live(SpaceId),
+    /// Ever written in its scope: never goes stale.
+    Ever,
+}
+
+pub(crate) fn meaning(key: &EntryKey) -> KeyMeaning {
+    let scope = SpaceId(u64::from_be_bytes(key[1..9].try_into().expect("key width")));
+    match key[0] {
+        FAMILY_TAG => KeyMeaning::Tag(
+            scope,
+            crate::tags::TagId(u32::from_be_bytes(
+                key[9..13].try_into().expect("key width"),
+            )),
+            u64::from_be_bytes(key[13..21].try_into().expect("key width")),
+        ),
+        FAMILY_LIVE => KeyMeaning::Live(scope),
+        _ => KeyMeaning::Ever,
+    }
+}
+
+/// One immutable sorted run of `(key, id)` entries. An entry is a
+/// candidate: it was true when written. A read checks a tag or live entry
+/// against the id's latest revision, so entries a later write made stale
+/// are skipped, and a merge drops them.
+pub(crate) struct KeyRun {
+    path: PathBuf,
+    file: Option<File>,
+    entries: u64,
+    /// Key of every [`FENCE`]th entry.
+    fences: Vec<EntryKey>,
+}
+
+impl std::fmt::Debug for KeyRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyRun")
+            .field("path", &self.path)
+            .field("entries", &self.entries)
+            .finish()
+    }
+}
+
+impl Drop for KeyRun {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct KeyRunWriter {
+    path: PathBuf,
+    out: BufWriter<File>,
+    fences: Vec<EntryKey>,
+    entries: u64,
+}
+
+impl KeyRunWriter {
+    fn new(path: PathBuf) -> io::Result<Self> {
+        let file = File::create(&path)?;
+        Ok(Self {
+            path,
+            out: BufWriter::with_capacity(1 << 20, file),
+            fences: Vec::new(),
+            entries: 0,
+        })
+    }
+
+    fn push(&mut self, key: &EntryKey, id: NodeId) -> io::Result<()> {
+        if self.entries % FENCE as u64 == 0 {
+            self.fences.push(*key);
+        }
+        self.out.write_all(key)?;
+        self.out.write_all(&id.raw().to_be_bytes())?;
+        self.entries += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<KeyRun> {
+        let file = self.out.into_inner().map_err(|err| err.into_error())?;
+        drop(file);
+        let file = File::open(&self.path)?;
+        Ok(KeyRun {
+            path: self.path,
+            file: Some(file),
+            entries: self.entries,
+            fences: self.fences,
+        })
+    }
+}
+
+fn entry_of(bytes: &[u8]) -> (EntryKey, NodeId) {
+    let key: EntryKey = bytes[..KEY_BYTES].try_into().expect("entry width");
+    let id = NodeId::from_raw(u128::from_be_bytes(
+        bytes[KEY_BYTES..ENTRY_BYTES]
+            .try_into()
+            .expect("entry width"),
+    ));
+    (key, id)
+}
+
+impl KeyRun {
+    /// Write `entries`, sorted and without duplicates, to a new run.
+    pub(crate) fn write(spill: &Spill, entries: &[(EntryKey, NodeId)]) -> io::Result<KeyRun> {
+        let mut writer = KeyRunWriter::new(spill.next_named("keys"))?;
+        for (key, id) in entries {
+            writer.push(key, *id)?;
+        }
+        writer.finish()
+    }
+
+    pub(crate) fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    fn read(&self, from: u64, to: u64) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; ((to - from) as usize) * ENTRY_BYTES];
+        read_exact_at(
+            self.file.as_ref().expect("a live run keeps its file"),
+            &mut buf,
+            from * ENTRY_BYTES as u64,
+        )?;
+        Ok(buf)
+    }
+
+    /// Every id this run holds under `key`, unchecked.
+    pub(crate) fn ids_for(&self, key: &EntryKey) -> Vec<NodeId> {
+        let first = self
+            .fences
+            .partition_point(|fence| fence < key)
+            .saturating_sub(1);
+        let end = self.fences.partition_point(|fence| fence <= key);
+        if end == 0 {
+            return Vec::new();
+        }
+        let from = (first * FENCE) as u64;
+        let to = (end * FENCE).min(self.entries as usize) as u64;
+        if from >= to {
+            return Vec::new();
+        }
+        let bytes = self
+            .read(from, to)
+            .unwrap_or_else(|err| panic!("index run {} unreadable: {err}", self.path.display()));
+        bytes
+            .chunks_exact(ENTRY_BYTES)
+            .map(entry_of)
+            .filter(|(entry, _)| entry == key)
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Merge `runs` into one, keeping the entries `keep` accepts and
+    /// dropping duplicates.
+    pub(crate) fn merge(
+        spill: &Spill,
+        runs: &[Arc<KeyRun>],
+        keep: &dyn Fn(&EntryKey, NodeId) -> bool,
+    ) -> io::Result<KeyRun> {
+        let mut writer = KeyRunWriter::new(spill.next_named("keys"))?;
+        let mut cursors: Vec<KeyCursor<'_>> = runs.iter().map(|run| KeyCursor::new(run)).collect();
+        let mut heap = BinaryHeap::new();
+        for (index, cursor) in cursors.iter_mut().enumerate() {
+            if let Some(entry) = cursor.next()? {
+                heap.push(std::cmp::Reverse((entry, index)));
+            }
+        }
+        let mut last: Option<(EntryKey, NodeId)> = None;
+        while let Some(std::cmp::Reverse((entry, index))) = heap.pop() {
+            if last != Some(entry) && keep(&entry.0, entry.1) {
+                writer.push(&entry.0, entry.1)?;
+            }
+            last = Some(entry);
+            if let Some(next) = cursors[index].next()? {
+                heap.push(std::cmp::Reverse((next, index)));
+            }
+        }
+        writer.finish()
+    }
+}
+
+struct KeyCursor<'a> {
+    run: &'a KeyRun,
+    at: u64,
+    chunk: std::vec::IntoIter<(EntryKey, NodeId)>,
+}
+
+impl<'a> KeyCursor<'a> {
+    fn new(run: &'a KeyRun) -> Self {
+        Self {
+            run,
+            at: 0,
+            chunk: Vec::new().into_iter(),
+        }
+    }
+
+    fn next(&mut self) -> io::Result<Option<(EntryKey, NodeId)>> {
+        if let Some(entry) = self.chunk.next() {
+            return Ok(Some(entry));
+        }
+        if self.at >= self.run.entries {
+            return Ok(None);
+        }
+        let to = (self.at + MERGE_CHUNK as u64).min(self.run.entries);
+        let bytes = self.run.read(self.at, to)?;
+        self.at = to;
+        let entries: Vec<(EntryKey, NodeId)> =
+            bytes.chunks_exact(ENTRY_BYTES).map(entry_of).collect();
+        self.chunk = entries.into_iter();
+        Ok(self.chunk.next())
+    }
+}
+
+/// Where a shard writes its key runs and how many entries its maps hold
+/// before it does.
+#[derive(Debug)]
+pub(crate) struct KeySpill {
+    pub(crate) spill: Arc<Spill>,
+    pub(crate) entries: usize,
+}
+
+/// A shard view's key runs, oldest first.
+pub(crate) type KeyRuns = Arc<Vec<Arc<KeyRun>>>;
+
+/// Add `run` to `runs`, merging from the newest end while a run is at most
+/// twice the size of the one after it. `keep` drops stale entries.
+pub(crate) fn push_key_run(
+    spill: &Spill,
+    runs: &KeyRuns,
+    run: KeyRun,
+    keep: &dyn Fn(&EntryKey, NodeId) -> bool,
+) -> io::Result<KeyRuns> {
+    let mut runs: Vec<Arc<KeyRun>> = runs.as_ref().clone();
+    runs.push(Arc::new(run));
+    while runs.len() >= 2 {
+        let n = runs.len();
+        if runs[n - 2].entries() > 2 * runs[n - 1].entries() {
+            break;
+        }
+        let merged = KeyRun::merge(spill, &runs[n - 2..], keep)?;
+        runs.truncate(n - 2);
+        runs.push(Arc::new(merged));
+    }
+    Ok(Arc::new(runs))
 }
