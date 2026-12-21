@@ -142,6 +142,15 @@ impl RevisionWatermark {
         }
     }
 
+    /// Retire a whole commit under one lock. Retired one at a time, a
+    /// vector captured in between would admit part of the commit (D-050-64).
+    pub fn retire_all(&self, revs: impl IntoIterator<Item = RevisionId>) {
+        let mut state = unwrap_lock(&self.state);
+        for rev in revs {
+            state.outstanding.remove(&rev);
+        }
+    }
+
     pub fn retire(&self, rev: RevisionId) {
         unwrap_lock(&self.state).outstanding.remove(&rev);
     }

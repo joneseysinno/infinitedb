@@ -1039,9 +1039,7 @@ impl Database {
                 .filter(|(_, revision)| !ours.contains(&(id, *revision)))
                 .collect()
         });
-        for claim in &claims {
-            session.retire(claim.revision());
-        }
+        session.retire_commit(claims.iter().map(Claim::revision));
         if let Some(newest) = claims
             .iter()
             .map(|claim| claim.revision().stamp().pack())
@@ -2242,6 +2240,18 @@ impl ReadTxn<'_> {
             .latest_in_scope(scope, |session, revision| self.visible(session, revision))
     }
 
+    /// The repeatable cut of this read, at once.
+    ///
+    /// Everything it covers is already published, so there is nothing to
+    /// wait for and nothing to fail: sealed index reads wait for the
+    /// indexes themselves. It writes nothing. Under a durability window
+    /// call [`Database::flush_durable`] if the cut must survive a crash.
+    pub fn cut(&self) -> crate::sealed_cut::SealedCut {
+        crate::sealed_cut::SealedCut::from_vector(self.vector.clone())
+    }
+
+    /// [`Self::cut`], after waiting for the indexes to cover it. Not a
+    /// checkpoint (D-050-64).
     pub fn seal(&self, deadline: Duration) -> Result<crate::sealed_cut::SealedCut, EngineError> {
         crate::sealed_cut::seal_vector(self.db, &self.vector, deadline)
     }

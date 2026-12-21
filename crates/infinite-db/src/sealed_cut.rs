@@ -2,7 +2,8 @@
 //! session's committed frontier, or an explicit as-of ceiling.
 //!
 //! Non-monotone reads take `&SealedCut`. The constructor is crate-private;
-//! callers get one from [`crate::write::ReadTxn::seal`] or [`SealedCut::at_ceiling`].
+//! callers get one from [`crate::write::ReadTxn::cut`],
+//! [`crate::write::ReadTxn::seal`] or [`SealedCut::at_ceiling`].
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,7 +74,11 @@ impl ReadView<'_> {
     }
 }
 
-/// Wait until every component of `wanted` is at or below that session's committed frontier.
+/// Wait until every component of `wanted` is at or below that session's
+/// committed frontier, and the indexes cover it.
+///
+/// This does not checkpoint: what a cut covers is durable through the
+/// session logs, or within the durability window (D-050-64).
 pub fn seal_vector(
     db: &Database,
     wanted: &VersionVector,
@@ -85,7 +90,6 @@ pub fn seal_vector(
         if lagging.is_empty() {
             let remaining = deadline.saturating_sub(started.elapsed());
             db.indexes.wait_caught_up_for(remaining)?;
-            db.checkpoint()?;
             return Ok(SealedCut {
                 vector: wanted.clone(),
                 ceiling: None,
