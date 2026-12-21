@@ -32,6 +32,7 @@ use std::thread::JoinHandle;
 
 use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
+use crate::scope_commit::Span;
 use crate::session::VersionVector;
 
 const MAGIC_V1: &[u8; 8] = b"IDB_CMT2";
@@ -71,6 +72,8 @@ enum Cmd {
     Rewrite(Vec<CommitRecord>, mpsc::Sender<io::Result<()>>),
     Find(SessionId, RevisionId, mpsc::Sender<Option<CommitRecord>>),
     Records(mpsc::Sender<Vec<CommitRecord>>),
+    Spans(mpsc::Sender<Vec<Span>>),
+    VectorsAt(Vec<usize>, mpsc::Sender<Vec<VersionVector>>),
     Shutdown,
 }
 
@@ -110,11 +113,21 @@ impl CommitLog {
     }
 
     pub fn append_sync(&self, record: CommitRecord, sync: bool) -> io::Result<()> {
+        self.start_append(record, sync)?.wait()
+    }
+
+    /// Queue an append and return without waiting for it, so a caller can
+    /// fix the order under a lock and wait for the disk outside it.
+    pub(crate) fn start_append(
+        &self,
+        record: CommitRecord,
+        sync: bool,
+    ) -> io::Result<PendingAppend> {
         let (done_tx, done_rx) = mpsc::channel();
         self.tx
             .send(Cmd::Append(record, sync, done_tx))
             .map_err(|_| broken())?;
-        done_rx.recv().map_err(|_| broken())?
+        Ok(PendingAppend(done_rx))
     }
 
     /// Append without fsync and without waiting (D-050-49). Records stay in
@@ -155,10 +168,36 @@ impl CommitLog {
         done_rx.recv().unwrap_or_default()
     }
 
+    /// The revisions each record covers, in commit order.
+    pub(crate) fn spans(&self) -> io::Result<Vec<Span>> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.tx.send(Cmd::Spans(done_tx)).map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())
+    }
+
+    /// The vectors of the records at `wanted`, which is ascending. One
+    /// replay, and only those vectors are kept.
+    pub(crate) fn vectors_at(&self, wanted: Vec<usize>) -> io::Result<Vec<VersionVector>> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::VectorsAt(wanted, done_tx))
+            .map_err(|_| broken())?;
+        done_rx.recv().map_err(|_| broken())
+    }
+
     pub fn find(&self, session: SessionId, revision: RevisionId) -> Option<CommitRecord> {
         let (done_tx, done_rx) = mpsc::channel();
         self.tx.send(Cmd::Find(session, revision, done_tx)).ok()?;
         done_rx.recv().ok().flatten()
+    }
+}
+
+/// An append on its way to the log.
+pub(crate) struct PendingAppend(mpsc::Receiver<io::Result<()>>);
+
+impl PendingAppend {
+    pub(crate) fn wait(self) -> io::Result<()> {
+        self.0.recv().map_err(|_| broken())?
     }
 }
 
@@ -244,6 +283,16 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Ar
             Cmd::Records(done) => {
                 let out = records_to_public(&records);
                 let _ = done.send(out);
+            }
+            Cmd::Spans(done) => {
+                let out = records
+                    .iter()
+                    .map(|record| (record.session, record.first, record.last))
+                    .collect();
+                let _ = done.send(out);
+            }
+            Cmd::VectorsAt(wanted, done) => {
+                let _ = done.send(vectors_at(&records, &wanted));
             }
         }
     }
@@ -392,6 +441,21 @@ fn replay(records: &[Stored], through: usize) -> VersionVector {
         apply_stored(&mut current, record);
     }
     current
+}
+
+fn vectors_at(records: &[Stored], wanted: &[usize]) -> Vec<VersionVector> {
+    let mut current = VersionVector::default();
+    let mut out = Vec::with_capacity(wanted.len());
+    for (at, record) in records.iter().enumerate() {
+        if out.len() == wanted.len() {
+            break;
+        }
+        apply_stored(&mut current, record);
+        if wanted[out.len()] == at {
+            out.push(current.clone());
+        }
+    }
+    out
 }
 
 /// Apply one record's delta: set each named ceiling, drop each session

@@ -30,6 +30,7 @@ use crate::kind::{Kind, SystemKind, SystemKindNames};
 use crate::open::{self, OpenOptions};
 use crate::replication_gate::ReplicationGatePolicy;
 use crate::routing::Router;
+use crate::scope_commit::{ScopeCommit, ScopeCommits};
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::{DurableIntent, SessionWatermarks, VersionVector, WriteSession};
 use crate::session_wal_store::SessionWalStore;
@@ -73,6 +74,12 @@ pub struct Database {
     /// The newest stamp any commit in this process has published, packed.
     /// A session opened later starts its clock past it (D-050-50).
     newest_committed: Mutex<u128>,
+    /// Last commit per scope. Readers load it without a lock.
+    scope_commits: arc_swap::ArcSwap<ScopeCommits>,
+    /// Held while a commit takes its vector, queues its record and updates
+    /// `scope_commits`, so the three agree on the order of commits
+    /// (D-050-64). Never held across a file write.
+    commit_order: Mutex<()>,
     /// Durability window (D-050-52); `None` syncs every commit's log.
     window: Option<Arc<crate::durability::DurabilityWindow>>,
     checkpoint_commits: u64,
@@ -269,6 +276,8 @@ impl Database {
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
             newest_committed: Mutex::new(0),
+            scope_commits: arc_swap::ArcSwap::from_pointee(ScopeCommits::new()),
+            commit_order: Mutex::new(()),
             window,
             checkpoint_commits: recovered.options.checkpoint_commits,
             checkpoint_pacing: recovered.options.checkpoint_overhead,
@@ -626,19 +635,16 @@ impl Database {
         self.note_codec(&admitted)?;
         let gate = self.embedded_commit_gate();
         self.publish_intent(&admitted)?;
-        let mut spans: BTreeMap<SessionId, (RevisionId, RevisionId)> = BTreeMap::new();
-        for claim in &admitted {
-            let revision = claim.revision();
-            spans
-                .entry(claim.session())
-                .and_modify(|(first, last)| {
-                    *first = (*first).min(revision);
-                    *last = (*last).max(revision);
-                })
-                .or_insert((revision, revision));
+        let mut by_session: BTreeMap<SessionId, Vec<Claim>> = BTreeMap::new();
+        for claim in admitted {
+            by_session.entry(claim.session()).or_default().push(claim);
         }
-        for (session, (first, last)) in spans {
-            self.record_commit(session, first, last)?;
+        for (session, claims) in by_session {
+            let revisions = || claims.iter().map(Claim::revision);
+            let (Some(first), Some(last)) = (revisions().min(), revisions().max()) else {
+                continue;
+            };
+            self.record_commit(session, first, last, &claims)?;
         }
         drop(gate);
         if self.embedded() {
@@ -1057,7 +1063,7 @@ impl Database {
                 self.store.mark_replication(session.id(), through)?;
             }
             let first = claims.first().map(Claim::revision).unwrap_or(through);
-            if let Err(err) = self.record_commit(session.id(), first, through) {
+            if let Err(err) = self.record_commit(session.id(), first, through, &claims) {
                 if self.embedded() {
                     // Durable through the WAL; recovery rebuilds commits.bin.
                     // Until the next checkpoint rewrite, cut_for_revision for
@@ -1303,7 +1309,12 @@ impl Database {
         }
         self.watermarks.retire(revision);
         self.watermarks.note_legacy_revision(revision)?;
-        self.record_commit(SessionId(0), revision, revision)?;
+        self.record_commit(
+            SessionId(0),
+            revision,
+            revision,
+            std::slice::from_ref(&indexed),
+        )?;
         drop(gate);
         self.after_commit()?;
         Ok(revision)
@@ -1349,6 +1360,7 @@ impl Database {
     /// the database is handed out.
     fn open_indexes(&self) -> Result<(), EngineError> {
         let claims = self.export_claims();
+        self.open_scope_commits(&claims)?;
         {
             let mut recipes = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
             for group in claims.chunk_by(|a, b| a.id() == b.id()) {
@@ -1574,8 +1586,31 @@ impl Database {
         session: SessionId,
         first: RevisionId,
         last: RevisionId,
+        claims: &[Claim],
     ) -> Result<(), EngineError> {
+        let layout = self.layout();
+        let scopes = crate::scope_commit::changed_scopes(claims, |claim, row| {
+            let view = layout.shards[layout.router.route(claim.id())].view();
+            if let Some(rows) = view.revisions.get(&claim.id()) {
+                for meta in rows.iter().rev() {
+                    if !row(meta.revision, meta.scope) {
+                        break;
+                    }
+                }
+            }
+        });
+        let order = unwrap_lock(&self.commit_order);
         let vector = self.watermarks.capture_version_vector();
+        let commit = Arc::new(ScopeCommit {
+            session,
+            revision: last,
+            vector: vector.clone(),
+        });
+        let mut latest = ScopeCommits::clone(&self.scope_commits.load());
+        for scope in scopes {
+            latest.insert(scope, Arc::clone(&commit));
+        }
+        self.scope_commits.store(Arc::new(latest));
         let record = CommitRecord {
             session,
             first,
@@ -1589,8 +1624,65 @@ impl Database {
             // next checkpoint, as a failed synchronous append was.
             self.commits.append_queued(record)?;
         } else {
-            self.commits.append_sync(record, true)?;
+            let pending = self.commits.start_append(record, true)?;
+            drop(order);
+            pending.wait()?;
         }
+        Ok(())
+    }
+
+    /// The last commit that changed `scope`: one that wrote a claim in it,
+    /// or moved an id out of it. `None` if nothing has ever been written
+    /// there.
+    ///
+    /// Equal values mean the scope has not changed, also across a reopen
+    /// and with other writers. A commit is counted when it returns, and can
+    /// be readable just before, so take this first and derive after, or
+    /// derive at [`ScopeCommit::cut`]. After a crash, or in a ledger from
+    /// before the commit log, the value may differ with no change; it is
+    /// never equal when there was one.
+    pub fn last_commit(&self, scope: SpaceId) -> Option<ScopeCommit> {
+        self.scope_commits
+            .load()
+            .get(&scope)
+            .map(|commit| ScopeCommit::clone(commit))
+    }
+
+    /// Open: work out the last commit of each scope again.
+    fn open_scope_commits(&self, claims: &[Claim]) -> Result<(), EngineError> {
+        let spans = self.commits.spans()?;
+        let rebuilt = crate::scope_commit::rebuild(claims, &spans);
+        let mut wanted: Vec<usize> = rebuilt.records.values().copied().collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let vectors = self.commits.vectors_at(wanted.clone())?;
+        let commits: HashMap<usize, Arc<ScopeCommit>> = wanted
+            .into_iter()
+            .zip(vectors)
+            .map(|(record, vector)| {
+                let (session, _, revision) = spans[record];
+                let commit = ScopeCommit {
+                    session,
+                    revision,
+                    vector,
+                };
+                (record, Arc::new(commit))
+            })
+            .collect();
+        let mut latest: ScopeCommits = rebuilt
+            .records
+            .into_iter()
+            .map(|(scope, record)| (scope, Arc::clone(&commits[&record])))
+            .collect();
+        for (scope, (revision, session)) in rebuilt.unrecorded {
+            let commit = ScopeCommit {
+                session,
+                revision,
+                vector: self.watermarks.capture_version_vector(),
+            };
+            latest.insert(scope, Arc::new(commit));
+        }
+        self.scope_commits.store(Arc::new(latest));
         Ok(())
     }
 

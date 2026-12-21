@@ -211,6 +211,12 @@ impl InfiniteDb {
         self.inner.cut_for_revision(session, revision)
     }
 
+    /// The last commit that changed `scope`. An equal value later means
+    /// nothing in the scope has changed. See [`Database::last_commit`].
+    pub fn last_commit(&self, scope: SpaceId) -> Option<crate::ScopeCommit> {
+        self.inner.last_commit(scope)
+    }
+
     /// Wait until derivation has applied every published batch.
     pub fn wait_indexes(&self) -> Result<(), EngineError> {
         self.inner.wait_indexes()
