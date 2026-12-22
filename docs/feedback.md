@@ -48,9 +48,9 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.1` (feature
 | F-11 | core | One sync per commit, and one buffered write per claim batch | `apply` drops from about 7 fsyncs to 1 or 2; on Windows 34 ms to an estimated 5 to 10 ms | P1 | 0.5.2 |
 | F-12 | core | `incident` filtered by kind | `edges_at(node, Some(kind))` on a hub reads only that kind | P2 | 0.5.2 |
 | F-13 | core | `live_ids` and `find_by_tag` that cost the scope, not the ledger | `list` of a small space stays µs as drafting and the code library grow | P1 | 0.5.2 |
-| F-14 | core | Per-scope commit watermark (the cut of the last commit that touched a scope) | SES's in-memory space stamps become engine reads that survive a restart and see every writer | P3 | on `main`, after 0.6.0 (D-050-64) |
-| F-15 | core | `FeedStream::cursor()` (the version vector the stream has reached) and a way to bound a catch-up | SES's ledger change feed stops rebuilding the cursor claim by claim and can page a long catch-up instead of resetting | P3 | on `main`, after 0.6.0 (D-050-64) |
-| F-16 | core | A sealed cut that does not checkpoint, or a cheap "cut now" | `pinned()` (every consistent page) stops costing a checkpoint, about 1 ms here and an fsync-bound wait on Windows | P2 | on `main`, after 0.6.0 (D-050-64) |
+| F-14 | core | Per-scope commit watermark (the cut of the last commit that touched a scope) | SES's in-memory space stamps become engine reads that survive a restart and see every writer | P3 | in 0.6.1 (D-050-64) |
+| F-15 | core | `FeedStream::cursor()` (the version vector the stream has reached) and a way to bound a catch-up | SES's ledger change feed stops rebuilding the cursor claim by claim and can page a long catch-up instead of resetting | P3 | in 0.6.1 (D-050-64) |
+| F-16 | core | A sealed cut that does not checkpoint, or a cheap "cut now" | `pinned()` (every consistent page) stops costing a checkpoint, about 1 ms here and an fsync-bound wait on Windows | P2 | in 0.6.1 (D-050-64) |
 
 ## 0.6.0 review (2026-12-20)
 
