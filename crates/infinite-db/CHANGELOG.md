@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+Repeated imports (D-050-65).
+
+- Fixed: a second `import_batch` with claims of a writer already imported
+  changed cuts taken before it, and a feed cursor from before it skipped
+  the new claims. A cut taken while an import ran could hold part of it.
+  Each import's new claims now go into sessions of their own.
+- Changed: one foreign writer can have several local sessions. Use
+  `writer_of`, not the session id, to tell writers apart.
+- `Database::locate_revision`: the stored revision a reference names, also
+  when the reference was imported before its target.
+- `meta/writers.bin` becomes version 2 once a writer is imported twice.
+  Older builds then refuse imports and exports on that database.
+
 Cheap cuts, feed cursors and scope commits (D-050-64, SES feedback F-14,
-F-15, F-16). No on-disk change.
+F-15, F-16). No on-disk change from these.
 
 - Changed: `seal` no longer checkpoints. Under a `durability_window`, call
   `Database::flush_durable` first if a cut must survive a crash.

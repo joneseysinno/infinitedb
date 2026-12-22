@@ -610,6 +610,11 @@ impl Database {
     /// is recorded per source session (M7). Branch merges do not come here:
     /// they commit through a session.
     ///
+    /// The claims keep their session numbers, so this is for restoring a
+    /// ledger, not for syncing with a live one: claims added to a session
+    /// that has finished here are in cuts and behind feed cursors taken
+    /// before. [`Self::import_batch`] has no such gap (D-050-65).
+    ///
     /// Each call checkpoints once, so pass a large batch rather than calling
     /// it per claim. An empty batch does nothing.
     ///
@@ -632,9 +637,38 @@ impl Database {
         if admitted.is_empty() {
             return Ok(());
         }
-        self.note_codec(&admitted)?;
+        self.publish_import(admitted, &[])
+    }
+
+    /// Publish and record checked imported claims. `fresh` are the sessions
+    /// minted for this import: they are open, so no cut admits what is in
+    /// them yet, and they fold together once every claim is published
+    /// (D-050-65). They fold on a failure too: nothing is added to them
+    /// later, and a retry must not find claims no cut will ever admit.
+    pub(crate) fn publish_import(
+        &self,
+        admitted: Vec<Claim>,
+        fresh: &[SessionId],
+    ) -> Result<(), EngineError> {
+        let mut highest: BTreeMap<SessionId, RevisionId> = fresh
+            .iter()
+            .map(|session| (*session, RevisionId::ZERO))
+            .collect();
+        for claim in &admitted {
+            if let Some(highest) = highest.get_mut(&claim.session()) {
+                *highest = claim.revision().max(*highest);
+            }
+        }
+        let highest: Vec<(SessionId, RevisionId)> = highest.into_iter().collect();
         let gate = self.embedded_commit_gate();
-        self.publish_intent(&admitted)?;
+        let published = self
+            .note_codec(&admitted)
+            .map_err(EngineError::from)
+            .and_then(|()| self.publish_intent(&admitted));
+        if !highest.is_empty() {
+            self.watermarks.fold_imported(&highest);
+        }
+        published?;
         let mut by_session: BTreeMap<SessionId, Vec<Claim>> = BTreeMap::new();
         for claim in admitted {
             by_session.entry(claim.session()).or_default().push(claim);
