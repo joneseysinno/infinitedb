@@ -549,6 +549,17 @@ impl SessionWatermarks {
         Self::fold_locked(&mut registry, session.0)
     }
 
+    /// Fold sessions an import wrote, given the highest revision in each,
+    /// in one step: a captured vector holds the whole import or none of it.
+    pub(crate) fn fold_imported(&self, highest: &[(SessionId, RevisionId)]) {
+        let mut registry = unwrap_write(&self.registry);
+        for (session, revision) in highest {
+            registry.sessions.remove(&session.0);
+            registry.folded_ceiling = registry.folded_ceiling.max(*revision);
+        }
+        self.retired_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Fold `session` under the registry lock, or queue it in `closing`
     /// while a revision is still outstanding.
     fn fold_locked(registry: &mut Registry, session: u32) -> bool {

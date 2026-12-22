@@ -310,6 +310,18 @@ impl AbsenceFields {
     }
 }
 
+/// What a revision held by a claim is there for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevisionUse {
+    /// The claim's own revision.
+    Own,
+    /// It names a stored revision of this node.
+    Of(NodeId),
+    /// It is a point in the writer's order (`valid_to`, `as_of`), and need
+    /// not be any claim's revision.
+    Bound,
+}
+
 impl Claim {
     pub fn new(id: NodeId, revision: RevisionId, scope: SpaceId, kind: Kind) -> Self {
         Self(Arc::new(ClaimBody {
@@ -585,34 +597,54 @@ impl Claim {
     /// headstone, the exhumation and endpoint pins. The origin is left as
     /// it is. Replication re-stamps an imported claim with it (CF2).
     pub(crate) fn map_revisions<E>(
-        mut self,
+        self,
         mut map: impl FnMut(RevisionId) -> Result<RevisionId, E>,
     ) -> Result<Self, E> {
-        let revision = map(self.0.revision)?;
-        let valid_to = self.0.valid_to.map(&mut map).transpose()?;
+        self.map_revisions_by_use(|_, revision| map(revision))
+    }
+
+    /// [`Self::map_revisions`], also told what each revision is there for.
+    pub(crate) fn map_revisions_by_use<E>(
+        mut self,
+        mut map: impl FnMut(RevisionUse, RevisionId) -> Result<RevisionId, E>,
+    ) -> Result<Self, E> {
+        let id = self.id();
+        let revision = map(RevisionUse::Own, self.0.revision)?;
+        let valid_to = self
+            .0
+            .valid_to
+            .map(|revision| map(RevisionUse::Bound, revision))
+            .transpose()?;
         let mut provenance = self.0.provenance.clone();
         if let Some(authoring) = &mut provenance.authoring {
-            authoring.as_of = map(authoring.as_of)?;
+            authoring.as_of = map(RevisionUse::Bound, authoring.as_of)?;
         }
         if let Some(computation) = &mut provenance.computation {
             for pin in &mut computation.inputs {
-                pin.revision = map(pin.revision)?;
+                pin.revision = map(RevisionUse::Of(pin.node), pin.revision)?;
             }
         }
         let mut endpoints = self.0.endpoints.to_vec();
         for endpoint in &mut endpoints {
-            endpoint.pin = endpoint.pin.map(&mut map).transpose()?;
+            let node = endpoint.node();
+            endpoint.pin = endpoint
+                .pin
+                .map(|pin| map(RevisionUse::Of(node), pin))
+                .transpose()?;
         }
         let headstone = match self.headstone().cloned() {
             Some(mut headstone) => {
-                headstone.buries = headstone.buries.map(&mut map).transpose()?;
+                headstone.buries = headstone
+                    .buries
+                    .map(|buried| map(RevisionUse::Of(id), buried))
+                    .transpose()?;
                 Some(headstone)
             }
             None => None,
         };
         let exhumation = match self.exhumation().cloned() {
             Some(mut exhumation) => {
-                exhumation.restores = map(exhumation.restores)?;
+                exhumation.restores = map(RevisionUse::Of(id), exhumation.restores)?;
                 Some(exhumation)
             }
             None => None,

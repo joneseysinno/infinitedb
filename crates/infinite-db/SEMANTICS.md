@@ -1456,6 +1456,7 @@ change.
    packages claims with a writer table naming, for every session they
    mention, the replica and session that really wrote it.
    `Database::import_batch` maps each foreign writer to one local session
+   (since D-050-65, one per import that brings new claims of it)
    it mints for that writer (kept in `meta/writers.bin`, saved before the
    claims), re-stamps every revision in the batch (the claim's own,
    `valid_to`, provenance, headstone, exhumation, pins) keeping time and
@@ -1539,8 +1540,8 @@ SES feedback F-14, F-15 and F-16. Nothing on disk changes.
 4. **The last commit of a scope (F-14).** `last_commit(scope)` is the commit
    that last wrote a claim in the scope or moved an id out of it: session,
    last revision and cut. Equal values mean an unchanged scope. The vector
-   alone would not do: an import adds to a finished session, which every
-   vector already admits in full. It is worked out at open from the claims
+   alone would not do: `merge_claims` can add to a finished session, which
+   every vector already admits in full. It is worked out at open from the claims
    and `commits.bin`, and is the same value after a clean reopen. After a
    crash, or for claims older than the commit log, it can differ with no
    change, never the reverse.
@@ -1550,6 +1551,41 @@ SES feedback F-14, F-15 and F-16. Nothing on disk changes.
    one. Like `newest_committed` it is shared by all writers. It is held for
    no file write; replicated mode waits for its commit log fsync outside it.
 
-Known gap, older than this decision: importing twice from one writer adds
-claims to a finished local session, so a cut or feed cursor taken between
-the imports already admits the second one.
+Importing twice from one writer broke items 2 and 3 until D-050-65.
+
+### D-050-65 — An import never adds to a finished session
+
+Replaces "one local session per writer" in D-050-62 item 7.
+
+1. **The gap.** An import put each foreign writer in one local session and
+   folded it. A folded session is admitted in full by every later cut
+   (D-050-45), so a second import from that writer added claims to cuts
+   already taken, and a feed cursor from between the two skipped them. The
+   session also folded before its claims were published, so a cut taken
+   during any import could admit part of it and later the rest.
+2. **A fresh session per import.** `import_batch` mints a local session for
+   every writer it brings *new* claims of. Those sessions stay open until
+   everything is published, then fold in one step, so a cut holds a whole
+   import or none of it. Keeping one session per writer open with a ceiling
+   instead would fail when an older claim arrives after a newer one, and
+   would name every foreign writer in every vector for good.
+3. **Claims are recognised by their true revision.** An incoming claim is
+   matched against stored claims of its id by writer and the writer's own
+   numbering, and compared in that form. A re-sent claim is skipped
+   whichever import or path brought it; a different one is `TwinRevision`.
+   This replica's own claim is skipped when it is here, and when it is not
+   (a restored backup) it arrives like any other new claim.
+4. **References.** A pin, headstone or exhumation is stamped with the
+   revision its target has here. When the target is not here yet, the
+   reference names the writer's first local session, and the target later
+   lands in another. `Database::locate_revision(node, revision)` finds it;
+   comparing the revisions does not. `valid_to` stays in the claim's own
+   session when it is the same writer's, and other bounds (`as_of`) name
+   the writer's first.
+5. **On disk.** `meta/writers.bin` may list a writer more than once, and is
+   then version 2; older builds open the database but report that file as
+   corrupt on an import or export. Until a writer is imported twice the file
+   is unchanged. Claims an earlier build imported stay where they are.
+
+`merge_claims` keeps session numbers as they are and so keeps the gap: it is
+for restoring a ledger.

@@ -362,7 +362,7 @@ fn every_import_changes_last_commit() {
     let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let source = Database::open(from.path()).unwrap();
     let target = Database::open(to.path()).unwrap();
-    // One writer throughout, so both imports land in one local session.
+    // One writer throughout.
     let session = source.open_session().unwrap();
     commit_in(&source, &session, vec![put(1, A, 1)]);
     target
