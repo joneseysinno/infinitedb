@@ -4,7 +4,7 @@
 //! so a reader follows later commits without subscribing again.
 
 use crate::claim::Claim;
-use crate::ids::RevisionId;
+use crate::index::feed::FeedEntry;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,64 +30,117 @@ impl std::fmt::Display for FeedError {
 
 impl std::error::Error for FeedError {}
 
-type Pull = Box<dyn FnMut(&VersionVector) -> Vec<Claim> + Send>;
+/// One stretch of the feed: every key after the cursor it was pulled at.
+pub(crate) struct Batch {
+    /// In feed order: by session, then revision.
+    pub keys: Vec<FeedEntry>,
+    /// The cursor once all of `keys` are handed out.
+    pub target: VersionVector,
+}
 
+/// Where a stream gets its keys and claims.
+pub(crate) trait Source: Send {
+    /// What is after `cursor` now. `None` when that cannot be told, and the
+    /// stream then stays where it is.
+    fn pull(&mut self, cursor: &VersionVector) -> Option<Batch>;
+    fn resolve(&self, keys: &[FeedEntry]) -> Vec<Claim>;
+}
+
+/// Claims after a cursor, in chunks.
+///
+/// To page a long catch-up, take [`Self::next_chunk`], keep
+/// [`Self::cursor`], and go on while [`Self::remaining`] is not zero. A
+/// later subscribe at the kept cursor continues after that chunk.
 pub struct FeedStream {
-    pending: Vec<Claim>,
+    /// Keys only: a chunk reads its own claims, so a page of a long backlog
+    /// costs the page, not the backlog.
+    pending: Vec<FeedEntry>,
     at: usize,
-    cursor: VersionVector,
-    pull: Option<Pull>,
+    /// The cursor before `pending`, and after it.
+    base: VersionVector,
+    target: VersionVector,
+    source: Box<dyn Source>,
 }
 
 impl FeedStream {
-    pub(crate) fn following(claims: Vec<Claim>, cursor: VersionVector, pull: Pull) -> Self {
+    pub(crate) fn following(base: VersionVector, batch: Batch, source: Box<dyn Source>) -> Self {
         Self {
-            pending: claims,
+            pending: batch.keys,
             at: 0,
-            cursor,
-            pull: Some(pull),
+            base,
+            target: batch.target,
+            source,
         }
     }
 
     pub fn next_chunk(&mut self, n: usize) -> Vec<Claim> {
-        if n == 0 {
-            return Vec::new();
-        }
-        if self.at >= self.pending.len() {
-            self.pull_more();
-        }
-        if self.at >= self.pending.len() {
-            return Vec::new();
-        }
-        let end = (self.at + n).min(self.pending.len());
-        let mut chunk = self.pending[self.at..end].to_vec();
-        self.at = end;
+        let mut chunk = self.take_pending(n);
         if chunk.len() < n {
             self.pull_more();
-            let end = (self.at + (n - chunk.len())).min(self.pending.len());
-            if self.at < end {
-                chunk.extend_from_slice(&self.pending[self.at..end]);
-                self.at = end;
-            }
+            chunk.extend(self.take_pending(n - chunk.len()));
         }
         chunk
     }
 
+    /// Claims already found and not handed out yet. Zero after a chunk
+    /// means the stream has caught up.
     pub fn remaining(&self) -> usize {
-        self.pending.len().saturating_sub(self.at)
+        self.pending.len() - self.at
     }
 
-    fn pull_more(&mut self) {
-        let Some(pull) = self.pull.as_mut() else {
-            return;
-        };
-        let more = pull(&self.cursor);
-        for claim in &more {
-            let seen = self.cursor.get(claim.session()).unwrap_or(RevisionId::ZERO);
-            if claim.revision() > seen {
-                self.cursor.insert(claim.session(), claim.revision());
-            }
+    /// Where the stream has reached: everything handed out so far, and
+    /// everything the subscribed cursor covered. Subscribing here continues
+    /// with the next claim.
+    ///
+    /// The feed is ordered by session, so mid-way through a catch-up this
+    /// is a place in the feed, not a moment in the ledger's history, and it
+    /// can fall inside a commit. Once [`Self::remaining`] is zero it covers
+    /// whole commits.
+    pub fn cursor(&self) -> VersionVector {
+        if self.remaining() == 0 {
+            return self.target.clone();
         }
-        self.pending.extend(more);
+        let handed_out = &self.pending[..self.at];
+        let Some(last) = handed_out.last() else {
+            return self.base.clone();
+        };
+        let session = last.session;
+        if self.base.folded_below() > session.0 {
+            // Only sessions `base` names can have had claims so far.
+            let mut cursor = self.base.clone();
+            for key in handed_out {
+                cursor.raise(key.session, key.revision);
+            }
+            return cursor;
+        }
+        // Every session below this one is finished: say so as the target
+        // does, folded, rather than name each one the backlog went through.
+        let mut sessions = self.target.sessions().clone();
+        sessions.retain(|named, _| *named < session);
+        sessions.extend(self.base.sessions().range(session..));
+        sessions.insert(session, last.revision);
+        VersionVector::from_sessions(sessions).with_folded(
+            self.target.folded_below().min(session.0),
+            self.target.folded_ceiling(),
+        )
+    }
+
+    fn take_pending(&mut self, n: usize) -> Vec<Claim> {
+        let end = self.at + n.min(self.remaining());
+        let keys = &self.pending[self.at..end];
+        self.at = end;
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        self.source.resolve(keys)
+    }
+
+    /// Called with nothing pending, so the stream stands at `target`.
+    fn pull_more(&mut self) {
+        if let Some(batch) = self.source.pull(&self.target) {
+            self.pending = batch.keys;
+            self.at = 0;
+            self.base = std::mem::replace(&mut self.target, batch.target);
+        }
     }
 }

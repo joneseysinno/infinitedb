@@ -53,16 +53,16 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 use crate::claim::Claim;
 use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
-use crate::feed::{FeedError, FeedStream};
-use crate::ids::{NodeId, RevisionId};
+use crate::feed::{Batch, FeedError, FeedStream, Source};
+use crate::ids::NodeId;
 use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
 use crate::kind::{SystemKind, SystemKindNames};
 use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
-use crate::session::VersionVector;
-use crate::write::Database;
+use crate::session::{SessionWatermarks, VersionVector};
+use crate::write::{Database, FeedResolver};
 
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
 pub const CLOSED_SUBSCRIBERS: [&str; 4] = crate::derivation::CLOSED_SUBSCRIBERS;
@@ -1119,32 +1119,17 @@ impl Database {
     }
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {
-        self.indexes
-            .wait_caught_up()
-            .map_err(|_| FeedError::NotCaughtUp)?;
-        let resolver = self.feed_resolver();
-        let claims = {
-            let state = self.indexes.load();
-            match state.feed.after(cursor) {
-                Ok(keys) => resolver.resolve(&keys),
-                Err(oldest) => {
-                    return Err(FeedError::BehindRetention {
-                        oldest_available: oldest,
-                    });
-                }
-            }
+        let source = LedgerFeed {
+            watermarks: Arc::clone(&self.watermarks),
+            indexes: Arc::clone(&self.indexes.inner),
+            resolver: self.feed_resolver(),
         };
-        let cursor = advance_cursor(cursor, &claims);
-        let inner = Arc::clone(&self.indexes.inner);
-        let pull = Box::new(move |cursor: &VersionVector| {
-            let deadline_at = Instant::now() + Duration::from_secs(30);
-            if let Ok(cut) = inner.cut(deadline_at) {
-                let _ = wait_applied(&inner.global.progress, cut.at, deadline_at);
-            }
-            let keys = inner.global.newest().feed.after(cursor).unwrap_or_default();
-            resolver.resolve(&keys)
-        });
-        Ok(FeedStream::following(claims, cursor, pull))
+        let batch = source.after(cursor)?;
+        Ok(FeedStream::following(
+            cursor.clone(),
+            batch,
+            Box::new(source),
+        ))
     }
 
     pub fn bootstrap(&self, cut: &SealedCut) -> Result<(Vec<Claim>, FeedStream), FeedError> {
@@ -1218,15 +1203,50 @@ fn wait_applied(
     }
 }
 
-fn advance_cursor(cursor: &VersionVector, claims: &[Claim]) -> VersionVector {
-    let mut next = cursor.clone();
-    for claim in claims {
-        let seen = next.get(claim.session()).unwrap_or(RevisionId::ZERO);
-        if claim.revision() > seen {
-            next.insert(claim.session(), claim.revision());
+/// The feed of a live database.
+struct LedgerFeed {
+    watermarks: Arc<SessionWatermarks>,
+    indexes: Arc<Inner>,
+    resolver: FeedResolver,
+}
+
+impl LedgerFeed {
+    fn after(&self, cursor: &VersionVector) -> Result<Batch, FeedError> {
+        // The vector first: a commit is submitted to the indexes before it
+        // is stable, so waiting afterwards covers all the vector admits.
+        let stable = self.watermarks.capture_version_vector();
+        let deadline_at = Instant::now() + Duration::from_secs(30);
+        self.indexes
+            .cut(deadline_at)
+            .and_then(|cut| wait_applied(&self.indexes.global.progress, cut.at, deadline_at))
+            .map_err(|_| FeedError::NotCaughtUp)?;
+        let keys = self
+            .indexes
+            .global
+            .newest()
+            .feed
+            .after(cursor)
+            .map_err(|oldest_available| FeedError::BehindRetention { oldest_available })?;
+        let mut target = stable;
+        for (session, revision) in cursor.iter() {
+            target.raise(*session, *revision);
         }
+        // The index can already hold commits newer than the vector.
+        for key in &keys {
+            target.raise(key.session, key.revision);
+        }
+        Ok(Batch { keys, target })
     }
-    next
+}
+
+impl Source for LedgerFeed {
+    fn pull(&mut self, cursor: &VersionVector) -> Option<Batch> {
+        self.after(cursor).ok()
+    }
+
+    fn resolve(&self, keys: &[feed::FeedEntry]) -> Vec<Claim> {
+        self.resolver.resolve(keys)
+    }
 }
 
 pub(crate) fn read_floor(root: &Path) -> VersionVector {
@@ -1282,6 +1302,7 @@ pub fn brute_cell(claims: &[Claim], container: NodeId, cell: &VectorKey) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::RevisionId;
     use crate::ids::SpaceId;
     use crate::kind::Kind;
     use infinite_db_vkey::VectorKey;

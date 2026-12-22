@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Cheap cuts, feed cursors and scope commits (D-050-64, SES feedback F-14,
+F-15, F-16). No on-disk change.
+
+- Changed: `seal` no longer checkpoints. Under a `durability_window`, call
+  `Database::flush_durable` first if a cut must survive a crash.
+- `ReadTxn::cut`: the repeatable cut of a read, at once.
+- Fixed: a version vector or cut taken while a commit was finishing could
+  admit part of that commit, or a commit without one that came before it.
+- `FeedStream::cursor`: where the stream has reached, to page a catch-up
+  over several subscribes. Streams read claims a chunk at a time.
+- `last_commit(scope)` and `ScopeCommit`: the commit that last changed a
+  scope. Equal values mean nothing changed, also across a reopen.
+
 ## 0.6.0
 
 Breaking for callers on 0.5.1. 0.5.2 was never published; everything listed

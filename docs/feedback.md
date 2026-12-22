@@ -48,6 +48,9 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.1` (feature
 | F-11 | core | One sync per commit, and one buffered write per claim batch | `apply` drops from about 7 fsyncs to 1 or 2; on Windows 34 ms to an estimated 5 to 10 ms | P1 | 0.5.2 |
 | F-12 | core | `incident` filtered by kind | `edges_at(node, Some(kind))` on a hub reads only that kind | P2 | 0.5.2 |
 | F-13 | core | `live_ids` and `find_by_tag` that cost the scope, not the ledger | `list` of a small space stays µs as drafting and the code library grow | P1 | 0.5.2 |
+| F-14 | core | Per-scope commit watermark (the cut of the last commit that touched a scope) | SES's in-memory space stamps become engine reads that survive a restart and see every writer | P3 | on `main`, after 0.6.0 (D-050-64) |
+| F-15 | core | `FeedStream::cursor()` (the version vector the stream has reached) and a way to bound a catch-up | SES's ledger change feed stops rebuilding the cursor claim by claim and can page a long catch-up instead of resetting | P3 | on `main`, after 0.6.0 (D-050-64) |
+| F-16 | core | A sealed cut that does not checkpoint, or a cheap "cut now" | `pinned()` (every consistent page) stops costing a checkpoint, about 1 ms here and an fsync-bound wait on Windows | P2 | on `main`, after 0.6.0 (D-050-64) |
 
 ## 0.6.0 review (2026-12-20)
 
@@ -406,6 +409,67 @@ Update 2026-12-19, Windows release after S5: `live_ids` of a one-record
 scope was 0.3 µs, and 0.5 µs after 2,000 ids in another scope. Sealed
 `fetch_latest` of a 400-revision id was 0.6 µs. Fresh-id commit p50 was
 1.27 ms; a put on the 400-revision id was 1.19 ms.
+
+### F-14 No "last change to this scope" read (P3)
+
+Evidence, 2026-12-19: SES caches the code library's derived reading (157 ms
+to rebuild) until the library changes (ADR 0119). To know when it changed,
+`ses-graph` counts commits per space in memory, so the count resets on every
+open and cannot see another writer.
+
+Proposal: `last_commit(scope) -> Option<VersionVector>` (or a per-scope
+sequence) kept with the shard views' latest maps.
+
+SES works better because: derived values can be checked against the ledger
+itself, also across a restart or a second writer (sync in 0.5.2).
+
+Engine change: `last_commit(scope) -> Option<ScopeCommit>` (session,
+revision, vector). It is not the bare vector asked for, because an import
+can leave a vector unchanged. An id moving out of a scope counts as a
+change to it. Take it before deriving, or derive at `ScopeCommit::cut()`.
+
+### F-15 A feed stream does not show where it has reached (P3)
+
+Evidence, 2026-12-19: SES's change feed (ADR 0120) keeps a client's place as
+a version vector and calls `subscribe(&from).next_chunk(n)`. The stream tracks
+its own position but has no getter, so `ses-graph::feed` rebuilds the vector
+from each claim's session and revision. A catch-up longer than 20,000 claims
+is answered with a reset (the client reloads), because a chunk cannot say
+"stopped here, more to come" in a form SES can hand back as a cursor.
+
+Proposal: `FeedStream::cursor() -> VersionVector`, valid after each
+`next_chunk`, so a long catch-up can be paged.
+
+SES works better because: the cursor comes from the engine, not from SES's
+reading of claim stamps, and a client that was away a long time catches up in
+pages instead of reloading every open screen.
+
+Engine change: `FeedStream::cursor()`. Page with `next_chunk(n)`, keep
+`cursor()`, and go on while `remaining()` is not zero. Midway it can fall
+inside a commit; once `remaining()` is zero it does not.
+
+### F-16 Every seal is a checkpoint (P2)
+
+Evidence, 2026-12-21, 0.6.0: `seal_vector` waits for the vector and the
+indexes, then calls `checkpoint()`, which takes the commit gate and syncs
+shard tails and `commits.bin`. `ledger_bench` "pinned(): take a cut" went
+from under 1 µs on 0.5.1 to 0.98 ms. SES seals for every pinned page
+(ADR 0118), every higraph read and every as-of view; the change feed
+stopped sealing (it reads `read().version_vector()` now, 2 µs per poll).
+On Windows each checkpoint fsync is several ms, and it holds commits back
+while it runs.
+
+Proposal: a seal that only waits for the vector and the indexes (the cut is
+readable without the tail being durable), with checkpoints left to their
+own schedule; or a `read().cut()` that answers a `SealedCut` for what is
+already stable.
+
+SES works better because: consistent pages cost what live ones do again, and
+reads never queue behind a checkpoint.
+
+Engine change: both. `seal` no longer checkpoints, and `read().cut()`
+returns the cut at once. The same work fixed cuts that could hold part of a
+commit; 0.6.0 can show that through `read().version_vector()`.
 
 ## Reader (infinite-db-reader)
 

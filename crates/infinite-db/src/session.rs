@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::claim::Claim;
@@ -317,6 +317,9 @@ pub struct SessionWatermarks {
     /// Changed only while `counters` is held.
     lease: Mutex<SessionLease>,
     counters_root: PathBuf,
+    /// Commits made stable so far. A capture that sees it move starts over
+    /// (D-050-64).
+    retired_commits: AtomicU64,
 }
 
 /// Session ids handed out without a `counters.bin` write (feedback F-1 and
@@ -379,6 +382,7 @@ impl SessionWatermarks {
             }),
             counters: Mutex::new(counters),
             counters_root: root.to_path_buf(),
+            retired_commits: AtomicU64::new(0),
         }))
     }
 
@@ -433,6 +437,7 @@ impl SessionWatermarks {
 
     pub fn retire(&self, rev: RevisionId) {
         self.watermark_for(SessionId(rev.session())).retire(rev);
+        self.retired_commits.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn retire_failed(&self, rev: RevisionId, error: impl Into<String>) {
@@ -488,7 +493,35 @@ impl SessionWatermarks {
 
     /// The open sessions' stable revisions plus the folded boundary. Costs
     /// the open sessions.
+    ///
+    /// The vector is one instant: each commit is in it whole or not at all,
+    /// and with a commit come all those that returned before it began. The
+    /// ceilings are read one session at a time, so a capture that a commit
+    /// overlaps reads them again; each retry means a commit finished
+    /// (D-050-64).
     pub fn capture_version_vector(&self) -> VersionVector {
+        loop {
+            let before = self.retired_commits.load(Ordering::SeqCst);
+            let vector = self.read_ceilings();
+            if self.retired_commits.load(Ordering::SeqCst) == before {
+                return vector;
+            }
+        }
+    }
+
+    /// Make one commit of the session `watermark` tracks stable, whole. The
+    /// count moves after the ceiling and before the commit returns, so a
+    /// capture that misses this commit cannot also hold a later one.
+    fn retire_commit(
+        &self,
+        watermark: &RevisionWatermark,
+        revs: impl IntoIterator<Item = RevisionId>,
+    ) {
+        watermark.retire_all(revs);
+        self.retired_commits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn read_ceilings(&self) -> VersionVector {
         let registry = unwrap_read(&self.registry);
         VersionVector::from_sessions(
             registry
@@ -999,8 +1032,11 @@ impl WriteSession {
         Ok((checkpoint, buffered, medium))
     }
 
-    pub(crate) fn retire(&self, rev: RevisionId) {
-        self.inner.watermark.retire(rev);
+    /// Make one commit's revisions stable, all at once.
+    pub(crate) fn retire_commit(&self, revs: impl IntoIterator<Item = RevisionId>) {
+        self.inner
+            .watermarks
+            .retire_commit(&self.inner.watermark, revs);
     }
 
     pub(crate) fn retire_failed(&self, rev: RevisionId, error: impl Into<String>) {
@@ -1065,6 +1101,35 @@ mod fold_tests {
             reopened.mint_session().is_err(),
             "the end survives a reopen"
         );
+    }
+
+    #[test]
+    fn a_capture_never_holds_a_commit_without_the_one_before_it() {
+        const COMMITS: u64 = 200_000;
+        let dir = tempfile::tempdir().unwrap();
+        let watermarks = SessionWatermarks::open(dir.path()).unwrap();
+        let (first, first_wm) = watermarks.mint_session().unwrap();
+        let (second, second_wm) = watermarks.mint_session().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // `second` commits `at` only once `first` has.
+                for at in 1..=COMMITS {
+                    for watermark in [&first_wm, &second_wm] {
+                        let rev = RevisionId::legacy(at);
+                        watermark.register_outstanding(rev);
+                        watermarks.retire_commit(watermark, [rev]);
+                    }
+                }
+            });
+            loop {
+                let vector = watermarks.capture_version_vector();
+                let (first, second) = (vector.get(first), vector.get(second));
+                assert!(first >= second, "{second:?} without {first:?}");
+                if second == Some(RevisionId::legacy(COMMITS)) {
+                    break;
+                }
+            }
+        });
     }
 
     #[test]
