@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
+
+Additive for callers on 0.6.0: the public API only grows. Two behaviours
+change, both described below: `seal` no longer checkpoints, and one foreign
+writer can have several local sessions. `infinite-db-reader` 0.2.0 and
+`infinite-db-vkey` 0.6.0 work with it unchanged.
 
 Repeated imports (D-050-65).
 
