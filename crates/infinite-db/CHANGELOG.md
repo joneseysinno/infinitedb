@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.7.0
+
+Breaking for callers on 0.6.1. Answers SES feedback F-17 to F-23. Works with
+`infinite-db-vkey` 0.6.0; `infinite-db-reader` 0.3.0 requires it.
+
+Breaking changes, in short:
+
+- `OpenOptions` has a field `runtime`. A literal that names every field needs
+  `runtime: None`; one that ends in `..OpenOptions::default()` does not.
+- `ReadView` has a variant `Branch` and is `#[non_exhaustive]`.
+- `append_branch` validates claims and gives them revisions of the branch's
+  own; it kept whatever revision they came with. Unknown branches, and main,
+  fail with `EngineError::BranchNotFound`.
+- `cut_for_revision` fails with `EngineError::CommitNotRecorded`. It prints
+  the same text.
+- Opening a ledger whose `meta/commits.bin` is missing though its checkpoint
+  knows one is an error. It opened with an empty log.
+- On disk: the format version is unchanged, and 0.6.1 opens a ledger 0.7.0
+  wrote, commit notes included. Once something is written on a branch, 0.6.1
+  refuses the ledger ("truncated branch file") until 0.7.0 drops that branch.
+
+Branches (D-050-66, D-050-71).
+
+- Fixed: merging a branch brought back claims deleted on main and reported
+  conflicts on ids the branch never wrote. A merged claim lost its tags.
+- `ReadView::Branch`, `branch_view`, `open_branch_session`, `branches` and
+  `drop_branch`: read and write a branch as you do main.
+- A commit on a branch appends to its log; it rewrote the whole overlay.
+- A merge points pins on branch revisions at the revisions main got.
+
+Commits (D-050-67, D-050-68).
+
+- `commit_with` and `CommitNote`: who, why and because of what, as a claim in
+  the commit. `commit_note`, `commits_caused_by`.
+- `unrecorded_claims`, `guess_commit_spans`, `record_past_commits` and
+  `reconstructed_commits` record commits from before 0.5.1, which had no
+  commit log. `repair_commit_log` rebuilds a lost one.
+
+Reads (D-050-69).
+
+- `subscribe_where` and `FeedFilter`: a feed of some scopes and kinds.
+- `revision_where` and `history_rev`: an old revision without reading the
+  ones after it.
+
+Many ledgers (D-050-70).
+
+- `EngineRuntime` and `OpenOptions::runtime`: ledgers share threads and one
+  block cache budget. `examples/many_ledgers` measures it.
+
 ## 0.6.1
 
 Additive for callers on 0.6.0: the public API only grows. Two behaviours

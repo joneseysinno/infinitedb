@@ -15,7 +15,9 @@
 
 /// Crate version. 0.6.0 is the storage-contract core, F-1 through F-13, and
 /// claim codec v3, signatures, replication batches and compressed blocks. 0.6.1
-/// adds cheap cuts, feed cursors and scope commits, F-14 through F-16.
+/// adds cheap cuts, feed cursors and scope commits, F-14 through F-16. 0.7.0
+/// adds branches that read like cuts, commit notes, filtered feeds and shared
+/// runtimes, F-17 through F-23.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -163,7 +165,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_6_0() {
-        assert_eq!(crate::VERSION, "0.6.1");
+    fn crate_version_is_0_7_0() {
+        assert_eq!(crate::VERSION, "0.7.0");
     }
 }

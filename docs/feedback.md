@@ -51,6 +51,48 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.1` (feature
 | F-14 | core | Per-scope commit watermark (the cut of the last commit that touched a scope) | SES's in-memory space stamps become engine reads that survive a restart and see every writer | P3 | in 0.6.1 (D-050-64) |
 | F-15 | core | `FeedStream::cursor()` (the version vector the stream has reached) and a way to bound a catch-up | SES's ledger change feed stops rebuilding the cursor claim by claim and can page a long catch-up instead of resetting | P3 | in 0.6.1 (D-050-64) |
 | F-16 | core | A sealed cut that does not checkpoint, or a cheap "cut now" | `pinned()` (every consistent page) stops costing a checkpoint, about 1 ms here and an fsync-bound wait on Windows | P2 | in 0.6.1 (D-050-64) |
+| F-17 | core | Say when a commit is not recorded; record commits from before the commit log | Exact criteria history for sessions 1 to 56, after a one-time backfill | P1 | in 0.7.0 (D-050-67) |
+| F-18 | core | A branch merge applies what the branch wrote | Branches become safe to use | P1 | in 0.7.0 (D-050-66) |
+| F-19 | core | Read and write a branch; drop it | "What if?" with every suite's existing reads | P2 | in 0.7.0 (D-050-71) |
+| F-20 | core | A note and a cause on a commit | Who and why in the ledger, and "did step two run?" after a crash | P2 | in 0.7.0 (D-050-68) |
+| F-21 | core | A feed of some scopes and kinds | The watcher wakes for what it watches | P3 | in 0.7.0 (D-050-69) |
+| F-22 | core | Open ledgers share threads and a cache | One server can host one ledger per company | P2 | in 0.7.0 (D-050-70) |
+| F-23 | core | Find an old revision by tag | Version 1 of a template without reading 200 | P3 | in 0.7.0 (D-050-69) |
+| R-12 | reader | Package a subgraph with its open ends | Share a workflow without leaking a client or a rate | P2 | in 0.3.0 (D-R18) |
+| R-13 | reader | Standing rules over the feed | The six workflow signals as rules, at the cost of the change | P2 | in 0.3.0 (D-R17) |
+
+## 0.7.0 round (2026-12-23)
+
+F-17 to F-23, R-12 and R-13 are described in SES's copy of this log
+(`docs/infinite-db/feedback.md` in ses2027), whose statuses lead. What the
+work here found:
+
+* **F-17.** The records of sessions 1 to 56 were not lost. 0.5.0 never wrote
+  any. Try the backfill on a copy of the ledger first: `guess_commit_spans`
+  is a guess until someone has looked at it.
+* **F-18** was worse than logged: merging a branch with no edits revived
+  deletes on main. It also dropped tags.
+* **F-20** is a claim in the commit, not bytes in the commit record, so the
+  file format stays and a cause can be asked for.
+* **F-22** shares threads and the block cache. The rest of a small ledger's
+  memory is its indexes, so close ledgers nobody is using.
+
+4 vCPU Linux container, 2026-12-23, release build:
+
+| Operation | Before | 0.7.0 |
+| --- | --- | --- |
+| threads, 100 open ledgers | 1,400 | 10 with one runtime |
+| memory, 100 open ledgers of 1,000 claims | 366 MB | 351 MB with one runtime |
+| open one of them | 7.8 ms | 8.3 ms with one runtime |
+| commit one claim, a session each | 351 µs | 467 µs with a note |
+| commit one claim on a branch | rewrote the overlay | 130 µs |
+| rule over 5,000 members, one change | not possible | 1.2 µs |
+| the same over 50,000 | not possible | 1.9 µs |
+
+What SES can do next: pin 0.7.0 and 0.3.0 once published, run the backfill
+and drop the ADR 0122 fallback, commit with notes, subscribe with a filter,
+and turn the six signals into rules. A sum such as "payments cover the
+invoice" is not a rule; keep a tag or an edge that says so.
 
 ## 0.6.0 review (2026-12-20)
 

@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "infinite-db"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "infinite-db-reader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "infinite-db",
  "infinite-db-reader",

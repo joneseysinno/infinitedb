@@ -25,11 +25,7 @@ fn id(raw: u128) -> NodeId {
 fn step(raw: u128, status: u64, needs: &[u128]) -> Claim {
     let mut tags = TagSet::new();
     tags.insert(STATUS, status);
-    let kind = if raw.is_multiple_of(3) {
-        "gate"
-    } else {
-        "step"
-    };
+    let kind = if raw % 3 == 0 { "gate" } else { "step" };
     let claim = Claim::new(id(raw), RevisionId::ZERO, SPACE, Kind::new(kind))
         .with_payload(vec![raw as u8, status as u8])
         .with_tags(tags);

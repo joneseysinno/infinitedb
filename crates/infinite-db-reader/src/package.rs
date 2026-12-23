@@ -10,6 +10,7 @@
 //! Claim bodies are opaque to the reader (D-R16). An id or a name an
 //! application writes inside a payload travels with it unseen.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use infinite_db::claim::{Claim, Endpoint};
@@ -124,9 +125,9 @@ pub fn package(
                     }
                 }
                 // A relationship can itself have relationships.
-                if !inside.contains_key(&edge.id()) {
+                if let Entry::Vacant(place) = inside.entry(edge.id()) {
                     frontier.push(edge.id());
-                    inside.insert(edge.id(), edge);
+                    place.insert(edge);
                 }
             }
         }

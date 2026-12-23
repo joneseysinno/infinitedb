@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+Requires `infinite-db` 0.7.0, which is breaking, so the reader moves to
+0.3.0. Its own API only grows. Stored profiles are unchanged.
+
+- `standing`: rules such as "every calculation on the project is issued",
+  kept current from the feed. `StandingRules::advance` moves from cut to cut
+  and returns the roots that turned; `verdict` gives the count and the proof.
+  One change costs the links it touches (D-R17, SES feedback R-13).
+- `package`: a subgraph closed over the relationships a profile names, with
+  every end that points outside listed for the importer to bind (D-R18, SES
+  feedback R-12).
+- `ReaderError::Missing` and `ReaderError::Unbound`.
+
 ## 0.2.0
 
 Requires `infinite-db` 0.6.0, which is breaking, so the reader moves to
