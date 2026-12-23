@@ -1943,7 +1943,7 @@ impl Database {
         out
     }
 
-    fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+    pub(crate) fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
         let layout = self.layout();
         let index = layout.router.route(id);
         let loaded = layout.shards[index].view();

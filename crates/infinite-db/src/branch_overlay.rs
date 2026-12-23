@@ -13,6 +13,7 @@ use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
 use crate::lock_audit::unwrap_lock;
 use crate::merge::{IdSides, MergeResult, MergeStrategy, merge_ids_named};
+use crate::sealed_cut::{ReadView, SealedCut};
 use crate::write::Database;
 
 const REGISTRY_MAGIC: &[u8; 8] = b"IDB_BRN1";
@@ -82,9 +83,9 @@ impl BranchStore {
         for claim in claims {
             overlay.entry(claim.id()).or_default().push(claim);
         }
-        let snapshot = overlay.clone();
-        drop(state);
-        write_overlay(&overlay_path(&self.root, branch), &snapshot)
+        // Written under the lock: of two appends at once, the file must end
+        // up with both.
+        write_overlay(&overlay_path(&self.root, branch), overlay)
     }
 
     pub fn latest(&self, branch: BranchId) -> BTreeMap<NodeId, Claim> {
@@ -131,20 +132,15 @@ impl BranchStore {
             return Err(BranchError::NotFound(branch));
         }
         let source = self_latest(&state, branch);
-        let mut ids: Vec<NodeId> = source.keys().copied().collect();
-        for id in target.keys() {
-            if !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        ids.sort();
-        let rows = ids
+        // Only what the branch wrote: an id it never touched is not one it
+        // deleted (D-050-66).
+        let rows = source
             .into_iter()
-            .map(|id| IdSides {
+            .map(|(id, source)| IdSides {
                 id,
                 base: base.get(&id).cloned(),
                 target: target.get(&id).cloned(),
-                source: source.get(&id).cloned(),
+                source: Some(source),
             })
             .collect();
         Ok(merge_ids_named(rows, strategy, names))
@@ -327,6 +323,11 @@ impl Database {
         Ok(self.branches.append(branch, claims)?)
     }
 
+    /// Bring what `branch` wrote back into main.
+    ///
+    /// Only ids the branch wrote are looked at, and only claims that change
+    /// main are written and returned in `applied`. A delete on one side and
+    /// a change on the other is a conflict. Merging again writes nothing.
     pub fn merge_branch(
         &self,
         branch: BranchId,
@@ -336,34 +337,25 @@ impl Database {
             .branches
             .get(branch)
             .ok_or_else(|| crate::engine_error::EngineError::Intent("branch not found".into()))?;
+        // Each id's state at the fork and now, deletes included. An id main
+        // buried must reach the merge as buried, not as its last live
+        // revision.
+        let fork = match info.head {
+            0 => None,
+            head => Some(SealedCut::from_vector(self.open_snapshot(head)?.vector)),
+        };
         let mut base = BTreeMap::new();
-        if info.head != 0 {
-            let snapshot = self.open_snapshot(info.head)?;
-            for scope in &snapshot.scopes {
-                for claim in self.query_snapshot(&snapshot, *scope) {
-                    base.entry(claim.id())
-                        .and_modify(|current: &mut Claim| {
-                            if claim.revision() > current.revision() {
-                                *current = claim.clone();
-                            }
-                        })
-                        .or_insert(claim);
-                }
-            }
-        }
         let mut target = BTreeMap::new();
-        for claim in self.export_claims() {
-            if claim.tombstone() {
-                continue;
+        for id in self.branches.latest(branch).into_keys() {
+            if let Some(claim) = fork
+                .as_ref()
+                .and_then(|cut| self.latest_admitted(id, ReadView::Sealed(cut)))
+            {
+                base.insert(id, claim);
             }
-            target
-                .entry(claim.id())
-                .and_modify(|current: &mut Claim| {
-                    if claim.revision() > current.revision() {
-                        *current = claim.clone();
-                    }
-                })
-                .or_insert(claim);
+            if let Some(claim) = self.latest_admitted(id, ReadView::Live) {
+                target.insert(id, claim);
+            }
         }
         let result = self
             .branches
@@ -380,6 +372,8 @@ impl Database {
             let session = self.open_session()?;
             let mut applied = Vec::with_capacity(result.applied.len());
             for claim in result.applied {
+                // Written here now, whatever import the branch copied it from.
+                let claim = claim.with_origin(None);
                 let revision = self.assert_claim(&session, claim.clone())?;
                 applied.push(claim.at_revision(revision));
             }
