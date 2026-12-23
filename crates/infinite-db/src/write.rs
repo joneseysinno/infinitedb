@@ -168,12 +168,6 @@ impl Database {
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
         let recovered = open::recover(path.as_ref(), options)?;
-        let block_cache = Arc::new(crate::block_cache::BlockCache::new(
-            recovered
-                .options
-                .block_cache_bytes
-                .or(recovered.options.memory_budget.map(|b| b / 2)),
-        ));
         let window = match recovered.options.durability_window {
             Some(window)
                 if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
@@ -199,13 +193,28 @@ impl Database {
                 .max(recovered.tails.len()),
             n => n,
         };
-        let io_pool = crate::write_queue::IoPool::start(io_threads)?;
         // Shards load under the tag filter the last open settled on, so an
         // unchanged plan builds the tag index once (D-050-56).
         let partitions = match recovered.options.index_partitions {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
             n => n,
         };
+        let runtime = match &recovered.options.runtime {
+            Some(shared) => shared.clone(),
+            None => crate::runtime::EngineRuntime::private(
+                io_threads,
+                partitions.clamp(1, crate::index::MAX_INDEX_PARTITIONS),
+            )?,
+        };
+        let io_pool = Arc::clone(runtime.io());
+        let block_cache = Arc::new(
+            runtime.cache(
+                recovered
+                    .options
+                    .block_cache_bytes
+                    .or(recovered.options.memory_budget.map(|b| b / 2)),
+            ),
+        );
         // Index rows past the memory budget go to sorted runs: half of it
         // for incidence (D-050-58), half for tags and scopes (D-050-60).
         let (spill, key_spill) = crate::index::spill_for(
@@ -239,7 +248,7 @@ impl Database {
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
-        let commits = CommitLog::open(&recovered.root)?;
+        let commits = CommitLog::open_in(&recovered.root, runtime.logs())?;
         let floor = crate::index::read_floor(&recovered.root);
         let db = Self {
             root: recovered.root,
@@ -256,6 +265,7 @@ impl Database {
             block_cache,
             branches,
             indexes: Indexes::new(
+                runtime.index(),
                 partitions,
                 recovered.options.reverse_index.clone(),
                 spill,
@@ -792,13 +802,14 @@ impl Database {
         for shard in &layout.shards {
             let view = shard.view();
             for (id, rows) in view.revisions.iter() {
-                out.extend(rows.iter().map(|meta| {
-                    crate::commit_backfill::UnrecordedClaim {
-                        session: meta.session,
-                        revision: meta.revision,
-                        id: *id,
-                    }
-                }));
+                out.extend(
+                    rows.iter()
+                        .map(|meta| crate::commit_backfill::UnrecordedClaim {
+                            session: meta.session,
+                            revision: meta.revision,
+                            id: *id,
+                        }),
+                );
             }
         }
         out

@@ -8,9 +8,10 @@
 //! Eviction only drops the cache's own `Arc`: a reader holding decoded
 //! claims keeps them until the reader lets go. With no budget the cache
 //! keeps nothing itself; every block stays pinned in its handle, as before,
-//! and the cache only counts the bytes.
+//! and the cache only counts the bytes. Databases opened with one
+//! [`crate::runtime::EngineRuntime`] can share a budget (D-050-70).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,19 +44,71 @@ struct Entry {
     used: u64,
 }
 
+/// A page of one of the databases that share a pool.
+type PoolKey = (u64, PageKey);
+
 #[derive(Default)]
 struct State {
-    entries: HashMap<PageKey, Entry>,
+    entries: HashMap<PoolKey, Entry>,
+    /// Entries by last use, oldest first. Ticks are never reused.
+    by_use: BTreeMap<u64, PoolKey>,
     resident: u64,
     tick: u64,
+    next_member: u64,
 }
 
-pub struct BlockCache {
-    budget: Option<u64>,
+impl State {
+    fn touch(&mut self, key: PoolKey) -> Option<Arc<[Claim]>> {
+        self.tick += 1;
+        let entry = self.entries.get_mut(&key)?;
+        self.by_use.remove(&entry.used);
+        entry.used = self.tick;
+        self.by_use.insert(self.tick, key);
+        Some(Arc::clone(&entry.claims))
+    }
+
+    fn remove(&mut self, key: &PoolKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.by_use.remove(&entry.used);
+            self.resident -= entry.bytes;
+        }
+    }
+}
+
+/// The pages of every database that shares one budget (D-050-70).
+pub(crate) struct CachePool {
+    budget: u64,
     state: Mutex<State>,
+}
+
+impl CachePool {
+    pub(crate) fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub(crate) fn resident(&self) -> u64 {
+        self.state().resident
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("block cache lock")
+    }
+}
+
+/// One database's view of the cache it keeps its pages in: a pool of its
+/// own, or one it shares.
+pub struct BlockCache {
+    /// `None` is unbounded.
+    pool: Option<Arc<CachePool>>,
+    /// Which pages in the pool are this database's.
+    member: u64,
     pinned: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Evictions this database's inserts caused, whoever's pages went.
     evictions: AtomicU64,
 }
 
@@ -63,9 +116,22 @@ impl BlockCache {
     /// `None` is unbounded. `Some(0)` keeps no decoded block past the read
     /// that needed it.
     pub fn new(budget: Option<u64>) -> Self {
+        Self::member_of(budget.map(|budget| Arc::new(CachePool::new(budget))))
+    }
+
+    pub(crate) fn in_pool(pool: &Arc<CachePool>) -> Self {
+        Self::member_of(Some(Arc::clone(pool)))
+    }
+
+    fn member_of(pool: Option<Arc<CachePool>>) -> Self {
+        let member = pool.as_ref().map_or(0, |pool| {
+            let mut state = pool.state();
+            state.next_member += 1;
+            state.next_member
+        });
         Self {
-            budget,
-            state: Mutex::new(State::default()),
+            pool,
+            member,
             pinned: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -74,15 +140,25 @@ impl BlockCache {
     }
 
     pub fn is_bounded(&self) -> bool {
-        self.budget.is_some()
+        self.pool.is_some()
     }
 
+    /// The bytes and pages are this database's; the budget is the pool's.
     pub fn stats(&self) -> BlockCacheStats {
-        let state = self.state.lock().expect("block cache lock");
+        let (bytes, pages) = self.pool.as_ref().map_or((0, 0), |pool| {
+            let state = pool.state();
+            state
+                .entries
+                .iter()
+                .filter(|((member, _), _)| *member == self.member)
+                .fold((0, 0), |(bytes, pages), (_, entry)| {
+                    (bytes + entry.bytes, pages + 1)
+                })
+        });
         BlockCacheStats {
-            budget_bytes: self.budget,
-            resident_bytes: state.resident + self.pinned.load(Ordering::Relaxed),
-            resident_pages: state.entries.len() as u64,
+            budget_bytes: self.pool.as_ref().map(|pool| pool.budget),
+            resident_bytes: bytes + self.pinned.load(Ordering::Relaxed),
+            resident_pages: pages,
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
@@ -107,61 +183,50 @@ impl BlockCache {
     }
 
     fn get(&self, key: PageKey) -> Option<Arc<[Claim]>> {
-        let mut state = self.state.lock().expect("block cache lock");
-        state.tick += 1;
-        let tick = state.tick;
-        let entry = state.entries.get_mut(&key)?;
-        entry.used = tick;
-        Some(Arc::clone(&entry.claims))
+        self.pool.as_ref()?.state().touch((self.member, key))
     }
 
     /// Cache a page, then evict least recently used pages past the budget.
     /// A page larger than the whole budget is not kept.
     pub fn insert(&self, id: PageKey, claims: Arc<[Claim]>) {
-        let Some(budget) = self.budget else {
+        let Some(pool) = &self.pool else {
             return;
         };
         let bytes = claims.iter().map(approx_claim_bytes).sum::<u64>()
             + (claims.len() * std::mem::size_of::<Claim>()) as u64;
-        let mut state = self.state.lock().expect("block cache lock");
-        if bytes > budget {
+        if bytes > pool.budget {
             return;
         }
+        let key = (self.member, id);
+        let mut state = pool.state();
+        state.remove(&key);
         state.tick += 1;
-        let tick = state.tick;
-        if let Some(old) = state.entries.insert(
-            id,
+        let used = state.tick;
+        state.entries.insert(
+            key,
             Entry {
                 claims,
                 bytes,
-                used: tick,
+                used,
             },
-        ) {
-            state.resident -= old.bytes;
-        }
+        );
+        state.by_use.insert(used, key);
         state.resident += bytes;
-        while state.resident > budget {
-            let Some(victim) = state
-                .entries
-                .iter()
-                .filter(|(key, _)| **key != id)
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-            else {
+        // The new page fits the budget and is the newest, so it stays.
+        while state.resident > pool.budget {
+            let Some((_, victim)) = state.by_use.first_key_value() else {
                 break;
             };
-            if let Some(entry) = state.entries.remove(&victim) {
-                state.resident -= entry.bytes;
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+            let victim = *victim;
+            state.remove(&victim);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Drop a page without counting an eviction (its handle pinned it).
     pub fn forget(&self, key: PageKey) {
-        let mut state = self.state.lock().expect("block cache lock");
-        if let Some(entry) = state.entries.remove(&key) {
-            state.resident -= entry.bytes;
+        if let Some(pool) = &self.pool {
+            pool.state().remove(&(self.member, key));
         }
     }
 
@@ -181,6 +246,25 @@ impl BlockCache {
                 Ok(_) => break,
                 Err(seen) => now = seen,
             }
+        }
+    }
+}
+
+impl Drop for BlockCache {
+    /// A closed database's pages leave a shared pool at once.
+    fn drop(&mut self) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let mut state = pool.state();
+        let own: Vec<PoolKey> = state
+            .entries
+            .keys()
+            .filter(|(member, _)| *member == self.member)
+            .copied()
+            .collect();
+        for key in own {
+            state.remove(&key);
         }
     }
 }
@@ -232,5 +316,22 @@ mod tests {
         cache.insert(id(1), Arc::clone(&held));
         assert!(cache.get(id(1)).is_none());
         assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn databases_in_one_pool_share_its_budget_and_not_their_pages() {
+        let one = bytes(&block(1));
+        let pool = Arc::new(CachePool::new(one * 2));
+        let busy = BlockCache::in_pool(&pool);
+        let idle = BlockCache::in_pool(&pool);
+        idle.insert(id(1), block(1));
+        assert!(busy.get(id(1)).is_none(), "the same block id elsewhere");
+        busy.insert(id(1), block(2));
+        busy.insert(id(2), block(3));
+        assert!(idle.get(id(1)).is_none(), "the idle one made room");
+        assert_eq!(busy.stats().resident_pages, 2);
+        assert_eq!(pool.resident(), one * 2);
+        drop(busy);
+        assert_eq!(pool.resident(), 0);
     }
 }

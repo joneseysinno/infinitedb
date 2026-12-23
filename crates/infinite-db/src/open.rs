@@ -116,6 +116,13 @@ pub struct OpenOptions {
     /// longer open it. `Some(false)` creates a database with plain blocks;
     /// once a database compresses, it keeps compressing.
     pub block_compression: Option<bool>,
+    /// Threads and cache to share with other open databases (D-050-70).
+    /// `None` (the default) starts threads for this one alone. With a
+    /// runtime, `io_threads` is ignored, `index_partitions` says how the
+    /// index is divided and not how many threads derive it, and the
+    /// runtime's cache budget, if it has one, replaces `block_cache_bytes`
+    /// and the cache's share of `memory_budget`. Not stored.
+    pub runtime: Option<crate::runtime::EngineRuntime>,
 }
 
 impl Default for OpenOptions {
@@ -137,6 +144,7 @@ impl Default for OpenOptions {
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
+            runtime: None,
         }
     }
 }

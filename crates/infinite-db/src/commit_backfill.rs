@@ -226,24 +226,25 @@ fn with_past_commits(records: Vec<CommitRecord>, spans: &[CommitSpan]) -> Vec<Co
     let mut out: Vec<CommitRecord> = Vec::with_capacity(records.len() + spans.len());
     let mut past = VersionVector::default();
     let mut waiting = spans.iter().peekable();
-    let mut place = |out: &mut Vec<CommitRecord>, past: &mut VersionVector, before: Option<RevisionId>| {
-        while let Some(span) =
-            waiting.next_if(|span| before.is_none_or(|before| span.last < before))
-        {
-            let mut vector = out
-                .last()
-                .map(|record| record.vector.clone())
-                .unwrap_or_default();
-            vector.raise(span.session, span.last);
-            past.raise(span.session, span.last);
-            out.push(CommitRecord {
-                session: span.session,
-                first: span.first,
-                last: span.last,
-                vector,
-            });
-        }
-    };
+    let mut place =
+        |out: &mut Vec<CommitRecord>, past: &mut VersionVector, before: Option<RevisionId>| {
+            while let Some(span) =
+                waiting.next_if(|span| before.is_none_or(|before| span.last < before))
+            {
+                let mut vector = out
+                    .last()
+                    .map(|record| record.vector.clone())
+                    .unwrap_or_default();
+                vector.raise(span.session, span.last);
+                past.raise(span.session, span.last);
+                out.push(CommitRecord {
+                    session: span.session,
+                    first: span.first,
+                    last: span.last,
+                    vector,
+                });
+            }
+        };
     for mut record in records {
         place(&mut out, &mut past, Some(record.last));
         for (session, revision) in past.iter() {

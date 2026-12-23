@@ -84,6 +84,12 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     // cross-replica import, export or origin lookup takes them, never a
     // session's own commit.
     "replica.rs",
+    // Who runs next on the index and log threads, and one worker's own
+    // state (D-050-70). A commit takes the ready queue's lock to wake a
+    // worker, as sending on the channel takes the channel's.
+    "task_pool.rs",
+    // Holds the signal that the log's worker has stopped, for drop.
+    "commit_log.rs",
 ];
 
 #[test]
