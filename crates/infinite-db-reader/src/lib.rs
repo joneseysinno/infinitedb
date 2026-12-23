@@ -43,7 +43,7 @@ pub use cache::SealCache;
 pub use claim_graph::{ClaimGraph, Edge, End};
 #[cfg(feature = "fixtures")]
 pub use mono::sealed_probe;
-pub use mono::{Live, MonoClass, Sealed};
+pub use mono::{Basis, Live, MonoClass, Sealed};
 pub use package::{Package, PackageProfile, package};
 pub use profile::Profile;
 #[cfg(feature = "incremental")]
@@ -115,12 +115,6 @@ impl From<EngineError> for ReaderError {
     fn from(value: EngineError) -> Self {
         Self::Engine(value)
     }
-}
-
-/// Identity of a cut for caches. The core keeps the ceiling private, so the
-/// debug form is the stable key available without a core change (G-R-CORE).
-pub(crate) fn cut_key(cut: &infinite_db::SealedCut) -> String {
-    format!("{cut:?}")
 }
 
 #[cfg(test)]

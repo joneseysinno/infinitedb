@@ -20,6 +20,7 @@ use crate::mono::Sealed;
 #[cfg(feature = "higraph")]
 use crate::pool::DescentPool;
 use crate::profile::Profile;
+use crate::source::{Admitted, latest};
 
 /// Plug an inner root into an outer site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +198,8 @@ pub fn compose(
         }
     }
     claims.extend(fuse_links(outer, inner, &profile, &mut report));
-    let admitted = crate::source::admit(&claims, &cut);
+    // Read from two views at this cut or branch, so admitted already.
+    let admitted = Admitted::from_cut_claims(latest(&claims), &cut);
     let view = Bigraph::read(&admitted, &profile);
     let (view, _) = view.into_parts();
     outer_sealed.map_ref(|_| (view, report))

@@ -1,9 +1,10 @@
 //! Live and sealed answers (D-R7).
 //!
-//! A sealed value is constructed only from a [`SealedCut`]. Combinators join
+//! A sealed value is constructed only from a [`Basis`]. Combinators join
 //! their classes: one `NeedsSeal` step seals the pipeline.
 
-use infinite_db::{NodeId, SealedCut};
+use infinite_db::branch::BranchId;
+use infinite_db::{BranchView, NodeId, SealedCut};
 
 /// A structural answer, or a conflict the reader refuses to repair (D-R8).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,19 +49,76 @@ impl<T> Live<T> {
     }
 }
 
+/// What a sealed answer was read at: a cut of main, or a branch as it was.
+///
+/// Two answers go together, and a cached one may be served, only when their
+/// bases are equal. A branch differs from main at its fork, and from itself
+/// before its last commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Basis {
+    main: SealedCut,
+    /// The branch and how many revisions it held. Branch ids are not used
+    /// again and a branch only gains revisions, so the pair names one state.
+    branch: Option<(BranchId, usize)>,
+}
+
+impl Basis {
+    /// The cut of main. For a branch, main at the fork: claims the branch
+    /// wrote are not in it.
+    pub fn main(&self) -> &SealedCut {
+        &self.main
+    }
+
+    /// The branch, if the answer was read on one.
+    pub fn branch(&self) -> Option<BranchId> {
+        self.branch.map(|(id, _)| id)
+    }
+}
+
+impl From<&SealedCut> for Basis {
+    fn from(cut: &SealedCut) -> Self {
+        Self {
+            main: cut.clone(),
+            branch: None,
+        }
+    }
+}
+
+impl From<&BranchView> for Basis {
+    fn from(view: &BranchView) -> Self {
+        let revisions = view.changed().map(|id| view.revisions(id).len()).sum();
+        Self {
+            main: view.base().clone(),
+            branch: Some((view.branch(), revisions)),
+        }
+    }
+}
+
+impl From<&Basis> for Basis {
+    fn from(basis: &Basis) -> Self {
+        basis.clone()
+    }
+}
+
+impl PartialEq<SealedCut> for Basis {
+    fn eq(&self, cut: &SealedCut) -> bool {
+        self.branch.is_none() && self.main == *cut
+    }
+}
+
 /// An answer fixed at a cut. There is no constructor that omits the cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed<T> {
     value: T,
-    cut: SealedCut,
+    cut: Basis,
 }
 
 impl<T> Sealed<T> {
     /// Fix `value` at `cut`. Crate-private so a caller cannot stamp an arbitrary cut (D-R7).
-    pub(crate) fn new(value: T, cut: &SealedCut) -> Self {
+    pub(crate) fn new(value: T, cut: impl Into<Basis>) -> Self {
         Self {
             value,
-            cut: cut.clone(),
+            cut: cut.into(),
         }
     }
 
@@ -69,13 +127,13 @@ impl<T> Sealed<T> {
         &self.value
     }
 
-    /// The cut the answer was computed at.
-    pub fn cut(&self) -> &SealedCut {
+    /// The cut, or the branch, the answer was computed at.
+    pub fn cut(&self) -> &Basis {
         &self.cut
     }
 
     /// Unwrap the answer and its cut.
-    pub fn into_parts(self) -> (T, SealedCut) {
+    pub fn into_parts(self) -> (T, Basis) {
         (self.value, self.cut)
     }
 

@@ -13,16 +13,17 @@ use infinite_db::kind::Kind;
 use infinite_db::reader_sdk::FeedConsumer;
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{FeedError, InfiniteDb, NodeId, ReadView, SpaceId};
+use infinite_db::{BranchView, FeedError, InfiniteDb, NodeId, ReadView, SpaceId};
 
 use crate::ReaderError;
+use crate::mono::Basis;
 
 /// Claims [`SealedCut::admits`] has already filtered. Family constructors that
 /// seal a view take this, not a raw slice (D-R7).
 #[derive(Debug, Clone)]
 pub struct Admitted {
     claims: Vec<Claim>,
-    cut: SealedCut,
+    cut: Basis,
 }
 
 impl Admitted {
@@ -31,21 +32,22 @@ impl Admitted {
         &self.claims
     }
 
-    /// The cut that admitted these claims.
-    pub fn cut(&self) -> &SealedCut {
+    /// The cut, or the branch, that admitted these claims.
+    pub fn cut(&self) -> &Basis {
         &self.cut
     }
 
-    /// Claims that already came from a source at `cut`.
+    /// Claims that already came from a source at `cut`: a [`SealedCut`], a
+    /// [`BranchView`], or the [`Self::cut`] of what was loaded.
     ///
     /// The caller promises the slice is latest-live and already admitted.
     /// This does not run [`SealedCut::admits`] again.
-    pub fn from_cut_claims(claims: Vec<Claim>, cut: &SealedCut) -> Self {
+    pub fn from_cut_claims(claims: Vec<Claim>, cut: impl Into<Basis>) -> Self {
         let mut claims = claims;
         claims.sort_by_key(Claim::id);
         Self {
             claims,
-            cut: cut.clone(),
+            cut: cut.into(),
         }
     }
 }
@@ -67,7 +69,7 @@ pub fn admit(claims: &[Claim], cut: &SealedCut) -> Admitted {
         .collect();
     Admitted {
         claims: latest(&kept),
-        cut: cut.clone(),
+        cut: cut.into(),
     }
 }
 
@@ -154,15 +156,23 @@ impl CutSource {
     /// and `fetch_latest`. An unscoped load still bootstraps the cut.
     pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
         let claims = if let Some(scopes) = &self.scopes {
-            load_scopes(db, &self.cut, scopes)?
+            load_scopes(db, ReadView::Sealed(&self.cut), scopes)
         } else {
             let (base, _) = db.bootstrap(&self.cut)?;
             latest(&base)
         };
         Ok(Admitted {
             claims,
-            cut: self.cut.clone(),
+            cut: (&self.cut).into(),
         })
+    }
+
+    /// Load the latest live claims of `scopes` as `branch` has them.
+    pub fn load_branch(db: &InfiniteDb, branch: &BranchView, scopes: &[SpaceId]) -> Admitted {
+        Admitted {
+            claims: load_scopes(db, ReadView::Branch(branch), scopes),
+            cut: branch.into(),
+        }
     }
 }
 
@@ -185,10 +195,28 @@ impl EndScopeSource {
     /// its id an endpoint others can use, so the load runs to a fixpoint:
     /// the answer does not depend on id order (M10).
     pub fn load(&self, db: &InfiniteDb) -> Result<Admitted, ReaderError> {
+        let claims = Self::claims_at(db, ReadView::Sealed(&self.cut), &self.node_scopes)?;
+        Ok(Admitted::from_cut_claims(claims, &self.cut))
+    }
+
+    /// [`Self::load`], as `branch` has the nodes and relationships.
+    pub fn load_branch(
+        db: &InfiniteDb,
+        branch: &BranchView,
+        node_scopes: &[SpaceId],
+    ) -> Result<Admitted, ReaderError> {
+        let claims = Self::claims_at(db, ReadView::Branch(branch), node_scopes)?;
+        Ok(Admitted::from_cut_claims(claims, branch))
+    }
+
+    fn claims_at(
+        db: &InfiniteDb,
+        view: ReadView<'_>,
+        node_scopes: &[SpaceId],
+    ) -> Result<Vec<Claim>, ReaderError> {
         use std::collections::{BTreeMap, BTreeSet};
-        let nodes = load_scopes(db, &self.cut, &self.node_scopes)?;
+        let nodes = load_scopes(db, view, node_scopes);
         let mut ids: BTreeSet<NodeId> = nodes.iter().map(Claim::id).collect();
-        let view = ReadView::Sealed(&self.cut);
         let mut claims = nodes;
         let mut frontier: Vec<NodeId> = ids.iter().copied().collect();
         let mut seen_edges: BTreeSet<NodeId> = BTreeSet::new();
@@ -229,16 +257,11 @@ impl EndScopeSource {
         }
         claims.sort_by_key(Claim::id);
         claims.dedup_by_key(|claim| claim.id());
-        Ok(Admitted::from_cut_claims(claims, &self.cut))
+        Ok(claims)
     }
 }
 
-fn load_scopes(
-    db: &InfiniteDb,
-    cut: &SealedCut,
-    scopes: &[SpaceId],
-) -> Result<Vec<Claim>, ReaderError> {
-    let view = ReadView::Sealed(cut);
+fn load_scopes(db: &InfiniteDb, view: ReadView<'_>, scopes: &[SpaceId]) -> Vec<Claim> {
     let mut claims = Vec::new();
     for scope in scopes {
         for id in db.live_ids(*scope, None, view) {
@@ -249,7 +272,7 @@ fn load_scopes(
     }
     claims.sort_by_key(Claim::id);
     claims.dedup_by_key(|claim| claim.id());
-    Ok(claims)
+    claims
 }
 
 /// Claims a frame admits in one scope at a cut.
@@ -273,7 +296,7 @@ impl FrameSource {
         let claims: Vec<Claim> = resolved.into_iter().map(|row| row.claim).collect();
         Ok(Admitted {
             claims: latest(&claims),
-            cut: self.cut.clone(),
+            cut: (&self.cut).into(),
         })
     }
 
@@ -282,7 +305,7 @@ impl FrameSource {
         let claims = db.iterate_kind(self.frame, self.scope, kind, &self.cut)?;
         Ok(Admitted {
             claims: latest(&claims),
-            cut: self.cut.clone(),
+            cut: (&self.cut).into(),
         })
     }
 }

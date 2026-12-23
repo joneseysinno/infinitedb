@@ -3,7 +3,14 @@
 ## 0.3.0
 
 Requires `infinite-db` 0.7.0, which is breaking, so the reader moves to
-0.3.0. Its own API only grows. Stored profiles are unchanged.
+0.3.0. Stored profiles are unchanged.
+
+- Changed: `Sealed::cut`, `Sealed::into_parts` and `Admitted::cut` give a
+  `Basis`, which is a cut of main or a branch at one state. It compares with
+  a `SealedCut`; `Basis::main` has the cut itself.
+- `EndScopeSource::load_branch` and `CutSource::load_branch`: every family
+  reads a branch. Combining a branch's answer with main's is a
+  `CutMismatch`, and `SealCache` keeps them apart (SES feedback R-14).
 
 - `standing`: rules such as "every calculation on the project is issued",
   kept current from the feed. `StandingRules::advance` moves from cut to cut

@@ -1,13 +1,12 @@
 //! Seal-keyed cache (R22).
 //!
-//! A value stored at one cut is never returned for another cut
+//! A value stored at one cut, or one state of a branch, is never returned
+//! for another
 //! (INV-R-SEALED-REPEAT).
 
 use std::collections::{BTreeMap, VecDeque};
 
-use infinite_db::SealedCut;
-
-use crate::cut_key;
+use crate::mono::Basis;
 
 /// LRU cache of sealed answers.
 #[derive(Debug, Clone)]
@@ -35,7 +34,7 @@ impl<T> SealCache<T> {
     }
 
     /// The value stored for this view, profile revision, and cut.
-    pub fn get(&mut self, view: &str, profile_rev: u64, cut: &SealedCut) -> Option<&T> {
+    pub fn get(&mut self, view: &str, profile_rev: u64, cut: impl Into<Basis>) -> Option<&T> {
         let key = key(view, profile_rev, cut);
         if self.entries.contains_key(&key) {
             self.touch(&key);
@@ -45,7 +44,7 @@ impl<T> SealCache<T> {
     }
 
     /// Store `value`. A different cut does not overwrite this one.
-    pub fn insert(&mut self, view: &str, profile_rev: u64, cut: &SealedCut, value: T) {
+    pub fn insert(&mut self, view: &str, profile_rev: u64, cut: impl Into<Basis>, value: T) {
         if self.cap == 0 {
             return;
         }
@@ -84,10 +83,12 @@ impl<T> SealCache<T> {
     }
 }
 
-fn key(view: &str, profile_rev: u64, cut: &SealedCut) -> Key {
+fn key(view: &str, profile_rev: u64, cut: impl Into<Basis>) -> Key {
     Key {
         view: view.to_string(),
         profile_rev,
-        cut: cut_key(cut),
+        // The core keeps the ceiling private, so the debug form is the
+        // stable key available without a core change (G-R-CORE).
+        cut: format!("{:?}", cut.into()),
     }
 }
