@@ -130,6 +130,33 @@ impl InfiniteDb {
         self.inner.commit(session)
     }
 
+    /// [`Self::commit`] with a note of who and why. See
+    /// [`Database::commit_with`].
+    pub fn commit_with(
+        &self,
+        session: &WriteSession,
+        note: &crate::commit_note::CommitNote,
+    ) -> Result<(IntentCommitOutcome, NodeId), EngineError> {
+        self.inner.commit_with(session, note)
+    }
+
+    /// The note of the commit that published `revision`.
+    pub fn commit_note(
+        &self,
+        session: crate::hlc::SessionId,
+        revision: RevisionId,
+    ) -> Result<Option<crate::commit_note::StoredNote>, EngineError> {
+        self.inner.commit_note(session, revision)
+    }
+
+    /// Notes of the commits that name `cause` as their cause.
+    pub fn commits_caused_by(
+        &self,
+        cause: NodeId,
+    ) -> Result<Vec<crate::commit_note::StoredNote>, EngineError> {
+        self.inner.commits_caused_by(cause)
+    }
+
     /// Last checkpoint or post-publish commit-log failure, if any.
     pub fn checkpoint_health(&self) -> Option<String> {
         self.inner.checkpoint_health()
@@ -183,6 +210,27 @@ impl InfiniteDb {
     /// Revisions of `id` since the last tombstone, oldest first.
     pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
         self.inner.history(id, view)
+    }
+
+    /// [`Self::history`] newest first, reading each claim when asked for.
+    pub fn history_rev(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        self.inner.history_rev(id, view)
+    }
+
+    /// The latest revision of `id` that carried `tag` = `value`. See
+    /// [`Database::revision_where`].
+    pub fn revision_where(
+        &self,
+        id: NodeId,
+        tag: crate::tags::TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Option<Claim> {
+        self.inner.revision_where(id, tag, value, view)
     }
 
     /// Live ids in `scope`. Latest revision wins; a tombstone means absent.
@@ -309,6 +357,16 @@ impl InfiniteDb {
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {
         self.inner.subscribe(cursor)
+    }
+
+    /// A stream of only what `filter` passes. See
+    /// [`Database::subscribe_where`].
+    pub fn subscribe_where(
+        &self,
+        cursor: &VersionVector,
+        filter: crate::feed::FeedFilter,
+    ) -> Result<FeedStream, FeedError> {
+        self.inner.subscribe_where(cursor, filter)
     }
 
     pub fn bootstrap(&self, cut: &SealedCut) -> Result<(Vec<Claim>, FeedStream), FeedError> {

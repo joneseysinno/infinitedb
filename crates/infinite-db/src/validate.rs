@@ -89,6 +89,8 @@ pub enum ValidateError {
     /// An `idb:kind_definition` claim whose payload is not a definition
     /// (CF9).
     KindDefinitionMalformed(crate::kind_definition::KindDefinitionError),
+    /// An `idb:commit_note` claim of the wrong shape, and what is wrong.
+    CommitNoteMalformed(&'static str),
     /// General world time ends before it starts (CF8).
     InvalidWorldTime {
         from_ms: i64,
@@ -245,6 +247,10 @@ pub fn validate_claim(claim: &Claim, catalog: &CatalogSnapshot) -> Result<(), Va
             crate::kind_definition::KindDefinitionClaim::decode(claim.payload())
                 .map(|_| ())
                 .map_err(ValidateError::KindDefinitionMalformed)
+        }
+        Some(SystemKind::CommitNote) if !claim.tombstone() => {
+            crate::commit_note::validate(claim)?;
+            validate_generic(claim)
         }
         None if kind.starts_with(SYSTEM_KIND_PREFIX) => Err(ValidateError::ReservedKind {
             kind: kind.to_string(),

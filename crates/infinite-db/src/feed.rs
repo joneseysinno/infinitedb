@@ -3,8 +3,12 @@
 //! A stream opened at a cursor keeps pulling claims admitted after that cursor,
 //! so a reader follows later commits without subscribing again.
 
+use std::collections::BTreeSet;
+
 use crate::claim::Claim;
+use crate::ids::SpaceId;
 use crate::index::feed::FeedEntry;
+use crate::kind::Kind;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +33,50 @@ impl std::fmt::Display for FeedError {
 }
 
 impl std::error::Error for FeedError {}
+
+/// Which claims a stream hands out: those in one of `scopes` and of one of
+/// `kinds`. `None` leaves that side open.
+///
+/// A revision also passes when the one it replaced would have, so a delete
+/// without the old kind and a claim that moved out of the scope are both
+/// seen (D-050-69).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeedFilter {
+    pub scopes: Option<BTreeSet<SpaceId>>,
+    pub kinds: Option<BTreeSet<Kind>>,
+}
+
+impl FeedFilter {
+    pub fn scopes(scopes: impl IntoIterator<Item = SpaceId>) -> Self {
+        Self {
+            scopes: Some(scopes.into_iter().collect()),
+            kinds: None,
+        }
+    }
+
+    pub fn kinds(kinds: impl IntoIterator<Item = Kind>) -> Self {
+        Self {
+            scopes: None,
+            kinds: Some(kinds.into_iter().collect()),
+        }
+    }
+
+    pub fn and_kinds(mut self, kinds: impl IntoIterator<Item = Kind>) -> Self {
+        self.kinds = Some(kinds.into_iter().collect());
+        self
+    }
+
+    pub fn passes(&self, scope: SpaceId, kind: &Kind) -> bool {
+        self.scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.contains(&scope))
+            && self.kinds.as_ref().is_none_or(|kinds| kinds.contains(kind))
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.scopes.is_none() && self.kinds.is_none()
+    }
+}
 
 /// One stretch of the feed: every key after the cursor it was pulled at.
 pub(crate) struct Batch {

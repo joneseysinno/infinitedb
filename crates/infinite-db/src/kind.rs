@@ -73,10 +73,12 @@ pub enum SystemKind {
     /// A claim describing a kind: its payload encoding, roles and owner
     /// (CF9). Prefixed only: it has no bare name.
     KindDefinition,
+    /// Who made a commit and why (D-050-68). Prefixed only.
+    CommitNote,
 }
 
 impl SystemKind {
-    pub const ALL: [SystemKind; 7] = [
+    pub const ALL: [SystemKind; 8] = [
         SystemKind::Chart,
         SystemKind::Place,
         SystemKind::Judgment,
@@ -84,6 +86,7 @@ impl SystemKind {
         SystemKind::Frame,
         SystemKind::IndexRecipe,
         SystemKind::KindDefinition,
+        SystemKind::CommitNote,
     ];
 
     /// The legacy bare name, for the kinds that had one before the prefix.
@@ -95,7 +98,7 @@ impl SystemKind {
             SystemKind::Error => Some(KIND_ERROR),
             SystemKind::Frame => Some(crate::frame::KIND_FRAME),
             SystemKind::IndexRecipe => Some(crate::index_recipe::KIND_INDEX_RECIPE),
-            SystemKind::KindDefinition => None,
+            SystemKind::KindDefinition | SystemKind::CommitNote => None,
         }
     }
 
@@ -109,6 +112,7 @@ impl SystemKind {
             SystemKind::Frame => "idb:frame",
             SystemKind::IndexRecipe => "idb:index_recipe",
             SystemKind::KindDefinition => "idb:kind_definition",
+            SystemKind::CommitNote => "idb:commit_note",
         }
     }
 

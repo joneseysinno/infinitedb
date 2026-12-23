@@ -53,7 +53,7 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 use crate::claim::Claim;
 use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
-use crate::feed::{Batch, FeedError, FeedStream, Source};
+use crate::feed::{Batch, FeedError, FeedFilter, FeedStream, Source};
 use crate::ids::NodeId;
 use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
@@ -1119,7 +1119,19 @@ impl Database {
     }
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {
+        self.subscribe_where(cursor, FeedFilter::default())
+    }
+
+    /// [`Self::subscribe`], handing out only what `filter` passes. The rest
+    /// is skipped without reading its claims, and the cursor moves past it,
+    /// so cursors of filtered and whole streams are interchangeable.
+    pub fn subscribe_where(
+        &self,
+        cursor: &VersionVector,
+        filter: FeedFilter,
+    ) -> Result<FeedStream, FeedError> {
         let source = LedgerFeed {
+            filter,
             watermarks: Arc::clone(&self.watermarks),
             indexes: Arc::clone(&self.indexes.inner),
             resolver: self.feed_resolver(),
@@ -1205,6 +1217,7 @@ fn wait_applied(
 
 /// The feed of a live database.
 struct LedgerFeed {
+    filter: FeedFilter,
     watermarks: Arc<SessionWatermarks>,
     indexes: Arc<Inner>,
     resolver: FeedResolver,
@@ -1235,6 +1248,11 @@ impl LedgerFeed {
         for key in &keys {
             target.raise(key.session, key.revision);
         }
+        let keys = if self.filter.is_open() {
+            keys
+        } else {
+            self.resolver.passing(keys, &self.filter)
+        };
         Ok(Batch { keys, target })
     }
 }

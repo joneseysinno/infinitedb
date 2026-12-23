@@ -31,6 +31,7 @@ pub mod claim_codec;
 pub mod collision;
 pub mod commit_backfill;
 pub mod commit_log;
+pub mod commit_note;
 pub mod compaction;
 pub mod computation;
 pub mod db;
@@ -114,12 +115,13 @@ pub use branch::BranchId;
 pub use claim::Claim;
 pub use commit_backfill::{CommitSpan, UnrecordedClaim};
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
+pub use commit_note::{CommitNote, NOTE_SCOPE, StoredNote};
 pub use db::InfiniteDb;
 pub use engine_error::EngineError;
 pub use error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
-pub use feed::{FeedError, FeedStream};
+pub use feed::{FeedError, FeedFilter, FeedStream};
 pub use frame::{AssertionScope, FrameDefinition, OverlayPolicy};
 pub use frame_engine::ResolvedClaim;
 pub use hlc::{GLOBAL_SESSION, HlcStamp, SessionId};

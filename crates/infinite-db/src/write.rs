@@ -1942,6 +1942,61 @@ impl Database {
         }
     }
 
+    /// The latest revision of `id` that carried `tag` = `value`, going back
+    /// to its last burial as [`Self::history`] does. Older revisions are
+    /// passed over by their tags; only the answer's claim is read
+    /// (D-050-69).
+    pub fn revision_where(
+        &self,
+        id: NodeId,
+        tag: TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Option<Claim> {
+        self.history_rev_where(id, view, &|meta| {
+            meta.tags
+                .as_ref()
+                .is_some_and(|tags| tags.contains(&(tag, value)))
+        })
+        .next()
+    }
+
+    /// [`Self::history`] from the newest revision back, reading each claim
+    /// when it is asked for.
+    pub fn history_rev(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        self.history_rev_where(id, view, &|_| true)
+    }
+
+    fn history_rev_where(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+        wanted: &dyn Fn(&crate::shard_view::RevisionMeta) -> bool,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        let layout = self.layout();
+        let shard = layout.shards[layout.router.route(id)].view();
+        let revisions: Vec<RevisionId> = shard
+            .revisions
+            .get(&id)
+            .into_iter()
+            .flat_map(|rows| rows.iter().rev())
+            .filter(|meta| match view {
+                ReadView::Live => true,
+                ReadView::Sealed(cut) => cut.admits_revision(meta.session, meta.revision),
+            })
+            .take_while(|meta| !meta.tombstone)
+            .filter(|meta| wanted(meta))
+            .map(|meta| meta.revision)
+            .collect();
+        revisions
+            .into_iter()
+            .filter_map(move |revision| claim_at(&shard, id, revision))
+    }
+
     fn latest_in_scope(
         &self,
         scope: SpaceId,
@@ -2208,6 +2263,27 @@ pub(crate) struct FeedResolver {
 }
 
 impl FeedResolver {
+    /// The keys `filter` passes, from the revision rows alone.
+    pub(crate) fn passing(
+        &self,
+        mut keys: Vec<crate::index::feed::FeedEntry>,
+        filter: &crate::feed::FeedFilter,
+    ) -> Vec<crate::index::feed::FeedEntry> {
+        let layout = self.layout.load_full();
+        let views: Vec<_> = layout.shards.iter().map(|shard| shard.view()).collect();
+        keys.retain(|key| {
+            let Some(rows) = views[layout.router.route(key.id)].revisions.get(&key.id) else {
+                return false;
+            };
+            rows.iter()
+                .rev()
+                .skip_while(|meta| meta.revision > key.revision)
+                .take(2)
+                .any(|meta| filter.passes(meta.scope, &meta.kind))
+        });
+        keys
+    }
+
     /// The claims `keys` name, in `(session, revision)` order, which is
     /// feed order. Each shard's keys are read in one pass, so a block is
     /// decoded once however many of its claims the keys name.
