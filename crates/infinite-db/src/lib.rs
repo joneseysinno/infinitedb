@@ -29,6 +29,7 @@ pub mod checkpoint;
 pub mod claim;
 pub mod claim_codec;
 pub mod collision;
+pub mod commit_backfill;
 pub mod commit_log;
 pub mod compaction;
 pub mod computation;
@@ -111,6 +112,7 @@ pub mod reader_sdk;
 
 pub use branch::BranchId;
 pub use claim::Claim;
+pub use commit_backfill::{CommitSpan, UnrecordedClaim};
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
 pub use db::InfiniteDb;
 pub use engine_error::EngineError;

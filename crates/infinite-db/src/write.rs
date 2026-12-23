@@ -68,7 +68,7 @@ pub struct Database {
     last_checkpoint_error: Mutex<Option<String>>,
     rewrite_commits: AtomicBool,
     next_hold: AtomicU64,
-    commits: CommitLog,
+    pub(crate) commits: CommitLog,
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
     /// The newest stamp any commit in this process has published, packed.
@@ -79,7 +79,7 @@ pub struct Database {
     /// Held while a commit takes its vector, queues its record and updates
     /// `scope_commits`, so the three agree on the order of commits
     /// (D-050-64). Never held across a file write.
-    commit_order: Mutex<()>,
+    pub(crate) commit_order: Mutex<()>,
     /// Durability window (D-050-52); `None` syncs every commit's log.
     window: Option<Arc<crate::durability::DurabilityWindow>>,
     checkpoint_commits: u64,
@@ -98,7 +98,7 @@ pub struct Database {
     /// Lock order is gate → session writer mutex everywhere: checkpoint takes
     /// the gate then each writer in `truncate_live_wals`; commit takes the
     /// gate then its own writer. `assert_claim` takes only the writer mutex.
-    commit_gate: Arc<RwLock<()>>,
+    pub(crate) commit_gate: Arc<RwLock<()>>,
     /// Seal and compact share it; an online split takes it exclusive, so
     /// neither runs on a shard the split is retiring (D-050-53).
     split_gate: RwLock<()>,
@@ -785,6 +785,25 @@ impl Database {
         claims
     }
 
+    /// Session, revision and id of every stored claim. Reads no claim body.
+    pub(crate) fn revision_keys(&self) -> Vec<crate::commit_backfill::UnrecordedClaim> {
+        let layout = self.layout();
+        let mut out = Vec::new();
+        for shard in &layout.shards {
+            let view = shard.view();
+            for (id, rows) in view.revisions.iter() {
+                out.extend(rows.iter().map(|meta| {
+                    crate::commit_backfill::UnrecordedClaim {
+                        session: meta.session,
+                        revision: meta.revision,
+                        id: *id,
+                    }
+                }));
+            }
+        }
+        out
+    }
+
     pub fn catalog(&self) -> &ScopeCatalog {
         &self.catalog
     }
@@ -1152,6 +1171,15 @@ impl Database {
         let end = self.last_checkpoint_end_ns.load(Ordering::Relaxed);
         let now = self.opened.elapsed().as_nanos() as u64;
         (now.saturating_sub(end) as f64) * share >= cost
+    }
+
+    /// Accept that `meta/commits.bin` of the closed database at `path` is
+    /// missing or damaged, and make it openable again (D-050-67). The
+    /// records before the damage are kept, and open adds what the session
+    /// logs still hold. The rest is gone: restore the file from a backup
+    /// instead if there is one.
+    pub fn repair_commit_log(path: impl AsRef<Path>) -> Result<usize, EngineError> {
+        Ok(crate::commit_log::repair(path.as_ref())?)
     }
 
     /// Fsync shards and `commits.bin`, persist retirement markers, then
@@ -1725,12 +1753,10 @@ impl Database {
         session: SessionId,
         revision: RevisionId,
     ) -> Result<SealedCut, EngineError> {
-        let record = self.commits.find(session, revision).ok_or_else(|| {
-            EngineError::Intent(format!(
-                "no commit published session {} revision {revision}",
-                session.0
-            ))
-        })?;
+        let record = self
+            .commits
+            .find(session, revision)
+            .ok_or(EngineError::CommitNotRecorded { session, revision })?;
         Ok(SealedCut::from_vector(record.vector))
     }
 

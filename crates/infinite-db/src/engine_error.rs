@@ -65,6 +65,13 @@ pub enum EngineError {
     UnknownWriter {
         session: crate::hlc::SessionId,
     },
+    /// No commit record covers this revision: it was never committed, or it
+    /// was written before `commits.bin` existed (0.5.0). See
+    /// `Database::record_past_commits` (D-050-67).
+    CommitNotRecorded {
+        session: SessionId,
+        revision: crate::ids::RevisionId,
+    },
     /// A counter that names writers or revisions reached the end of its
     /// space and would have wrapped onto a value already used (CF2).
     /// Nothing was written.
@@ -130,6 +137,11 @@ impl std::fmt::Display for EngineError {
                 "the import batch names no writer for its session {}",
                 session.0
             ),
+            EngineError::CommitNotRecorded { session, revision } => write!(
+                f,
+                "no commit published session {} revision {revision}",
+                session.0
+            ),
             EngineError::IdSpaceExhausted { what } => {
                 write!(f, "{what} space is exhausted; refusing to reuse a value")
             }
@@ -152,6 +164,7 @@ impl std::error::Error for EngineError {
             | EngineError::KindNotIndexed { .. }
             | EngineError::TwinRevision { .. }
             | EngineError::UnknownWriter { .. }
+            | EngineError::CommitNotRecorded { .. }
             | EngineError::IdSpaceExhausted { .. } => None,
             EngineError::Storage(err) => Some(err),
             EngineError::CommittedWithError(err) => Some(err.as_ref()),

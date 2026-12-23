@@ -295,13 +295,6 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     } else {
         checkpoint.as_ref().map(|record| record.commits_len)
     };
-    let next_commit_seq = rebuild_commit_log(root, &wal_commits, commits_floor)?;
-    for session in recovered_sessions {
-        let mut writer = SessionWalWriter::open(root, session)?;
-        // Recovery has no live pending batch; clearing it is correct.
-        writer.truncate_to(HEADER_LEN)?;
-    }
-
     let mut highest: BTreeMap<u32, RevisionId> = BTreeMap::new();
     for claim in tails.iter().flatten() {
         note_session(&mut highest, claim.session().0, claim.revision());
@@ -309,6 +302,13 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     for (sid, revision) in sealed_sessions {
         note_session(&mut highest, sid, revision);
     }
+    let next_commit_seq = rebuild_commit_log(root, &wal_commits, commits_floor, &highest)?;
+    for session in recovered_sessions {
+        let mut writer = SessionWalWriter::open(root, session)?;
+        // Recovery has no live pending batch; clearing it is correct.
+        writer.truncate_to(HEADER_LEN)?;
+    }
+
     // Session 0 keeps a watermark. Every other session found on disk is
     // finished, so it folds (D-050-45): no watermark, admitted in full.
     if let Some(&revision) = highest.get(&GLOBAL_SESSION) {
@@ -368,6 +368,7 @@ fn rebuild_commit_log(
     root: &Path,
     wal_commits: &[WalCommit],
     commits_floor: Option<u64>,
+    highest: &BTreeMap<u32, RevisionId>,
 ) -> Result<u64, EngineError> {
     let mut records = commit_log::load_with_floor(root, commits_floor)?;
     let mut seen: HashSet<(u32, RevisionId, RevisionId)> = records
@@ -395,8 +396,22 @@ fn rebuild_commit_log(
         .map(|record| record.vector.clone())
         .unwrap_or_default();
     let mut next_seq = records.len() as u64 + 1;
+    // Sessions from before the commit log (0.5.0) have claims, and no record
+    // that a vector could have them from. A commit found now came after
+    // them, so its cut must admit them (D-050-67).
+    let from_wal: HashSet<u32> = wal_commits.iter().map(|commit| commit.session.0).collect();
+    let recorded: HashSet<u32> = records.iter().map(|record| record.session.0).collect();
+    let unrecorded: Vec<(SessionId, RevisionId)> = highest
+        .iter()
+        .filter(|(sid, _)| !from_wal.contains(sid) && !recorded.contains(sid))
+        .map(|(sid, revision)| (SessionId(*sid), *revision))
+        .collect();
     for commit in missing {
-        vector.insert(commit.session, commit.checkpoint.last_revision);
+        let last = commit.checkpoint.last_revision;
+        for (session, revision) in &unrecorded {
+            vector.raise(*session, last.min(*revision));
+        }
+        vector.insert(commit.session, last);
         records.push(CommitRecord {
             session: commit.session,
             first: commit.checkpoint.first_revision,

@@ -357,10 +357,35 @@ pub fn load(root: &Path) -> io::Result<Vec<CommitRecord>> {
 pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<CommitRecord>> {
     let path = root.join("meta").join("commits.bin");
     if !path.exists() {
+        // A checkpoint that counted records says there was a file. Going on
+        // without it would lose every commit's cut in silence (D-050-67).
+        if synced_len.is_some_and(|len| len > MAGIC_V3.len() as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "commits.bin is missing; restore it, or accept the loss with \
+                 Database::repair_commit_log",
+            ));
+        }
         return Ok(Vec::new());
     }
     let stored = read_records(&path, synced_len)?;
     Ok(records_to_public(&stored))
+}
+
+/// Write back the records that still read and move the checkpoint's floor
+/// to them. Returns how many there are.
+pub(crate) fn repair(root: &Path) -> io::Result<usize> {
+    let checkpoint = crate::checkpoint::load(root)?;
+    let records = match load(root) {
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Vec::new(),
+        loaded => loaded?,
+    };
+    rewrite(root, &records)?;
+    if let Some(mut checkpoint) = checkpoint {
+        checkpoint.commits_len = crate::checkpoint::current_commits_len(root);
+        crate::checkpoint::write(root, &checkpoint)?;
+    }
+    Ok(records.len())
 }
 
 /// If `commits.bin` is a v1 or v2 file, rewrite it as v3. Returns true when

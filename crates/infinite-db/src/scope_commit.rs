@@ -48,7 +48,7 @@ pub(crate) type ScopeCommits = imbl::HashMap<SpaceId, Arc<ScopeCommit>>;
 pub(crate) type Span = (SessionId, RevisionId, RevisionId);
 
 /// Finds the commit record that covers a revision.
-struct SpanIndex {
+pub(crate) struct SpanIndex {
     /// Per session, by first revision: `(first, last, record, highest last
     /// so far)`. Spans of one session's own commits never overlap; spans of
     /// two imports can, and the highest last says when to stop looking.
@@ -56,7 +56,7 @@ struct SpanIndex {
 }
 
 impl SpanIndex {
-    fn new(spans: &[Span]) -> Self {
+    pub(crate) fn new(spans: &[Span]) -> Self {
         let mut by_session: HashMap<SessionId, Vec<_>> = HashMap::new();
         for (record, (session, first, last)) in spans.iter().enumerate() {
             by_session
@@ -76,7 +76,7 @@ impl SpanIndex {
     }
 
     /// The newest record covering `revision`.
-    fn find(&self, session: SessionId, revision: RevisionId) -> Option<usize> {
+    pub(crate) fn find(&self, session: SessionId, revision: RevisionId) -> Option<usize> {
         let spans = self.by_session.get(&session)?;
         let end = spans.partition_point(|span| span.0 <= revision);
         spans[..end]
