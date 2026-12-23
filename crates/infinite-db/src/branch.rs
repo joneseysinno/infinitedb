@@ -26,6 +26,8 @@ pub struct Branch {
 pub struct BranchRegistry {
     branches: BTreeMap<BranchId, Branch>,
     names: BTreeMap<String, BranchId>,
+    /// Ids below this were given out, some to branches since dropped.
+    next: u64,
 }
 
 impl Default for BranchRegistry {
@@ -39,6 +41,7 @@ impl BranchRegistry {
         Self {
             branches: BTreeMap::new(),
             names: BTreeMap::new(),
+            next: 2,
         }
     }
 
@@ -46,6 +49,7 @@ impl BranchRegistry {
         if self.names.contains_key(&branch.name) {
             return Err(BranchError::DuplicateName(branch.name));
         }
+        self.raise_next_id(branch.id.0.saturating_add(1));
         self.names.insert(branch.name.clone(), branch.id);
         self.branches.insert(branch.id, branch);
         Ok(())
@@ -70,16 +74,23 @@ impl BranchRegistry {
         self.branches.values()
     }
 
+    /// Drop a branch. `MAIN` cannot be dropped.
+    pub fn remove(&mut self, id: BranchId) -> Result<Branch, BranchError> {
+        if id == BranchId::MAIN {
+            return Err(BranchError::NotFound(id));
+        }
+        let branch = self.branches.remove(&id).ok_or(BranchError::NotFound(id))?;
+        self.names.remove(&branch.name);
+        Ok(branch)
+    }
+
+    /// The id the next branch gets. A dropped branch's id does not return.
     pub fn next_id(&self) -> BranchId {
-        BranchId(
-            self.branches
-                .keys()
-                .map(|id| id.0)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
-                .max(2),
-        )
+        BranchId(self.next)
+    }
+
+    pub(crate) fn raise_next_id(&mut self, next: u64) {
+        self.next = self.next.max(next);
     }
 }
 

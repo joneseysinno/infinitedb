@@ -699,7 +699,7 @@ impl Database {
 
     /// Mark the database format 8 before the first codec version 3 claim
     /// is written anywhere (D-050-62).
-    fn note_codec(&self, claims: &[Claim]) -> std::io::Result<()> {
+    pub(crate) fn note_codec(&self, claims: &[Claim]) -> std::io::Result<()> {
         if self.v3_marked.load(Ordering::Acquire) || !claims.iter().any(Claim::needs_v3) {
             return Ok(());
         }
@@ -893,26 +893,35 @@ impl Database {
         kind: IntentOperationKind,
     ) -> Result<RevisionId, EngineError> {
         let revision = session.stamp()?;
-        let claim = claim.at_revision(revision);
-        let snapshot = self.catalog.snapshot();
-        if let Err(err) = validate_claim(&claim, &snapshot) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        if let Err(err) = self.check_slot(&claim, &snapshot) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err);
-        }
-        if let Err(err) = self.note_codec(std::slice::from_ref(&claim)) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        if let Err(err) = session.append_wal(&claim) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        session.note(claim, kind);
+        self.append_stamped(session, claim.at_revision(revision), kind)?;
         Ok(revision)
+    }
+
+    /// Queue a claim that already has a revision `session` stamped. On an
+    /// error the revision is retired.
+    pub(crate) fn append_stamped(
+        &self,
+        session: &WriteSession,
+        claim: Claim,
+        kind: IntentOperationKind,
+    ) -> Result<(), EngineError> {
+        let queued = (|| {
+            self.check_claim(&claim, ReadView::Live)?;
+            self.note_codec(std::slice::from_ref(&claim))?;
+            Ok(session.append_wal(&claim)?)
+        })();
+        match queued {
+            Ok(()) => session.note(claim, kind),
+            Err(ref err) => session.retire_failed(claim.revision(), EngineError::to_string(err)),
+        }
+        queued
+    }
+
+    /// Whether `claim` may be written where `view` reads.
+    pub(crate) fn check_claim(&self, claim: &Claim, view: ReadView<'_>) -> Result<(), EngineError> {
+        let snapshot = self.catalog.snapshot();
+        validate_claim(claim, &snapshot)?;
+        self.check_slot(claim, &snapshot, view)
     }
 
     /// An exclusive scope refuses a claim on a slot another session holds
@@ -921,6 +930,7 @@ impl Database {
         &self,
         claim: &Claim,
         snapshot: &crate::catalog::CatalogSnapshot,
+        view: ReadView<'_>,
     ) -> Result<(), EngineError> {
         let exclusive = snapshot
             .scopes
@@ -929,7 +939,7 @@ impl Database {
         if !exclusive || claim.tombstone() {
             return Ok(());
         }
-        match self.fetch_latest(claim.id(), ReadView::Live) {
+        match self.fetch_latest(claim.id(), view) {
             Some(holder) if holder.session() != claim.session() => Err(EngineError::SlotOccupied {
                 id: claim.id(),
                 holder: holder.session(),
@@ -946,7 +956,7 @@ impl Database {
         })
     }
 
-    fn check_capacity(&self) -> Result<(), EngineError> {
+    pub(crate) fn check_capacity(&self) -> Result<(), EngineError> {
         let Some(allotted) = self.capacity_bytes else {
             return Ok(());
         };
@@ -1860,6 +1870,14 @@ impl Database {
                     admitted.len() as u64
                 }
             }
+            ReadView::Branch(branch) => {
+                let base = ReadView::Sealed(branch.base());
+                let own = branch.revisions(id);
+                match own.iter().rposition(Claim::tombstone) {
+                    Some(at) if since_tombstone => (own.len() - at - 1) as u64,
+                    _ => own.len() as u64 + self.revision_count(id, base, since_tombstone),
+                }
+            }
         }
     }
 
@@ -1868,6 +1886,12 @@ impl Database {
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().live_ids(scope, kind),
+            ReadView::Branch(branch) => {
+                let base = self.live_ids(scope, kind, ReadView::Sealed(branch.base()));
+                return branch.over(base, |claim| {
+                    claim.scope() == scope && kind.is_none_or(|wanted| claim.kind() == wanted)
+                });
+            }
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
@@ -1905,6 +1929,15 @@ impl Database {
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().find_by_tag(scope, kind, tag, value),
+            ReadView::Branch(branch) => {
+                let base = ReadView::Sealed(branch.base());
+                let base = self.find_by_tag(scope, kind, tag, value, base);
+                return branch.over(base, |claim| {
+                    claim.scope() == scope
+                        && kind.is_none_or(|wanted| claim.kind() == wanted)
+                        && claim.tags().get(tag) == Some(value)
+                });
+            }
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
@@ -1938,14 +1971,29 @@ impl Database {
         ids
     }
 
+    /// Every revision of `id` `view` admits, tombstones included, oldest
+    /// first. On a branch, main's come before the branch's own.
+    pub(crate) fn revisions_in(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
+        let mut claims = self.claims_for(id);
+        let own = match view {
+            ReadView::Live => &[],
+            ReadView::Sealed(cut) => {
+                claims.retain(|claim| cut.admits(claim));
+                &[][..]
+            }
+            ReadView::Branch(branch) => {
+                claims.retain(|claim| branch.base().admits(claim));
+                branch.revisions(id)
+            }
+        };
+        claims.sort_by_key(Claim::revision);
+        claims.extend_from_slice(own);
+        claims
+    }
+
     /// Revisions of `id` since the last tombstone, oldest first.
     pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
-        let mut claims: Vec<Claim> = self
-            .claims_for(id)
-            .into_iter()
-            .filter(|claim| view.admits(claim, |_| true))
-            .collect();
-        claims.sort_by_key(Claim::revision);
+        let mut claims = self.revisions_in(id, view);
         if let Some(at) = claims.iter().rposition(Claim::tombstone) {
             claims.split_off(at + 1)
         } else {
@@ -1964,12 +2012,7 @@ impl Database {
         value: u64,
         view: ReadView<'_>,
     ) -> Option<Claim> {
-        self.history_rev_where(id, view, &|meta| {
-            meta.tags
-                .as_ref()
-                .is_some_and(|tags| tags.contains(&(tag, value)))
-        })
-        .next()
+        self.history_rev_tagged(id, view, Some((tag, value))).next()
     }
 
     /// [`Self::history`] from the newest revision back, reading each claim
@@ -1979,33 +2022,52 @@ impl Database {
         id: NodeId,
         view: ReadView<'_>,
     ) -> impl Iterator<Item = Claim> + use<> {
-        self.history_rev_where(id, view, &|_| true)
+        self.history_rev_tagged(id, view, None)
     }
 
-    fn history_rev_where(
+    fn history_rev_tagged(
         &self,
         id: NodeId,
         view: ReadView<'_>,
-        wanted: &dyn Fn(&crate::shard_view::RevisionMeta) -> bool,
+        tagged: Option<(TagId, u64)>,
     ) -> impl Iterator<Item = Claim> + use<> {
+        let own = match view {
+            ReadView::Branch(branch) => branch.revisions(id),
+            _ => &[],
+        };
+        let buried = own.iter().rposition(Claim::tombstone);
+        let own: Vec<Claim> = own[buried.map_or(0, |at| at + 1)..]
+            .iter()
+            .rev()
+            .filter(|claim| tagged.is_none_or(|(tag, value)| claim.tags().get(tag) == Some(value)))
+            .cloned()
+            .collect();
         let layout = self.layout();
         let shard = layout.shards[layout.router.route(id)].view();
         let revisions: Vec<RevisionId> = shard
             .revisions
             .get(&id)
+            .filter(|_| buried.is_none())
             .into_iter()
             .flat_map(|rows| rows.iter().rev())
             .filter(|meta| match view {
                 ReadView::Live => true,
                 ReadView::Sealed(cut) => cut.admits_revision(meta.session, meta.revision),
+                ReadView::Branch(branch) => {
+                    branch.base().admits_revision(meta.session, meta.revision)
+                }
             })
             .take_while(|meta| !meta.tombstone)
-            .filter(|meta| wanted(meta))
+            .filter(|meta| {
+                tagged.is_none_or(|tag| meta.tags.as_ref().is_some_and(|tags| tags.contains(&tag)))
+            })
             .map(|meta| meta.revision)
             .collect();
-        revisions
-            .into_iter()
-            .filter_map(move |revision| claim_at(&shard, id, revision))
+        own.into_iter().chain(
+            revisions
+                .into_iter()
+                .filter_map(move |revision| claim_at(&shard, id, revision)),
+        )
     }
 
     fn latest_in_scope(
@@ -2036,6 +2098,13 @@ impl Database {
     }
 
     pub(crate) fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        let view = match view {
+            ReadView::Branch(branch) => match branch.revisions(id).last() {
+                Some(own) => return Some(own.clone()),
+                None => ReadView::Sealed(branch.base()),
+            },
+            other => other,
+        };
         let layout = self.layout();
         let index = layout.router.route(id);
         let loaded = layout.shards[index].view();
@@ -2047,6 +2116,7 @@ impl Database {
                 })?;
                 claim_at(&loaded, id, meta.revision)
             }
+            ReadView::Branch(_) => unreachable!("read at its base above"),
         }
     }
 

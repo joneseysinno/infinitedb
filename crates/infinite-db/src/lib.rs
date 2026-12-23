@@ -113,7 +113,8 @@ pub mod server;
 #[cfg(feature = "reader-sdk")]
 pub mod reader_sdk;
 
-pub use branch::BranchId;
+pub use branch::{Branch, BranchId};
+pub use branch_overlay::{BranchSession, BranchView};
 pub use claim::Claim;
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
 pub use commit_backfill::{CommitSpan, UnrecordedClaim};

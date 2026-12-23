@@ -223,6 +223,11 @@ pub fn merge_ids_named(
     MergeResult { applied, conflicts }
 }
 
+/// Whether two claims differ in nothing a merge looks at.
+pub(crate) fn says_same(left: &Claim, right: &Claim, names: SystemKindNames) -> bool {
+    facets_of(Some(left), names) == facets_of(Some(right), names)
+}
+
 /// Endpoints the content facet was built from. Exposed so a test can rebuild a place.
 pub fn place(id: NodeId, revision: RevisionId, key: Vec<u8>, endpoints: Vec<Endpoint>) -> Claim {
     Claim::new(id, revision, crate::ids::SpaceId(1), Kind::new(KIND_PLACE))

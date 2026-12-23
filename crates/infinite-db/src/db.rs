@@ -6,6 +6,7 @@ use std::time::Duration;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::branch::BranchId;
+use crate::branch_overlay::{BranchSession, BranchView};
 use crate::claim::Claim;
 use crate::collision::IntentCommitOutcome;
 use crate::engine_error::EngineError;
@@ -165,11 +166,7 @@ impl InfiniteDb {
     /// Every stored revision of `id` visible in `view`, revision order.
     /// [`Self::history`] is the revisions since the last tombstone.
     pub fn fetch(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
-        self.inner
-            .claims_for(id)
-            .into_iter()
-            .filter(|claim| view.admits(claim, |_| true))
-            .collect()
+        self.inner.revisions_in(id, view)
     }
 
     /// Every shard's live view as one picture.
@@ -314,6 +311,7 @@ impl InfiniteDb {
         let mut rows = match view {
             ReadView::Live => self.inner.incident(node, polarity, kind),
             ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, kind, cut)?,
+            ReadView::Branch(branch) => self.inner.incident_on(node, polarity, kind, branch)?,
         };
         rows.sort_by_key(|(id, _)| *id);
         Ok(rows)
@@ -328,6 +326,7 @@ impl InfiniteDb {
         Ok(match view {
             ReadView::Live => self.inner.chart_cell(container, cell),
             ReadView::Sealed(cut) => self.inner.chart_cell_sealed(container, cell, cut)?,
+            ReadView::Branch(branch) => self.inner.chart_cell_on(container, cell, branch)?,
         })
     }
 
@@ -340,6 +339,7 @@ impl InfiniteDb {
         Ok(match view {
             ReadView::Live => self.inner.chart_box(container, region),
             ReadView::Sealed(cut) => self.inner.chart_box_sealed(container, region, cut)?,
+            ReadView::Branch(branch) => self.inner.chart_box_on(container, region, branch)?,
         })
     }
 
@@ -381,6 +381,27 @@ impl InfiniteDb {
         self.inner.fork_branch(name, scopes)
     }
 
+    /// Every branch, main first.
+    pub fn branches(&self) -> Vec<crate::branch::Branch> {
+        self.inner.branches()
+    }
+
+    /// `branch` as it is now. Read it with [`ReadView::Branch`].
+    pub fn branch_view(&self, branch: BranchId) -> Result<BranchView, EngineError> {
+        self.inner.branch_view(branch)
+    }
+
+    /// Open a writer on `branch`.
+    pub fn open_branch_session(&self, branch: BranchId) -> Result<BranchSession<'_>, EngineError> {
+        self.inner.open_branch_session(branch)
+    }
+
+    /// Forget `branch` and what was written on it. Main is not touched.
+    pub fn drop_branch(&self, branch: BranchId) -> Result<(), EngineError> {
+        self.inner.drop_branch(branch)
+    }
+
+    /// Bring what `branch` wrote into main. See [`Database::merge_branch`].
     pub fn merge_branch(
         &self,
         branch: BranchId,
