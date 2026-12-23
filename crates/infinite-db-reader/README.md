@@ -63,8 +63,10 @@ Tag ids below `0x0100_0000` belong to the application. A kit namespace sits enti
 
 `EndScopeSource` loads live nodes in given scopes, then the relationships whose every end is one of those nodes. `Projection` files caller-chosen keys from the feed; an `(owner, key)` extractor is enough for a keyed lookup. `staleness_closure` and `typed_endpoint` take kinds and roles as data.
 
+`StandingRules` answers questions such as "is every member of this project approved?" and reports the roots where the answer turned as the ledger moves from cut to cut. `package` gathers a subgraph to send elsewhere and lists every end it leaves open.
+
 Decisions are in [`docs/READERS_SEMANTICS.md`](docs/READERS_SEMANTICS.md), including D-R7 (a sealed answer inherits its cut) and D-R16 (the reader is domain-free).
 
 ## Requirements
 
-MSRV is 1.85. This release depends on `infinite-db` 0.6.0 and, with `chart`, `infinite-db-vkey` 0.6.0. The license is MIT.
+MSRV is 1.85. This release depends on `infinite-db` 0.7.0 and, with `chart`, `infinite-db-vkey` 0.6.0. The license is MIT.

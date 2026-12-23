@@ -6,6 +6,7 @@ use std::time::Duration;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::branch::BranchId;
+use crate::branch_overlay::{BranchSession, BranchView};
 use crate::claim::Claim;
 use crate::collision::IntentCommitOutcome;
 use crate::engine_error::EngineError;
@@ -130,6 +131,33 @@ impl InfiniteDb {
         self.inner.commit(session)
     }
 
+    /// [`Self::commit`] with a note of who and why. See
+    /// [`Database::commit_with`].
+    pub fn commit_with(
+        &self,
+        session: &WriteSession,
+        note: &crate::commit_note::CommitNote,
+    ) -> Result<(IntentCommitOutcome, NodeId), EngineError> {
+        self.inner.commit_with(session, note)
+    }
+
+    /// The note of the commit that published `revision`.
+    pub fn commit_note(
+        &self,
+        session: crate::hlc::SessionId,
+        revision: RevisionId,
+    ) -> Result<Option<crate::commit_note::StoredNote>, EngineError> {
+        self.inner.commit_note(session, revision)
+    }
+
+    /// Notes of the commits that name `cause` as their cause.
+    pub fn commits_caused_by(
+        &self,
+        cause: NodeId,
+    ) -> Result<Vec<crate::commit_note::StoredNote>, EngineError> {
+        self.inner.commits_caused_by(cause)
+    }
+
     /// Last checkpoint or post-publish commit-log failure, if any.
     pub fn checkpoint_health(&self) -> Option<String> {
         self.inner.checkpoint_health()
@@ -138,11 +166,7 @@ impl InfiniteDb {
     /// Every stored revision of `id` visible in `view`, revision order.
     /// [`Self::history`] is the revisions since the last tombstone.
     pub fn fetch(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
-        self.inner
-            .claims_for(id)
-            .into_iter()
-            .filter(|claim| view.admits(claim, |_| true))
-            .collect()
+        self.inner.revisions_in(id, view)
     }
 
     /// Every shard's live view as one picture.
@@ -183,6 +207,27 @@ impl InfiniteDb {
     /// Revisions of `id` since the last tombstone, oldest first.
     pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
         self.inner.history(id, view)
+    }
+
+    /// [`Self::history`] newest first, reading each claim when asked for.
+    pub fn history_rev(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        self.inner.history_rev(id, view)
+    }
+
+    /// The latest revision of `id` that carried `tag` = `value`. See
+    /// [`Database::revision_where`].
+    pub fn revision_where(
+        &self,
+        id: NodeId,
+        tag: crate::tags::TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Option<Claim> {
+        self.inner.revision_where(id, tag, value, view)
     }
 
     /// Live ids in `scope`. Latest revision wins; a tombstone means absent.
@@ -266,6 +311,7 @@ impl InfiniteDb {
         let mut rows = match view {
             ReadView::Live => self.inner.incident(node, polarity, kind),
             ReadView::Sealed(cut) => self.inner.incident_sealed(node, polarity, kind, cut)?,
+            ReadView::Branch(branch) => self.inner.incident_on(node, polarity, kind, branch)?,
         };
         rows.sort_by_key(|(id, _)| *id);
         Ok(rows)
@@ -280,6 +326,7 @@ impl InfiniteDb {
         Ok(match view {
             ReadView::Live => self.inner.chart_cell(container, cell),
             ReadView::Sealed(cut) => self.inner.chart_cell_sealed(container, cell, cut)?,
+            ReadView::Branch(branch) => self.inner.chart_cell_on(container, cell, branch)?,
         })
     }
 
@@ -292,6 +339,7 @@ impl InfiniteDb {
         Ok(match view {
             ReadView::Live => self.inner.chart_box(container, region),
             ReadView::Sealed(cut) => self.inner.chart_box_sealed(container, region, cut)?,
+            ReadView::Branch(branch) => self.inner.chart_box_on(container, region, branch)?,
         })
     }
 
@@ -311,6 +359,16 @@ impl InfiniteDb {
         self.inner.subscribe(cursor)
     }
 
+    /// A stream of only what `filter` passes. See
+    /// [`Database::subscribe_where`].
+    pub fn subscribe_where(
+        &self,
+        cursor: &VersionVector,
+        filter: crate::feed::FeedFilter,
+    ) -> Result<FeedStream, FeedError> {
+        self.inner.subscribe_where(cursor, filter)
+    }
+
     pub fn bootstrap(&self, cut: &SealedCut) -> Result<(Vec<Claim>, FeedStream), FeedError> {
         self.inner.bootstrap(cut)
     }
@@ -323,6 +381,27 @@ impl InfiniteDb {
         self.inner.fork_branch(name, scopes)
     }
 
+    /// Every branch, main first.
+    pub fn branches(&self) -> Vec<crate::branch::Branch> {
+        self.inner.branches()
+    }
+
+    /// `branch` as it is now. Read it with [`ReadView::Branch`].
+    pub fn branch_view(&self, branch: BranchId) -> Result<BranchView, EngineError> {
+        self.inner.branch_view(branch)
+    }
+
+    /// Open a writer on `branch`.
+    pub fn open_branch_session(&self, branch: BranchId) -> Result<BranchSession<'_>, EngineError> {
+        self.inner.open_branch_session(branch)
+    }
+
+    /// Forget `branch` and what was written on it. Main is not touched.
+    pub fn drop_branch(&self, branch: BranchId) -> Result<(), EngineError> {
+        self.inner.drop_branch(branch)
+    }
+
+    /// Bring what `branch` wrote into main. See [`Database::merge_branch`].
     pub fn merge_branch(
         &self,
         branch: BranchId,

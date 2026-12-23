@@ -1,12 +1,14 @@
 //! Per-id three-way merge. Content and position are separate conflicts.
 //!
 //! A place claim's position is its payload (the vector key). Its content is
-//! its endpoints. A move changes only the key. An edit changes only the
-//! endpoints. Those two edits merge.
+//! the rest of the claim. A move changes only the key. An edit changes only
+//! the endpoints or tags. Those two edits merge. A delete changes both, so
+//! it conflicts with either (D-050-66).
 
 use crate::claim::{Claim, Endpoint};
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{Directionality, KIND_PLACE, Kind, SystemKind, SystemKindNames};
+use crate::provenance::Provenance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
@@ -32,54 +34,39 @@ pub struct MergeResult {
     pub conflicts: Vec<MergeConflict>,
 }
 
+/// What a side says about an id, split into the two things that can change
+/// on their own. A buried id and one that was never written both say
+/// nothing, so deleting on both sides agrees whatever the reasons given.
 #[derive(Clone, PartialEq, Eq)]
 struct Facets {
-    content: Vec<u8>,
-    position: Vec<u8>,
+    /// The claim without who wrote it and when.
+    content: Option<Claim>,
+    /// A place's key; empty for every other kind.
+    position: Option<Vec<u8>>,
 }
 
 fn facets_of(claim: Option<&Claim>, names: SystemKindNames) -> Facets {
-    let Some(claim) = claim else {
+    let Some(claim) = claim.filter(|claim| !claim.tombstone()) else {
         return Facets {
-            content: Vec::new(),
-            position: Vec::new(),
+            content: None,
+            position: None,
         };
     };
-    let is_place = names.is(claim.kind().as_str(), SystemKind::Place);
-    let position = if is_place {
-        claim.payload().to_vec()
-    } else {
-        Vec::new()
-    };
-    let mut content = Vec::new();
-    content.push(u8::from(claim.tombstone()));
-    content.extend_from_slice(claim.kind().as_str().as_bytes());
-    content.push(0);
-    content.push(match claim.directionality() {
-        Directionality::Undirected => 0,
-        Directionality::Directed => 1,
-    });
-    for endpoint in claim.endpoints() {
-        content.extend_from_slice(&endpoint.node().raw().to_le_bytes());
-        content.push(match endpoint.polarity() {
-            crate::kind::Polarity::Tail => 1,
-            crate::kind::Polarity::Head => 2,
-            crate::kind::Polarity::Neutral => 0,
-        });
-        content.extend_from_slice(endpoint.role().as_str().as_bytes());
-        content.push(0);
-        match endpoint.pin() {
-            None => content.push(0),
-            Some(pin) => {
-                content.push(1);
-                content.extend_from_slice(&pin.stamp().pack().to_le_bytes());
-            }
-        }
+    let mut content = claim
+        .at_revision(RevisionId::ZERO)
+        .with_provenance(Provenance::default())
+        .with_exhumation(None)
+        .with_signatures(Vec::new())
+        .with_origin(None);
+    let mut position = Vec::new();
+    if names.is(claim.kind().as_str(), SystemKind::Place) {
+        position = claim.payload().to_vec();
+        content = content.with_payload(Vec::new());
     }
-    if !is_place {
-        content.extend_from_slice(claim.payload());
+    Facets {
+        content: Some(content),
+        position: Some(position),
     }
-    Facets { content, position }
 }
 
 pub struct IdSides {
@@ -89,7 +76,8 @@ pub struct IdSides {
     pub source: Option<Claim>,
 }
 
-/// Merge one id. `Ok(None)` means both sides deleted it.
+/// Merge one id. The answer is `target` itself when there is nothing to
+/// take from `source`. `Ok(None)` means the winning side has no claim.
 pub fn merge_id(
     id: NodeId,
     base: Option<Claim>,
@@ -147,14 +135,13 @@ pub fn merge_id_named(
     }
     let content_from_source = source_facets.content != base_facets.content;
     let position_from_source = source_facets.position != base_facets.position;
-    Ok(Some(combine(
-        id,
-        target.as_ref(),
-        source.as_ref(),
+    Ok(combine(
+        target,
+        source,
         content_from_source,
         position_from_source,
         names,
-    )))
+    ))
 }
 
 fn higher(target: Option<Claim>, source: Option<Claim>) -> Option<Claim> {
@@ -170,65 +157,48 @@ fn higher(target: Option<Claim>, source: Option<Claim>) -> Option<Claim> {
     }
 }
 
+/// One side whole, or the content of one with the position of the other.
+/// A mixed claim is nobody's exact bytes, so signatures are not carried.
 fn combine(
-    id: NodeId,
-    target: Option<&Claim>,
-    source: Option<&Claim>,
+    target: Option<Claim>,
+    source: Option<Claim>,
     content_from_source: bool,
     position_from_source: bool,
     names: SystemKindNames,
-) -> Claim {
-    let content = if content_from_source { source } else { target };
-    let position = if position_from_source { source } else { target };
-    let donor = content
-        .or(position)
-        .expect("a merge with no side has nothing to combine");
-    let revision = max_revision(target, source);
-    let mut claim = Claim::new(
-        id,
-        revision,
-        donor.scope(),
-        Kind::new(donor.kind().as_str()),
-    )
-    // The merged claim carries the winning side's revision, so its writer
-    // is that revision's session (CF4). Only a legacy global-stream
-    // revision carries no session of its own and keeps the donor's.
-    .with_session(if revision.is_global_legacy() {
-        donor.session()
+) -> Option<Claim> {
+    if content_from_source == position_from_source {
+        return if content_from_source { source } else { target };
+    }
+    let (content, position) = if content_from_source {
+        (source, target)
     } else {
-        crate::hlc::SessionId(revision.session())
-    })
-    .with_directionality(donor.directionality())
-    .with_endpoints(donor.endpoints().to_vec())
-    .with_tombstone(donor.tombstone())
-    .with_headstone(donor.headstone().cloned())
-    .with_exhumation(donor.exhumation().cloned())
-    .with_payload_state(donor.payload_state())
-    .with_denied(donor.denied())
-    // Signatures and an import origin vouch for the donor's exact bytes,
-    // which the merged claim does not keep, so they are not carried.
-    ;
-    claim = match donor.world_validity() {
-        Some(validity) => claim.with_world_validity(Some(validity)),
-        None => claim.with_world_time(donor.world_time()),
+        (target, source)
     };
-    if names.is(donor.kind().as_str(), SystemKind::Place) {
-        let payload = position.map(Claim::payload).unwrap_or_default();
-        claim = claim.with_payload(payload.to_vec());
+    let (Some(content), Some(position)) = (&content, &position) else {
+        return content.or(position);
+    };
+    if !names.is(content.kind().as_str(), SystemKind::Place) {
+        return Some(content.clone());
+    }
+    let newest = content.revision().max(position.revision());
+    let session = if newest.is_global_legacy() {
+        content.session()
     } else {
-        claim = claim.with_payload(donor.payload().to_vec());
-    }
-    claim
+        crate::hlc::SessionId(newest.session())
+    };
+    Some(
+        content
+            .at_revision(newest)
+            // A legacy global-stream revision names no session of its own.
+            .with_session(session)
+            .with_payload(position.payload().to_vec())
+            .with_signatures(Vec::new())
+            .with_origin(None),
+    )
 }
 
-fn max_revision(target: Option<&Claim>, source: Option<&Claim>) -> RevisionId {
-    match (target.map(Claim::revision), source.map(Claim::revision)) {
-        (Some(left), Some(right)) => left.max(right),
-        (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => RevisionId::ZERO,
-    }
-}
-
+/// The claims to write and the ids to ask about. A row whose merge comes
+/// out as `target` already is adds nothing to `applied`.
 pub fn merge_ids(rows: Vec<IdSides>, strategy: MergeStrategy) -> MergeResult {
     merge_ids_named(rows, strategy, SystemKindNames::default())
 }
@@ -242,13 +212,20 @@ pub fn merge_ids_named(
     let mut applied = Vec::new();
     let mut conflicts = Vec::new();
     for row in rows {
+        let before = facets_of(row.target.as_ref(), names);
         match merge_id_named(row.id, row.base, row.target, row.source, strategy, names) {
-            Ok(Some(claim)) => applied.push(claim),
+            Ok(Some(claim)) if facets_of(Some(&claim), names) != before => applied.push(claim),
+            Ok(Some(_)) => {}
             Ok(None) => {}
             Err(conflict) => conflicts.push(*conflict),
         }
     }
     MergeResult { applied, conflicts }
+}
+
+/// Whether two claims differ in nothing a merge looks at.
+pub(crate) fn says_same(left: &Claim, right: &Claim, names: SystemKindNames) -> bool {
+    facets_of(Some(left), names) == facets_of(Some(right), names)
 }
 
 /// Endpoints the content facet was built from. Exposed so a test can rebuild a place.
@@ -292,6 +269,56 @@ mod tests {
         assert_eq!(merged.payload(), b"key-b");
         assert_eq!(merged.endpoints()[1].node(), NodeId::from_raw(4));
         assert_eq!(merged.scope(), SpaceId(1));
+    }
+
+    #[test]
+    fn a_merge_keeps_tags_and_provenance_and_skips_what_is_already_there() {
+        let id = NodeId::from_raw(7);
+        let mut tags = crate::tags::TagSet::new();
+        tags.insert(crate::tags::TagId(4), 9);
+        let base = place(id, RevisionId::legacy(1), b"key-a".to_vec(), ends(2));
+        let moved = place(id, RevisionId::legacy(2), b"key-b".to_vec(), ends(2));
+        let tagged = base
+            .at_revision(RevisionId::legacy(3))
+            .with_tags(tags.clone());
+        let row = |target: &Claim| IdSides {
+            id,
+            base: Some(base.clone()),
+            target: Some(target.clone()),
+            source: Some(tagged.clone()),
+        };
+        let merged = merge_ids(vec![row(&moved)], MergeStrategy::Interactive);
+        assert!(merged.conflicts.is_empty());
+        assert_eq!(merged.applied[0].tags(), &tags);
+        assert_eq!(merged.applied[0].payload(), b"key-b");
+        let again = merge_ids(vec![row(&merged.applied[0])], MergeStrategy::Interactive);
+        assert!(again.applied.is_empty() && again.conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_delete_conflicts_with_a_move_and_agrees_with_a_delete() {
+        let id = NodeId::from_raw(7);
+        let base = place(id, RevisionId::legacy(1), b"key-a".to_vec(), ends(2));
+        let gone = base.at_revision(RevisionId::legacy(2)).with_tombstone(true);
+        let moved = place(id, RevisionId::legacy(3), b"key-b".to_vec(), ends(2));
+        for (target, source) in [(&gone, &moved), (&moved, &gone)] {
+            let sides = || (Some(target.clone()), Some(source.clone()));
+            let (t, s) = sides();
+            assert!(merge_id(id, Some(base.clone()), t, s, MergeStrategy::Interactive).is_err());
+            let (t, s) = sides();
+            let kept = merge_id(id, Some(base.clone()), t, s, MergeStrategy::PreferTarget);
+            assert_eq!(kept.unwrap().as_ref(), Some(target));
+        }
+        let merged = merge_ids(
+            vec![IdSides {
+                id,
+                base: Some(base),
+                target: Some(gone.clone()),
+                source: Some(gone),
+            }],
+            MergeStrategy::Interactive,
+        );
+        assert!(merged.applied.is_empty() && merged.conflicts.is_empty());
     }
 
     #[test]

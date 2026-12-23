@@ -19,21 +19,21 @@
 //! magic keeps a build from before folding from misreading a removal as a
 //! ceiling of `MAX`: it refuses the file instead.
 //!
-//! One I/O thread owns the file. Writers send a record and do not take a lock
+//! One worker owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 
 use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::scope_commit::Span;
 use crate::session::VersionVector;
+use crate::task_pool::{Step, Task, TaskPool, Worker};
 
 const MAGIC_V1: &[u8; 8] = b"IDB_CMT2";
 const MAGIC_V2: &[u8; 8] = b"IDB_CMT3";
@@ -79,13 +79,21 @@ enum Cmd {
 
 pub struct CommitLog {
     tx: SyncSender<Cmd>,
-    join: Option<JoinHandle<()>>,
+    task: Arc<Task>,
+    /// Disconnects when the worker has stopped.
+    stopped: Mutex<Receiver<()>>,
     /// Set when a queued append failed; cleared by `take_queued_failure`.
     async_failed: Arc<AtomicBool>,
 }
 
 impl CommitLog {
+    /// Open the log with a thread of its own.
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_in(root, &TaskPool::start("commit-log", 1)?)
+    }
+
+    /// Open the log on `pool`'s threads (D-050-70).
+    pub(crate) fn open_in(root: &Path, pool: &Arc<TaskPool>) -> io::Result<Self> {
         let dir = root.join("meta");
         crate::fsio::create_dir_all(&dir)?;
         discard_tmp(root);
@@ -97,15 +105,27 @@ impl CommitLog {
         };
         let (tx, rx) = mpsc::sync_channel(64);
         let async_failed = Arc::new(AtomicBool::new(false));
-        let failed = Arc::clone(&async_failed);
-        let join = std::thread::Builder::new()
-            .name("commit-log".into())
-            .spawn(move || worker(rx, path, records, failed))?;
+        let (task, stopped) = Task::new(pool);
+        task.install(LogWorker {
+            current: replay(&records, records.len()),
+            file: open_log(&path).ok(),
+            rx,
+            path,
+            records,
+            failed: Arc::clone(&async_failed),
+        });
         Ok(Self {
             tx,
-            join: Some(join),
+            task,
+            stopped: Mutex::new(stopped),
             async_failed,
         })
+    }
+
+    fn send(&self, cmd: Cmd) -> io::Result<()> {
+        self.tx.send(cmd).map_err(|_| broken())?;
+        self.task.notify();
+        Ok(())
     }
 
     pub fn append(&self, record: CommitRecord) -> io::Result<()> {
@@ -124,9 +144,7 @@ impl CommitLog {
         sync: bool,
     ) -> io::Result<PendingAppend> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx
-            .send(Cmd::Append(record, sync, done_tx))
-            .map_err(|_| broken())?;
+        self.send(Cmd::Append(record, sync, done_tx))?;
         Ok(PendingAppend(done_rx))
     }
 
@@ -135,9 +153,7 @@ impl CommitLog {
     /// and a later `find`, `sync` or `records` sees this one. A failure
     /// shows up in [`Self::take_queued_failure`].
     pub fn append_queued(&self, record: CommitRecord) -> io::Result<()> {
-        self.tx
-            .send(Cmd::AppendQueued(record))
-            .map_err(|_| broken())
+        self.send(Cmd::AppendQueued(record))
     }
 
     /// Whether a queued append failed since the last call.
@@ -147,22 +163,20 @@ impl CommitLog {
 
     pub fn sync(&self) -> io::Result<()> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx.send(Cmd::Sync(done_tx)).map_err(|_| broken())?;
+        self.send(Cmd::Sync(done_tx))?;
         done_rx.recv().map_err(|_| broken())?
     }
 
     /// Replace the on-disk log and the worker's in-memory records.
     pub fn rewrite(&self, records: Vec<CommitRecord>) -> io::Result<()> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx
-            .send(Cmd::Rewrite(records, done_tx))
-            .map_err(|_| broken())?;
+        self.send(Cmd::Rewrite(records, done_tx))?;
         done_rx.recv().map_err(|_| broken())?
     }
 
     pub fn records(&self) -> Vec<CommitRecord> {
         let (done_tx, done_rx) = mpsc::channel();
-        if self.tx.send(Cmd::Records(done_tx)).is_err() {
+        if self.send(Cmd::Records(done_tx)).is_err() {
             return Vec::new();
         }
         done_rx.recv().unwrap_or_default()
@@ -171,7 +185,7 @@ impl CommitLog {
     /// The revisions each record covers, in commit order.
     pub(crate) fn spans(&self) -> io::Result<Vec<Span>> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx.send(Cmd::Spans(done_tx)).map_err(|_| broken())?;
+        self.send(Cmd::Spans(done_tx))?;
         done_rx.recv().map_err(|_| broken())
     }
 
@@ -179,15 +193,13 @@ impl CommitLog {
     /// replay, and only those vectors are kept.
     pub(crate) fn vectors_at(&self, wanted: Vec<usize>) -> io::Result<Vec<VersionVector>> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx
-            .send(Cmd::VectorsAt(wanted, done_tx))
-            .map_err(|_| broken())?;
+        self.send(Cmd::VectorsAt(wanted, done_tx))?;
         done_rx.recv().map_err(|_| broken())
     }
 
     pub fn find(&self, session: SessionId, revision: RevisionId) -> Option<CommitRecord> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.tx.send(Cmd::Find(session, revision, done_tx)).ok()?;
+        self.send(Cmd::Find(session, revision, done_tx)).ok()?;
         done_rx.recv().ok().flatten()
     }
 }
@@ -203,40 +215,59 @@ impl PendingAppend {
 
 impl Drop for CommitLog {
     fn drop(&mut self) {
-        let _ = self.tx.send(Cmd::Shutdown);
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
+        if self.send(Cmd::Shutdown).is_ok() {
+            let stopped = self.stopped.get_mut().unwrap_or_else(|p| p.into_inner());
+            let _ = stopped.recv();
         }
     }
 }
 
-fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Arc<AtomicBool>) {
-    let mut current = replay(&records, records.len());
-    let mut file = open_log(&path).ok();
-    while let Ok(cmd) = rx.recv() {
+struct LogWorker {
+    rx: Receiver<Cmd>,
+    path: PathBuf,
+    records: Vec<Stored>,
+    /// The vector after the last record.
+    current: VersionVector,
+    file: Option<File>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Worker for LogWorker {
+    fn step(&mut self) -> Step {
+        let Self {
+            rx,
+            path,
+            records,
+            current,
+            file,
+            failed,
+        } = self;
+        let Ok(cmd) = rx.recv() else {
+            return Step::Stop;
+        };
         match cmd {
-            Cmd::Shutdown => break,
+            Cmd::Shutdown => return Step::Stop,
             Cmd::AppendQueued(record) => {
-                let stored = stored_after(&current, &record);
+                let stored = stored_after(current, &record);
                 let result = match file.as_mut() {
                     Some(file) => append_record(file, &stored, false),
                     None => Err(broken()),
                 };
                 if result.is_ok() {
-                    apply_stored(&mut current, &stored);
+                    apply_stored(current, &stored);
                     records.push(stored);
                 } else {
                     failed.store(true, Ordering::SeqCst);
                 }
             }
             Cmd::Append(record, sync, done) => {
-                let stored = stored_after(&current, &record);
+                let stored = stored_after(current, &record);
                 let result = match file.as_mut() {
                     Some(file) => append_record(file, &stored, sync),
                     None => Err(broken()),
                 };
                 if result.is_ok() {
-                    apply_stored(&mut current, &stored);
+                    apply_stored(current, &stored);
                     records.push(stored);
                 }
                 let _ = done.send(result);
@@ -253,7 +284,7 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Ar
             }
             Cmd::Rewrite(next, done) => {
                 // Windows cannot rename over a file this process still holds.
-                file = None;
+                *file = None;
                 let result = (|| {
                     let root = path
                         .parent()
@@ -261,27 +292,27 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Ar
                         .unwrap_or_else(|| Path::new("."));
                     rewrite(root, &next)?;
                     let stored = stored_from_records(&next);
-                    file = Some(open_log(&path)?);
+                    *file = Some(open_log(path)?);
                     Ok(stored)
                 })();
                 match result {
                     Ok(stored) => {
-                        records = stored;
-                        current = replay(&records, records.len());
+                        *records = stored;
+                        *current = replay(records, records.len());
                         let _ = done.send(Ok(()));
                     }
                     Err(err) => {
-                        file = open_log(&path).ok();
+                        *file = open_log(path).ok();
                         let _ = done.send(Err(err));
                     }
                 }
             }
             Cmd::Find(session, revision, done) => {
-                let found = find_record(&records, session, revision);
+                let found = find_record(records, session, revision);
                 let _ = done.send(found);
             }
             Cmd::Records(done) => {
-                let out = records_to_public(&records);
+                let out = records_to_public(records);
                 let _ = done.send(out);
             }
             Cmd::Spans(done) => {
@@ -292,9 +323,10 @@ fn worker(rx: Receiver<Cmd>, path: PathBuf, mut records: Vec<Stored>, failed: Ar
                 let _ = done.send(out);
             }
             Cmd::VectorsAt(wanted, done) => {
-                let _ = done.send(vectors_at(&records, &wanted));
+                let _ = done.send(vectors_at(records, &wanted));
             }
         }
+        Step::Done
     }
 }
 
@@ -357,10 +389,35 @@ pub fn load(root: &Path) -> io::Result<Vec<CommitRecord>> {
 pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<CommitRecord>> {
     let path = root.join("meta").join("commits.bin");
     if !path.exists() {
+        // A checkpoint that counted records says there was a file. Going on
+        // without it would lose every commit's cut in silence (D-050-67).
+        if synced_len.is_some_and(|len| len > MAGIC_V3.len() as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "commits.bin is missing; restore it, or accept the loss with \
+                 Database::repair_commit_log",
+            ));
+        }
         return Ok(Vec::new());
     }
     let stored = read_records(&path, synced_len)?;
     Ok(records_to_public(&stored))
+}
+
+/// Write back the records that still read and move the checkpoint's floor
+/// to them. Returns how many there are.
+pub(crate) fn repair(root: &Path) -> io::Result<usize> {
+    let checkpoint = crate::checkpoint::load(root)?;
+    let records = match load(root) {
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Vec::new(),
+        loaded => loaded?,
+    };
+    rewrite(root, &records)?;
+    if let Some(mut checkpoint) = checkpoint {
+        checkpoint.commits_len = crate::checkpoint::current_commits_len(root);
+        crate::checkpoint::write(root, &checkpoint)?;
+    }
+    Ok(records.len())
 }
 
 /// If `commits.bin` is a v1 or v2 file, rewrite it as v3. Returns true when

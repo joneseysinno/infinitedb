@@ -68,7 +68,7 @@ pub struct Database {
     last_checkpoint_error: Mutex<Option<String>>,
     rewrite_commits: AtomicBool,
     next_hold: AtomicU64,
-    commits: CommitLog,
+    pub(crate) commits: CommitLog,
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
     /// The newest stamp any commit in this process has published, packed.
@@ -79,7 +79,7 @@ pub struct Database {
     /// Held while a commit takes its vector, queues its record and updates
     /// `scope_commits`, so the three agree on the order of commits
     /// (D-050-64). Never held across a file write.
-    commit_order: Mutex<()>,
+    pub(crate) commit_order: Mutex<()>,
     /// Durability window (D-050-52); `None` syncs every commit's log.
     window: Option<Arc<crate::durability::DurabilityWindow>>,
     checkpoint_commits: u64,
@@ -98,7 +98,7 @@ pub struct Database {
     /// Lock order is gate → session writer mutex everywhere: checkpoint takes
     /// the gate then each writer in `truncate_live_wals`; commit takes the
     /// gate then its own writer. `assert_claim` takes only the writer mutex.
-    commit_gate: Arc<RwLock<()>>,
+    pub(crate) commit_gate: Arc<RwLock<()>>,
     /// Seal and compact share it; an online split takes it exclusive, so
     /// neither runs on a shard the split is retiring (D-050-53).
     split_gate: RwLock<()>,
@@ -168,12 +168,6 @@ impl Database {
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
         let recovered = open::recover(path.as_ref(), options)?;
-        let block_cache = Arc::new(crate::block_cache::BlockCache::new(
-            recovered
-                .options
-                .block_cache_bytes
-                .or(recovered.options.memory_budget.map(|b| b / 2)),
-        ));
         let window = match recovered.options.durability_window {
             Some(window)
                 if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
@@ -199,13 +193,28 @@ impl Database {
                 .max(recovered.tails.len()),
             n => n,
         };
-        let io_pool = crate::write_queue::IoPool::start(io_threads)?;
         // Shards load under the tag filter the last open settled on, so an
         // unchanged plan builds the tag index once (D-050-56).
         let partitions = match recovered.options.index_partitions {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
             n => n,
         };
+        let runtime = match &recovered.options.runtime {
+            Some(shared) => shared.clone(),
+            None => crate::runtime::EngineRuntime::private(
+                io_threads,
+                partitions.clamp(1, crate::index::MAX_INDEX_PARTITIONS),
+            )?,
+        };
+        let io_pool = Arc::clone(runtime.io());
+        let block_cache = Arc::new(
+            runtime.cache(
+                recovered
+                    .options
+                    .block_cache_bytes
+                    .or(recovered.options.memory_budget.map(|b| b / 2)),
+            ),
+        );
         // Index rows past the memory budget go to sorted runs: half of it
         // for incidence (D-050-58), half for tags and scopes (D-050-60).
         let (spill, key_spill) = crate::index::spill_for(
@@ -239,7 +248,7 @@ impl Database {
             )?);
         }
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
-        let commits = CommitLog::open(&recovered.root)?;
+        let commits = CommitLog::open_in(&recovered.root, runtime.logs())?;
         let floor = crate::index::read_floor(&recovered.root);
         let db = Self {
             root: recovered.root,
@@ -256,6 +265,7 @@ impl Database {
             block_cache,
             branches,
             indexes: Indexes::new(
+                runtime.index(),
                 partitions,
                 recovered.options.reverse_index.clone(),
                 spill,
@@ -689,7 +699,7 @@ impl Database {
 
     /// Mark the database format 8 before the first codec version 3 claim
     /// is written anywhere (D-050-62).
-    fn note_codec(&self, claims: &[Claim]) -> std::io::Result<()> {
+    pub(crate) fn note_codec(&self, claims: &[Claim]) -> std::io::Result<()> {
         if self.v3_marked.load(Ordering::Acquire) || !claims.iter().any(Claim::needs_v3) {
             return Ok(());
         }
@@ -785,6 +795,26 @@ impl Database {
         claims
     }
 
+    /// Session, revision and id of every stored claim. Reads no claim body.
+    pub(crate) fn revision_keys(&self) -> Vec<crate::commit_backfill::UnrecordedClaim> {
+        let layout = self.layout();
+        let mut out = Vec::new();
+        for shard in &layout.shards {
+            let view = shard.view();
+            for (id, rows) in view.revisions.iter() {
+                out.extend(
+                    rows.iter()
+                        .map(|meta| crate::commit_backfill::UnrecordedClaim {
+                            session: meta.session,
+                            revision: meta.revision,
+                            id: *id,
+                        }),
+                );
+            }
+        }
+        out
+    }
+
     pub fn catalog(&self) -> &ScopeCatalog {
         &self.catalog
     }
@@ -863,26 +893,35 @@ impl Database {
         kind: IntentOperationKind,
     ) -> Result<RevisionId, EngineError> {
         let revision = session.stamp()?;
-        let claim = claim.at_revision(revision);
-        let snapshot = self.catalog.snapshot();
-        if let Err(err) = validate_claim(&claim, &snapshot) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        if let Err(err) = self.check_slot(&claim, &snapshot) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err);
-        }
-        if let Err(err) = self.note_codec(std::slice::from_ref(&claim)) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        if let Err(err) = session.append_wal(&claim) {
-            session.retire_failed(revision, err.to_string());
-            return Err(err.into());
-        }
-        session.note(claim, kind);
+        self.append_stamped(session, claim.at_revision(revision), kind)?;
         Ok(revision)
+    }
+
+    /// Queue a claim that already has a revision `session` stamped. On an
+    /// error the revision is retired.
+    pub(crate) fn append_stamped(
+        &self,
+        session: &WriteSession,
+        claim: Claim,
+        kind: IntentOperationKind,
+    ) -> Result<(), EngineError> {
+        let queued = (|| {
+            self.check_claim(&claim, ReadView::Live)?;
+            self.note_codec(std::slice::from_ref(&claim))?;
+            Ok(session.append_wal(&claim)?)
+        })();
+        match queued {
+            Ok(()) => session.note(claim, kind),
+            Err(ref err) => session.retire_failed(claim.revision(), EngineError::to_string(err)),
+        }
+        queued
+    }
+
+    /// Whether `claim` may be written where `view` reads.
+    pub(crate) fn check_claim(&self, claim: &Claim, view: ReadView<'_>) -> Result<(), EngineError> {
+        let snapshot = self.catalog.snapshot();
+        validate_claim(claim, &snapshot)?;
+        self.check_slot(claim, &snapshot, view)
     }
 
     /// An exclusive scope refuses a claim on a slot another session holds
@@ -891,6 +930,7 @@ impl Database {
         &self,
         claim: &Claim,
         snapshot: &crate::catalog::CatalogSnapshot,
+        view: ReadView<'_>,
     ) -> Result<(), EngineError> {
         let exclusive = snapshot
             .scopes
@@ -899,7 +939,7 @@ impl Database {
         if !exclusive || claim.tombstone() {
             return Ok(());
         }
-        match self.fetch_latest(claim.id(), ReadView::Live) {
+        match self.fetch_latest(claim.id(), view) {
             Some(holder) if holder.session() != claim.session() => Err(EngineError::SlotOccupied {
                 id: claim.id(),
                 holder: holder.session(),
@@ -916,7 +956,7 @@ impl Database {
         })
     }
 
-    fn check_capacity(&self) -> Result<(), EngineError> {
+    pub(crate) fn check_capacity(&self) -> Result<(), EngineError> {
         let Some(allotted) = self.capacity_bytes else {
             return Ok(());
         };
@@ -1152,6 +1192,15 @@ impl Database {
         let end = self.last_checkpoint_end_ns.load(Ordering::Relaxed);
         let now = self.opened.elapsed().as_nanos() as u64;
         (now.saturating_sub(end) as f64) * share >= cost
+    }
+
+    /// Accept that `meta/commits.bin` of the closed database at `path` is
+    /// missing or damaged, and make it openable again (D-050-67). The
+    /// records before the damage are kept, and open adds what the session
+    /// logs still hold. The rest is gone: restore the file from a backup
+    /// instead if there is one.
+    pub fn repair_commit_log(path: impl AsRef<Path>) -> Result<usize, EngineError> {
+        Ok(crate::commit_log::repair(path.as_ref())?)
     }
 
     /// Fsync shards and `commits.bin`, persist retirement markers, then
@@ -1725,12 +1774,10 @@ impl Database {
         session: SessionId,
         revision: RevisionId,
     ) -> Result<SealedCut, EngineError> {
-        let record = self.commits.find(session, revision).ok_or_else(|| {
-            EngineError::Intent(format!(
-                "no commit published session {} revision {revision}",
-                session.0
-            ))
-        })?;
+        let record = self
+            .commits
+            .find(session, revision)
+            .ok_or(EngineError::CommitNotRecorded { session, revision })?;
         Ok(SealedCut::from_vector(record.vector))
     }
 
@@ -1823,6 +1870,14 @@ impl Database {
                     admitted.len() as u64
                 }
             }
+            ReadView::Branch(branch) => {
+                let base = ReadView::Sealed(branch.base());
+                let own = branch.revisions(id);
+                match own.iter().rposition(Claim::tombstone) {
+                    Some(at) if since_tombstone => (own.len() - at - 1) as u64,
+                    _ => own.len() as u64 + self.revision_count(id, base, since_tombstone),
+                }
+            }
         }
     }
 
@@ -1831,6 +1886,12 @@ impl Database {
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().live_ids(scope, kind),
+            ReadView::Branch(branch) => {
+                let base = self.live_ids(scope, kind, ReadView::Sealed(branch.base()));
+                return branch.over(base, |claim| {
+                    claim.scope() == scope && kind.is_none_or(|wanted| claim.kind() == wanted)
+                });
+            }
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
@@ -1868,6 +1929,15 @@ impl Database {
         let mut ids = Vec::new();
         match view {
             ReadView::Live => return self.live_view().find_by_tag(scope, kind, tag, value),
+            ReadView::Branch(branch) => {
+                let base = ReadView::Sealed(branch.base());
+                let base = self.find_by_tag(scope, kind, tag, value, base);
+                return branch.over(base, |claim| {
+                    claim.scope() == scope
+                        && kind.is_none_or(|wanted| claim.kind() == wanted)
+                        && claim.tags().get(tag) == Some(value)
+                });
+            }
             ReadView::Sealed(cut) => {
                 for shard in &layout.shards {
                     let loaded = shard.view();
@@ -1901,19 +1971,103 @@ impl Database {
         ids
     }
 
+    /// Every revision of `id` `view` admits, tombstones included, oldest
+    /// first. On a branch, main's come before the branch's own.
+    pub(crate) fn revisions_in(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
+        let mut claims = self.claims_for(id);
+        let own = match view {
+            ReadView::Live => &[],
+            ReadView::Sealed(cut) => {
+                claims.retain(|claim| cut.admits(claim));
+                &[][..]
+            }
+            ReadView::Branch(branch) => {
+                claims.retain(|claim| branch.base().admits(claim));
+                branch.revisions(id)
+            }
+        };
+        claims.sort_by_key(Claim::revision);
+        claims.extend_from_slice(own);
+        claims
+    }
+
     /// Revisions of `id` since the last tombstone, oldest first.
     pub fn history(&self, id: NodeId, view: ReadView<'_>) -> Vec<Claim> {
-        let mut claims: Vec<Claim> = self
-            .claims_for(id)
-            .into_iter()
-            .filter(|claim| view.admits(claim, |_| true))
-            .collect();
-        claims.sort_by_key(Claim::revision);
+        let mut claims = self.revisions_in(id, view);
         if let Some(at) = claims.iter().rposition(Claim::tombstone) {
             claims.split_off(at + 1)
         } else {
             claims
         }
+    }
+
+    /// The latest revision of `id` that carried `tag` = `value`, going back
+    /// to its last burial as [`Self::history`] does. Older revisions are
+    /// passed over by their tags; only the answer's claim is read
+    /// (D-050-69).
+    pub fn revision_where(
+        &self,
+        id: NodeId,
+        tag: TagId,
+        value: u64,
+        view: ReadView<'_>,
+    ) -> Option<Claim> {
+        self.history_rev_tagged(id, view, Some((tag, value))).next()
+    }
+
+    /// [`Self::history`] from the newest revision back, reading each claim
+    /// when it is asked for.
+    pub fn history_rev(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        self.history_rev_tagged(id, view, None)
+    }
+
+    fn history_rev_tagged(
+        &self,
+        id: NodeId,
+        view: ReadView<'_>,
+        tagged: Option<(TagId, u64)>,
+    ) -> impl Iterator<Item = Claim> + use<> {
+        let own = match view {
+            ReadView::Branch(branch) => branch.revisions(id),
+            _ => &[],
+        };
+        let buried = own.iter().rposition(Claim::tombstone);
+        let own: Vec<Claim> = own[buried.map_or(0, |at| at + 1)..]
+            .iter()
+            .rev()
+            .filter(|claim| tagged.is_none_or(|(tag, value)| claim.tags().get(tag) == Some(value)))
+            .cloned()
+            .collect();
+        let layout = self.layout();
+        let shard = layout.shards[layout.router.route(id)].view();
+        let revisions: Vec<RevisionId> = shard
+            .revisions
+            .get(&id)
+            .filter(|_| buried.is_none())
+            .into_iter()
+            .flat_map(|rows| rows.iter().rev())
+            .filter(|meta| match view {
+                ReadView::Live => true,
+                ReadView::Sealed(cut) => cut.admits_revision(meta.session, meta.revision),
+                ReadView::Branch(branch) => {
+                    branch.base().admits_revision(meta.session, meta.revision)
+                }
+            })
+            .take_while(|meta| !meta.tombstone)
+            .filter(|meta| {
+                tagged.is_none_or(|tag| meta.tags.as_ref().is_some_and(|tags| tags.contains(&tag)))
+            })
+            .map(|meta| meta.revision)
+            .collect();
+        own.into_iter().chain(
+            revisions
+                .into_iter()
+                .filter_map(move |revision| claim_at(&shard, id, revision)),
+        )
     }
 
     fn latest_in_scope(
@@ -1943,7 +2097,14 @@ impl Database {
         out
     }
 
-    fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+    pub(crate) fn latest_admitted(&self, id: NodeId, view: ReadView<'_>) -> Option<Claim> {
+        let view = match view {
+            ReadView::Branch(branch) => match branch.revisions(id).last() {
+                Some(own) => return Some(own.clone()),
+                None => ReadView::Sealed(branch.base()),
+            },
+            other => other,
+        };
         let layout = self.layout();
         let index = layout.router.route(id);
         let loaded = layout.shards[index].view();
@@ -1955,6 +2116,7 @@ impl Database {
                 })?;
                 claim_at(&loaded, id, meta.revision)
             }
+            ReadView::Branch(_) => unreachable!("read at its base above"),
         }
     }
 
@@ -2182,6 +2344,27 @@ pub(crate) struct FeedResolver {
 }
 
 impl FeedResolver {
+    /// The keys `filter` passes, from the revision rows alone.
+    pub(crate) fn passing(
+        &self,
+        mut keys: Vec<crate::index::feed::FeedEntry>,
+        filter: &crate::feed::FeedFilter,
+    ) -> Vec<crate::index::feed::FeedEntry> {
+        let layout = self.layout.load_full();
+        let views: Vec<_> = layout.shards.iter().map(|shard| shard.view()).collect();
+        keys.retain(|key| {
+            let Some(rows) = views[layout.router.route(key.id)].revisions.get(&key.id) else {
+                return false;
+            };
+            rows.iter()
+                .rev()
+                .skip_while(|meta| meta.revision > key.revision)
+                .take(2)
+                .any(|meta| filter.passes(meta.scope, &meta.kind))
+        });
+        keys
+    }
+
     /// The claims `keys` name, in `(session, revision)` order, which is
     /// feed order. Each shard's keys are read in one pass, so a block is
     /// decoded once however many of its claims the keys name.

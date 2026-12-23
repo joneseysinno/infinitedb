@@ -15,7 +15,9 @@
 
 /// Crate version. 0.6.0 is the storage-contract core, F-1 through F-13, and
 /// claim codec v3, signatures, replication batches and compressed blocks. 0.6.1
-/// adds cheap cuts, feed cursors and scope commits, F-14 through F-16.
+/// adds cheap cuts, feed cursors and scope commits, F-14 through F-16. 0.7.0
+/// adds branches that read like cuts, commit notes, filtered feeds and shared
+/// runtimes, F-17 through F-23.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
@@ -29,7 +31,9 @@ pub mod checkpoint;
 pub mod claim;
 pub mod claim_codec;
 pub mod collision;
+pub mod commit_backfill;
 pub mod commit_log;
+pub mod commit_note;
 pub mod compaction;
 pub mod computation;
 pub mod db;
@@ -74,6 +78,7 @@ pub mod replication_gate;
 pub mod reshard;
 pub mod revision_codec;
 pub mod routing;
+pub mod runtime;
 pub mod scope_commit;
 pub mod sealed_cut;
 pub mod session;
@@ -88,6 +93,7 @@ pub mod staleness;
 pub mod staleness_closure;
 pub mod storage_error;
 pub mod tags;
+pub(crate) mod task_pool;
 pub mod timed_fast_path;
 pub mod traversal;
 pub mod validate;
@@ -109,15 +115,18 @@ pub mod server;
 #[cfg(feature = "reader-sdk")]
 pub mod reader_sdk;
 
-pub use branch::BranchId;
+pub use branch::{Branch, BranchId};
+pub use branch_overlay::{BranchSession, BranchView};
 pub use claim::Claim;
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
+pub use commit_backfill::{CommitSpan, UnrecordedClaim};
+pub use commit_note::{CommitNote, NOTE_SCOPE, StoredNote};
 pub use db::InfiniteDb;
 pub use engine_error::EngineError;
 pub use error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
-pub use feed::{FeedError, FeedStream};
+pub use feed::{FeedError, FeedFilter, FeedStream};
 pub use frame::{AssertionScope, FrameDefinition, OverlayPolicy};
 pub use frame_engine::ResolvedClaim;
 pub use hlc::{GLOBAL_SESSION, HlcStamp, SessionId};
@@ -134,6 +143,7 @@ pub use options::{OpenOptions, ReverseIndex};
 pub use presence::VoidOr;
 pub use presence::{Presence, SilencePolicy, SilentOr, SilentState, Standing};
 pub use provenance::FrameId;
+pub use runtime::{EngineRuntime, RuntimeOptions};
 pub use scope_commit::ScopeCommit;
 pub use sealed_cut::{ReadView, SealedCut};
 pub use session::{DurableIntent, VersionVector, WriteSession};
@@ -155,7 +165,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_6_0() {
-        assert_eq!(crate::VERSION, "0.6.1");
+    fn crate_version_is_0_7_0() {
+        assert_eq!(crate::VERSION, "0.7.0");
     }
 }

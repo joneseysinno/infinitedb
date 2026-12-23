@@ -1,5 +1,5 @@
 //! Decisions D-R1, D-R2, D-R3, D-R4, D-R5, D-R6, D-R7, D-R8, D-R9, D-R10,
-//! D-R11, D-R12, D-R13, D-R14, D-R15, and D-R16, and invariants INV-R-CORE-UNTOUCHED,
+//! D-R11, D-R12, D-R13, D-R14, D-R15, D-R16, D-R17, and D-R18, and invariants INV-R-CORE-UNTOUCHED,
 //! INV-R-PURE, INV-R-REBUILD, INV-R-MONO, INV-R-SEALED-REPEAT,
 //! INV-R-PROFILE-EQUIV, INV-R-FORGET, INV-R-EXPAND-ROUNDTRIP,
 //! INV-R-ZOOM-PROJECTION, INV-R-ENCLOSURE-STORAGE, INV-R-COMPOSE-ASSOC,
@@ -20,12 +20,14 @@ pub mod family;
 #[cfg(feature = "fixtures")]
 pub mod fixture;
 pub mod mono;
+pub mod package;
 pub mod pool;
 pub mod profile;
 pub mod registry;
 pub mod rules;
 pub mod select;
 pub mod source;
+pub mod standing;
 
 #[cfg(feature = "bigraph")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigraph")))]
@@ -42,6 +44,7 @@ pub use claim_graph::{ClaimGraph, Edge, End};
 #[cfg(feature = "fixtures")]
 pub use mono::sealed_probe;
 pub use mono::{Live, MonoClass, Sealed};
+pub use package::{Package, PackageProfile, package};
 pub use profile::Profile;
 #[cfg(feature = "incremental")]
 pub use projection::Projection;
@@ -49,6 +52,7 @@ pub use registry::{APP_TAG_END, ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistr
 pub use rules::{staleness_closure, staleness_closure_at, typed_endpoint};
 pub use select::Selector;
 pub use source::{Admitted, CutSource, EndScopeSource, FeedSource, FrameSource, admit};
+pub use standing::{Condition, Members, Rule, StandingRules, Step, Turned, Verdict};
 
 use infinite_db::engine_error::EngineError;
 use infinite_db::feed::FeedError;
@@ -71,6 +75,10 @@ pub enum ReaderError {
     CutMismatch,
     /// A profile or registry payload was not this crate's encoding.
     BadEncoding(String),
+    /// A node the read starts from has no live claim at the cut.
+    Missing(infinite_db::NodeId),
+    /// Required open ends of a package were not bound (D-R18).
+    Unbound(Vec<package::OpenEnd>),
 }
 
 impl std::fmt::Display for ReaderError {
@@ -83,6 +91,14 @@ impl std::fmt::Display for ReaderError {
             ReaderError::NeedsSeal => write!(f, "this selector needs a sealed cut"),
             ReaderError::CutMismatch => write!(f, "sealed view was built at a different cut"),
             ReaderError::BadEncoding(err) => write!(f, "{err}"),
+            ReaderError::Missing(id) => write!(f, "node {id:?} has no live claim at the cut"),
+            ReaderError::Unbound(ends) => {
+                write!(
+                    f,
+                    "{} required ends of the package are not bound",
+                    ends.len()
+                )
+            }
         }
     }
 }
@@ -117,7 +133,7 @@ mod tests {
         ))
         .expect("READERS_SEMANTICS.md");
         let src = walk_sources();
-        for id in 1..=16 {
+        for id in 1..=18 {
             let token = format!("D-R{id}");
             assert!(src.contains(&token), "{token} is not cited");
             assert!(

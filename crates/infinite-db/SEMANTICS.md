@@ -1589,3 +1589,125 @@ Replaces "one local session per writer" in D-050-62 item 7.
 
 `merge_claims` keeps session numbers as they are and so keeps the gap: it is
 for restoring a ledger.
+
+### D-050-66 — A merge applies what the branch wrote and nothing else
+
+SES feedback F-18. Amends D-050-35.
+
+1. **The gap.** A merge compared every id of three whole maps. An id the
+   branch never wrote was missing from its side, which read as a delete, and
+   an id main had buried was missing from main's side, which read as never
+   written. Merging a branch with no edits brought back what main had
+   deleted and reported conflicts on ids only main had edited.
+2. **Only the branch's ids.** `merge_branch` looks at the ids the branch
+   wrote. Each side is the id's latest revision, tombstones included.
+3. **A delete is a value.** A buried id and one never written both say
+   nothing, so a delete on both sides agrees. A delete on one side and a
+   change on the other is a conflict.
+4. **Nothing is lost.** A side is taken whole, tags and provenance included;
+   earlier merges dropped the tags. A place's position and the rest of it
+   still merge apart.
+5. **A claim that would not change main is not written**, so merging twice
+   writes nothing the second time.
+
+### D-050-67 — A ledger says when it does not know a commit
+
+SES feedback F-17.
+
+1. **What happened.** 0.5.0 had no `commits.bin`. A ledger written by it and
+   opened by a later build has claims no commit record covers, and
+   `cut_for_revision` failed on them as it does on a wrong revision.
+   `EngineError::CommitNotRecorded` now names that case.
+2. **A lost log is an error.** The checkpoint says how long `commits.bin`
+   was. If the file is gone, open fails instead of starting an empty one.
+   `Database::repair_commit_log` rebuilds what the claims still show, and is
+   only run by hand.
+3. **Recording past commits is the application's call.** Claims do not say
+   where one commit ended. `unrecorded_claims` lists what no record covers,
+   `guess_commit_spans(gap)` proposes commits from the pauses between
+   revisions, and `record_past_commits` writes the spans the application
+   confirms. They go before the recorded ones and are listed by
+   `reconstructed_commits`, so a guess never passes for a record.
+4. **A rebuilt log covers what came before it.** Rebuilt vectors now admit
+   sessions older than the log; 0.6.x left them out of every rebuilt cut.
+5. **Fixtures.** `tests/fixtures/ledgers` holds a ledger each published
+   version wrote. Add one per release and never regenerate an old one.
+
+### D-050-68 — The note of a commit is a claim in it
+
+SES feedback F-20.
+
+1. **Who and why.** `commit_with(session, note)` writes one more claim,
+   `idb:commit_note`, in the same commit: published, replicated and
+   recovered with it or not at all. The commit log's format is unchanged.
+2. **Shape.** Up to 1,024 opaque bytes, at most one `cause` endpoint, in the
+   scope `NOTE_SCOPE`. The engine does not read the bytes.
+3. **Its id follows from replica, session and first revision**, so a commit
+   retried after an unclear error has the same note, not a second one.
+4. **Cause.** `commits_caused_by(node)` reads the reverse index, so a
+   program that crashed between two steps can ask whether the second ran.
+5. **Cost.** One more claim a commit and no more fsyncs.
+
+### D-050-69 — Narrow reads: a filtered feed and a revision by tag
+
+SES feedback F-21 and F-23.
+
+1. **`subscribe_where(cursor, filter)`** hands out revisions in the named
+   scopes and kinds. A revision also passes when the one it replaced did, so
+   a reader learns that an id left its scope.
+2. **The cursor covers what was skipped.** Filtered and whole streams share
+   cursors. A filter reads rows, not claim bodies.
+3. **`revision_where(id, tag, value, view)`** finds the latest revision that
+   carried a tag value from the revision rows and decodes only the answer.
+   `history_rev` walks back a claim at a time. Both stop at the last burial.
+
+### D-050-70 — Ledgers can share threads and one cache
+
+SES feedback F-22.
+
+1. **The gap.** Each open database ran two threads per CPU or more. A
+   hundred idle ledgers on four CPUs were 1,400 threads.
+2. **`EngineRuntime`**, passed in `OpenOptions::runtime`, holds the shard I/O
+   threads, the index threads, the log threads and, if given a budget, the
+   block cache. Without one a database starts a private runtime with the
+   threads it had before.
+3. **Workers are tasks.** An index worker or a commit log is run by one
+   thread at a time and takes its commands in order, so D-050-46, D-050-47
+   and D-050-49 hold as they were.
+4. **No worker waits for another on a pool thread.** The global index worker
+   feeds the partitions. When a partition's queue is full it takes no
+   command and lets others run, so one thread is enough for any number.
+   Large rebuilds still use helper threads while they run.
+5. **One budget, least recently used first.** A busy ledger pushes an idle
+   one's pages out. Closing a database drops its pages at once.
+6. **What it does not share.** Indexes, tails and revision rows stay in each
+   database, and they are most of a small ledger's memory: about 3.5 MB at
+   1,000 claims. To get that back, close the ledger; opening it again took
+   about 8 ms.
+
+### D-050-71 — A branch reads like a cut
+
+SES feedback F-19.
+
+1. **`ReadView::Branch(&BranchView)`** is the fork's cut of main with the
+   branch's claims on top. An id the branch wrote reads as the branch left
+   it, whatever its revision; any other reads as main had it at the fork.
+   Every `InfiniteDb` read that takes a `ReadView` takes one. A view is fixed
+   when taken. Frames, `presence` and the reader's cut sources still take a
+   `SealedCut`.
+2. **`BranchSession`** validates claims as a write to main does and gives
+   them revisions of a session of its own. They never enter a shard, the
+   feed, the commit log or a version vector.
+3. **The overlay is a log.** `branches/{id}.ovl` starts with `IDB_OVL2`, then
+   one frame per commit: length, 16 bytes of blake3, payload. A torn last
+   frame is a commit that never returned and is written over. Damage with a
+   good frame after it fails the open. Older overlays are read, and rewritten
+   as a log by the next append.
+4. **Pins move with a merge.** Main gives merged claims new revisions. A
+   reference to a branch revision is pointed at the one it became, and the
+   log records that, so a second merge sees no difference. A claim whose pin
+   has nowhere to go (its target was superseded on the branch, or is in
+   conflict) is reported as a conflict under every strategy.
+5. **`drop_branch`** removes the branch and its log. The registry records the
+   next id, so a dropped branch's id does not name another one later.
+6. `ReadView` is `#[non_exhaustive]`.

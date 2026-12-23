@@ -8,6 +8,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::branch_overlay::BranchView;
 use crate::claim::Claim;
 use crate::engine_error::EngineError;
 use crate::hlc::SessionId;
@@ -21,11 +22,14 @@ pub struct SealedCut {
     ceiling: Option<RevisionId>,
 }
 
-/// `Live` sees whatever is admitted now. `Sealed` repeats.
+/// `Live` sees whatever is admitted now. `Sealed` repeats, and so does
+/// `Branch`: a cut of main with a branch's claims on top (D-050-71).
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum ReadView<'a> {
     Live,
     Sealed(&'a SealedCut),
+    Branch(&'a BranchView),
 }
 
 impl SealedCut {
@@ -70,6 +74,7 @@ impl ReadView<'_> {
         match self {
             ReadView::Live => live(claim),
             ReadView::Sealed(cut) => cut.admits(claim),
+            ReadView::Branch(branch) => branch.admits(claim),
         }
     }
 }

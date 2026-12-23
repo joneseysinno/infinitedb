@@ -185,6 +185,37 @@ G-R-SES is retired by this decision.
 Derived indexes, staleness, and typed-link checks take kinds, roles, tags,
 and closures from the caller. They do not parse an application payload.
 
+## D-R17 — A standing rule is counted, not read again
+
+A rule names its roots with a selector and what must hold at one with
+conditions joined by steps (`every`, `some`, `not`, a pin that is current).
+Each quantifier keeps, for every node, how many members it has and at how
+many the condition holds. A changed claim updates the links it makes and the
+links that end at it. A node passes the change on to the quantifiers outside
+only when its counts moved. So the cost follows the change.
+
+`every` and `not` claim absence, so rules move from one cut to a later one
+(D-R7). The feed is ordered by session and can run past the cut; what the cut
+does not admit is left for the next advance.
+
+`every` over no members does not hold: nothing proves it. A caller that wants
+the other reading asks for it with `not some`.
+
+A condition cannot refer to itself, so staleness that spreads from input to
+input stays with `staleness_closure`.
+
+## D-R18 — A package names what it follows
+
+`package` includes a relationship only if the profile names it. An edge the
+profile leaves out is not in the package and is not listed either, so a
+profile that forgets one loses data rather than leaking it. Every end of a
+packaged claim that points outside is listed as open. A pin on a packaged
+node brings the revision it names.
+
+Binding writes a claim beside the package, outside id to own id. The packaged
+claims are not rewritten, because a changed endpoint would break their
+signatures (infinite-db D-050-62). Payloads are not read (D-R16).
+
 ## Gates
 
 - **G-R-SES** — retired. Superseded by D-R16. The reader does not ship application shapes.

@@ -37,13 +37,13 @@ pub mod judgment;
 pub(crate) mod runs;
 pub(crate) mod shared_vec;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -53,7 +53,7 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 use crate::claim::Claim;
 use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
-use crate::feed::{Batch, FeedError, FeedStream, Source};
+use crate::feed::{Batch, FeedError, FeedFilter, FeedStream, Source};
 use crate::ids::NodeId;
 use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
@@ -62,6 +62,7 @@ use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
 use crate::session::{SessionWatermarks, VersionVector};
+use crate::task_pool::{Step, Task, TaskPool, Worker};
 use crate::write::{Database, FeedResolver};
 
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
@@ -202,8 +203,18 @@ enum Cmd {
     /// policy if one is given (D-050-56).
     Rebuild(RebuildSource, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
     /// A partition's share of a rebuild, already resolved to claims.
-    RebuildPart(u64, Vec<Claim>, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
+    RebuildPart(u64, Vec<Claim>, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
     Shutdown,
+}
+
+/// Held by every worker with a share of a rebuild. The caller hears when
+/// the last of them lets go.
+struct Rebuilt(mpsc::Sender<()>);
+
+impl Drop for Rebuilt {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// Published snapshots a reader can still pick from, oldest first, each
@@ -240,6 +251,9 @@ const QUEUE: usize = 64;
 /// The parts of a worker its feeder and its readers share.
 struct WorkerHandle {
     tx: SyncSender<Cmd>,
+    task: Arc<Task>,
+    /// Commands in the channel, at most [`QUEUE`].
+    queued: AtomicUsize,
     published: Arc<ArcSwap<History>>,
     /// Batch number of the last command sent to this worker.
     sent: AtomicU64,
@@ -247,9 +261,11 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    fn new(tx: SyncSender<Cmd>) -> Self {
+    fn new(tx: SyncSender<Cmd>, task: Arc<Task>) -> Self {
         Self {
             tx,
+            task,
+            queued: AtomicUsize::new(0),
             published: Arc::new(ArcSwap::from_pointee(vec![(
                 0u64,
                 Arc::new(IndexState::default()),
@@ -261,8 +277,23 @@ impl WorkerHandle {
 
     fn send(&self, seq: u64, cmd: Cmd) {
         self.sent.fetch_max(seq, Ordering::Release);
-        // A stopped worker drops the batch; readers then time out.
-        let _ = self.tx.send(cmd);
+        self.push(cmd);
+    }
+
+    /// Queue a command, blocking while the channel is full. A stopped
+    /// worker drops it; readers then time out.
+    fn push(&self, cmd: Cmd) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(cmd).is_ok() {
+            self.task.notify();
+        } else {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether the one worker that feeds this one can send without blocking.
+    fn has_room(&self) -> bool {
+        self.queued.load(Ordering::Acquire) < QUEUE
     }
 
     /// The newest snapshot at or before batch `at`, if still kept.
@@ -324,7 +355,7 @@ struct Cut {
 impl Inner {
     fn submit(&self, cmd: Cmd) {
         self.submitted.fetch_add(1, Ordering::AcqRel);
-        let _ = self.global.tx.send(cmd);
+        self.global.push(cmd);
     }
 
     /// Every command submitted before this call has been numbered and
@@ -469,7 +500,9 @@ pub struct IndexRuns {
 /// The derived indexes (D-050-46).
 pub struct Indexes {
     inner: Arc<Inner>,
-    joins: Vec<JoinHandle<()>>,
+    /// Each disconnects when its worker has stopped: the global one, then
+    /// the partitions.
+    stopped: Mutex<Vec<Receiver<()>>>,
 }
 
 /// Applied-batch mark. Waiters sleep on the condvar so a reader does not
@@ -504,6 +537,7 @@ impl Indexes {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self::new(
+            &TaskPool::start("index-derive", DEFAULT_PARTITIONS + 1).unwrap(),
             DEFAULT_PARTITIONS,
             ReverseIndex::All,
             None,
@@ -514,49 +548,59 @@ impl Indexes {
     /// A global worker and `partitions` incidence partitions, clamped to
     /// `1..=MAX_INDEX_PARTITIONS`.
     /// `spill`, when given, caps the incidence rows each partition keeps in
-    /// memory (D-050-58).
+    /// memory (D-050-58). The workers run on `pool`'s threads, which other
+    /// databases may share (D-050-70).
     pub(crate) fn new(
+        pool: &Arc<TaskPool>,
         partitions: usize,
         policy: ReverseIndex,
         spill: Option<Arc<runs::Spill>>,
         names: SystemKindNames,
     ) -> Self {
         let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
-        let (global_tx, global_rx) = mpsc::sync_channel(QUEUE);
-        let mut part_rx = Vec::new();
-        let mut parts = Vec::new();
-        for _ in 0..partitions {
+        let mut stopped = Vec::with_capacity(partitions + 1);
+        let mut worker = || {
             let (tx, rx) = mpsc::sync_channel(QUEUE);
-            parts.push(WorkerHandle::new(tx));
-            part_rx.push(rx);
-        }
+            let (task, done) = Task::new(pool);
+            stopped.push(done);
+            (WorkerHandle::new(tx, task), Inbox::new(rx))
+        };
+        let (global, global_inbox) = worker();
+        let (parts, inboxes): (Vec<_>, Vec<_>) = (0..partitions).map(|_| worker()).unzip();
         let inner = Arc::new(Inner {
-            global: WorkerHandle::new(global_tx),
+            global,
             partitions: parts,
             submitted: AtomicU64::new(0),
             dispatched: IndexProgress::new(),
-            policy: ArcSwap::from_pointee(policy.clone()),
+            policy: ArcSwap::from_pointee(policy),
             spill,
             names,
         });
-        let mut joins = Vec::new();
-        for (index, rx) in part_rx.into_iter().enumerate() {
-            let inner = Arc::clone(&inner);
-            joins.push(
-                thread::Builder::new()
-                    .name(format!("index-derive-{index}"))
-                    .spawn(move || partition_thread(&inner, index, rx))
-                    .expect("partition thread"),
-            );
+        for (index, inbox) in inboxes.into_iter().enumerate() {
+            let mut working = IndexState::default();
+            working.incidence.set_spill(inner.spill.clone());
+            inner.partitions[index].task.install(PartitionWorker {
+                inner: Arc::clone(&inner),
+                index,
+                inbox,
+                policy: inner.policy.load_full(),
+                working,
+            });
         }
-        let worker_inner = Arc::clone(&inner);
-        joins.push(
-            thread::Builder::new()
-                .name("index-derive".into())
-                .spawn(move || global_thread(&worker_inner, global_rx))
-                .expect("derivation thread"),
-        );
-        Self { inner, joins }
+        inner.global.task.install(GlobalWorker {
+            inner: Arc::clone(&inner),
+            inbox: global_inbox,
+            policy: inner.policy.load_full(),
+            charts: Arc::new(Select::All),
+            bus: DerivationBus::new(DerivationBackpressurePolicy::default()),
+            working: IndexState::empty(names),
+            seq: 0,
+            held: HashMap::new(),
+        });
+        Self {
+            inner,
+            stopped: Mutex::new(stopped),
+        }
     }
 
     #[cfg(test)]
@@ -670,171 +714,217 @@ impl Indexes {
 
 impl Drop for Indexes {
     fn drop(&mut self) {
-        let _ = self.inner.global.tx.send(Cmd::Shutdown);
-        for handle in self.joins.drain(..) {
-            let _ = handle.join();
+        let stopped = self
+            .stopped
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // The global worker first: once it has stopped, nothing else feeds
+        // the partitions.
+        self.inner.global.push(Cmd::Shutdown);
+        let _ = stopped[0].recv();
+        for part in &self.inner.partitions {
+            part.push(Cmd::Shutdown);
         }
+        for done in &stopped[1..] {
+            let _ = done.recv();
+        }
+    }
+}
+
+/// Commands for one worker: its channel, and those it took off the channel
+/// while a rebuild ran, in the order they came.
+struct Inbox {
+    rx: Receiver<Cmd>,
+    pending: VecDeque<Cmd>,
+}
+
+/// A rebuild of fewer claims than this is done where it stands; a helper
+/// thread would cost more than the writers would wait.
+const INLINE_REBUILD: usize = 2_048;
+
+impl Inbox {
+    fn new(rx: Receiver<Cmd>) -> Self {
+        Self {
+            rx,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// The next command. `None` once every sender is gone.
+    fn next(&mut self, handle: &WorkerHandle) -> Option<Cmd> {
+        if let Some(cmd) = self.pending.pop_front() {
+            return Some(cmd);
+        }
+        let cmd = self.rx.recv().ok()?;
+        handle.queued.fetch_sub(1, Ordering::AcqRel);
+        Some(cmd)
+    }
+
+    /// Run `work` on a helper thread while this worker keeps taking
+    /// commands off its queue, so writers never block on a full queue
+    /// during a background rebuild (D-050-57). The commands apply after the
+    /// work.
+    fn while_queueing<T: Send + 'static>(
+        &mut self,
+        handle: &WorkerHandle,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done_tx, done_rx) = mpsc::channel();
+        let helper = thread::Builder::new()
+            .name("index-rebuild".into())
+            .spawn(move || {
+                let _ = done_tx.send(work());
+            })
+            .expect("spawn the rebuild helper");
+        let out = loop {
+            if let Ok(out) = done_rx.try_recv() {
+                break out;
+            }
+            match self.rx.recv_timeout(Duration::from_millis(1)) {
+                Ok(cmd) => {
+                    handle.queued.fetch_sub(1, Ordering::AcqRel);
+                    self.pending.push_back(cmd);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break done_rx.recv().expect("the rebuild helper finishes");
+                }
+            }
+        };
+        let _ = helper.join();
+        out
     }
 }
 
 /// The global worker. It numbers each command, passes each partition its
 /// share first so the partitions start at once, then keeps the feed, the
 /// chart and the judgments itself.
-fn global_thread(inner: &Inner, rx: Receiver<Cmd>) {
-    let parts = inner.partitions.len();
-    let mut policy = inner.policy.load_full();
-    let mut charts: Arc<Select<NodeId>> = Arc::new(Select::All);
-    let mut bus = DerivationBus::new(DerivationBackpressurePolicy::default());
-    let mut working = IndexState::empty(inner.names);
-    let mut seq = 0u64;
-    // Claim id -> partitions holding rows of any revision of it. A new
-    // revision goes there too, so rows it replaces stop being live.
-    let mut held: HashMap<NodeId, u64> = HashMap::new();
-    // Commands that arrived while a rebuild decoded its views, in order.
-    let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
-    loop {
-        let cmd = match pending.pop_front() {
-            Some(cmd) => cmd,
-            None => match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break,
-            },
+struct GlobalWorker {
+    inner: Arc<Inner>,
+    inbox: Inbox,
+    policy: Arc<ReverseIndex>,
+    charts: Arc<Select<NodeId>>,
+    bus: DerivationBus,
+    working: IndexState,
+    seq: u64,
+    /// Claim id -> partitions holding rows of any revision of it. A new
+    /// revision goes there too, so rows it replaces stop being live.
+    held: HashMap<NodeId, u64>,
+}
+
+impl Worker for GlobalWorker {
+    fn step(&mut self) -> Step {
+        // A command sends each partition at most one. Blocking on a full
+        // partition would hold a thread that partition may need, so this
+        // worker lets others run instead (D-050-70).
+        if !self.inner.partitions.iter().all(WorkerHandle::has_room) {
+            return Step::Later;
+        }
+        let Some(cmd) = self.inbox.next(&self.inner.global) else {
+            return Step::Stop;
         };
         if matches!(cmd, Cmd::Shutdown) {
-            break;
+            return Step::Stop;
         }
-        seq += 1;
+        self.seq += 1;
         match cmd {
-            Cmd::Shutdown => unreachable!(),
-            Cmd::Admit(_, claims) => {
-                let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
-                for claim in &claims {
-                    let mask = rows_mask(claim, &policy, parts);
-                    let entry = held.entry(claim.id()).or_insert(0);
-                    *entry |= mask;
-                    let send = *entry;
-                    if send == 0 {
-                        held.remove(&claim.id());
-                        continue;
-                    }
-                    for_each_bit(send, |part| groups[part].push(claim.clone()));
-                }
-                for (part, group) in inner.partitions.iter().zip(groups) {
-                    if !group.is_empty() {
-                        part.send(seq, Cmd::Admit(seq, group));
-                    }
-                }
-                inner.dispatched.note_applied(seq);
-                apply_bus(&mut bus, &claims);
-                working.admit_global(&claims);
-                inner.global.publish(seq, &working, false);
-            }
+            Cmd::Shutdown => unreachable!("handled above"),
+            Cmd::Admit(_, claims) => self.admit(&claims),
             Cmd::Floor(_, floor, done) => {
-                inner.dispatched.note_applied(seq);
-                working.set_floor(&floor);
-                inner.global.publish(seq, &working, false);
+                self.inner.dispatched.note_applied(self.seq);
+                self.working.set_floor(&floor);
+                self.inner.global.publish(self.seq, &self.working, false);
                 let _ = done.send(());
             }
             Cmd::RebuildPart(..) => unreachable!("partitions only"),
-            Cmd::Rebuild(source, next_plan, done) => {
-                if let Some(next) = &next_plan {
-                    policy = Arc::new(next.reverse.clone());
-                    charts = Arc::new(next.charts.clone());
-                }
-                // Decoding, grouping and building run on helpers while this
-                // worker keeps taking commands, so a writer never blocks on
-                // a full queue during a background rebuild (D-050-57).
-                let grouping_policy = Arc::clone(&policy);
-                let (claims, next_held, groups) = while_queueing(
-                    move || {
-                        let claims = source.into_claims();
-                        // Every revision of an id goes to every partition
-                        // any of its revisions has rows in.
-                        let mut held: HashMap<NodeId, u64> = HashMap::new();
-                        for claim in &claims {
-                            let mask = rows_mask(claim, &grouping_policy, parts);
-                            if mask != 0 {
-                                *held.entry(claim.id()).or_insert(0) |= mask;
-                            }
-                        }
-                        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
-                        for claim in &claims {
-                            if let Some(&send) = held.get(&claim.id()) {
-                                for_each_bit(send, |part| groups[part].push(claim.clone()));
-                            }
-                        }
-                        (claims, held, groups)
-                    },
-                    &rx,
-                    &mut pending,
-                );
-                held = next_held;
-                let mut waits = Vec::with_capacity(parts);
-                for (part, group) in inner.partitions.iter().zip(groups) {
-                    let (tx, rx) = mpsc::channel();
-                    part.send(seq, Cmd::RebuildPart(seq, group, next_plan.clone(), tx));
-                    waits.push(rx);
-                }
-                inner.dispatched.note_applied(seq);
-                let floor = working.feed.floor_vector();
-                let build_charts = Arc::clone(&charts);
-                let names = inner.names;
-                working = while_queueing(
-                    move || IndexState::global_from(&claims, build_charts, names),
-                    &rx,
-                    &mut pending,
-                );
-                working.set_floor(&floor);
-                inner.global.publish(seq, &working, true);
-                // The caller hears once every partition has its rebuild;
-                // this worker goes back to its queue meanwhile.
-                thread::Builder::new()
-                    .name("index-rebuild-wait".into())
-                    .spawn(move || {
-                        for rx in waits {
-                            let _ = rx.recv();
-                        }
-                        let _ = done.send(());
-                    })
-                    .expect("spawn the rebuild waiter");
-            }
+            Cmd::Rebuild(source, plan, done) => self.rebuild(source, plan, done),
         }
-    }
-    for part in &inner.partitions {
-        let _ = part.tx.send(Cmd::Shutdown);
+        Step::Done
     }
 }
 
-/// Run `work` on a helper thread while this worker keeps taking commands
-/// off its queue, so writers never block on a full queue during a
-/// background rebuild (D-050-57). The commands wait in `pending` and apply
-/// after the work, in the order they came.
-fn while_queueing<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-    rx: &Receiver<Cmd>,
-    pending: &mut std::collections::VecDeque<Cmd>,
-) -> T {
-    let (done_tx, done_rx) = mpsc::channel();
-    let helper = thread::Builder::new()
-        .name("index-rebuild".into())
-        .spawn(move || {
-            let _ = done_tx.send(work());
-        })
-        .expect("spawn the rebuild helper");
-    let out = loop {
-        if let Ok(out) = done_rx.try_recv() {
-            break out;
+impl GlobalWorker {
+    fn admit(&mut self, claims: &[Claim]) {
+        let parts = self.inner.partitions.len();
+        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+        for claim in claims {
+            let mask = rows_mask(claim, &self.policy, parts);
+            let entry = self.held.entry(claim.id()).or_insert(0);
+            *entry |= mask;
+            let send = *entry;
+            if send == 0 {
+                self.held.remove(&claim.id());
+                continue;
+            }
+            for_each_bit(send, |part| groups[part].push(claim.clone()));
         }
-        match rx.recv_timeout(Duration::from_millis(1)) {
-            Ok(cmd) => pending.push_back(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break done_rx.recv().expect("the rebuild helper finishes");
+        for (part, group) in self.inner.partitions.iter().zip(groups) {
+            if !group.is_empty() {
+                part.send(self.seq, Cmd::Admit(self.seq, group));
             }
         }
-    };
-    let _ = helper.join();
-    out
+        self.inner.dispatched.note_applied(self.seq);
+        apply_bus(&mut self.bus, claims);
+        self.working.admit_global(claims);
+        self.inner.global.publish(self.seq, &self.working, false);
+    }
+
+    /// Decoding, grouping and building run on helpers while this worker
+    /// keeps taking commands, so a writer never blocks on a full queue
+    /// during a background rebuild (D-050-57).
+    fn rebuild(
+        &mut self,
+        source: RebuildSource,
+        next_plan: Option<Arc<DerivePlan>>,
+        done: mpsc::Sender<()>,
+    ) {
+        let inner = Arc::clone(&self.inner);
+        let parts = inner.partitions.len();
+        if let Some(next) = &next_plan {
+            self.policy = Arc::new(next.reverse.clone());
+            self.charts = Arc::new(next.charts.clone());
+        }
+        let policy = Arc::clone(&self.policy);
+        let group = move || {
+            let claims = source.into_claims();
+            // Every revision of an id goes to every partition any of its
+            // revisions has rows in.
+            let mut held: HashMap<NodeId, u64> = HashMap::new();
+            for claim in &claims {
+                let mask = rows_mask(claim, &policy, parts);
+                if mask != 0 {
+                    *held.entry(claim.id()).or_insert(0) |= mask;
+                }
+            }
+            let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+            for claim in &claims {
+                if let Some(&send) = held.get(&claim.id()) {
+                    for_each_bit(send, |part| groups[part].push(claim.clone()));
+                }
+            }
+            (claims, held, groups)
+        };
+        let (claims, held, groups) = self.inbox.while_queueing(&inner.global, group);
+        self.held = held;
+        let done = Arc::new(Rebuilt(done));
+        for (part, group) in inner.partitions.iter().zip(groups) {
+            let share = Cmd::RebuildPart(self.seq, group, next_plan.clone(), Arc::clone(&done));
+            part.send(self.seq, share);
+        }
+        inner.dispatched.note_applied(self.seq);
+        let floor = self.working.feed.floor_vector();
+        let charts = Arc::clone(&self.charts);
+        let names = inner.names;
+        self.working = if claims.len() < INLINE_REBUILD {
+            IndexState::global_from(&claims, charts, names)
+        } else {
+            self.inbox.while_queueing(&inner.global, move || {
+                IndexState::global_from(&claims, charts, names)
+            })
+        };
+        self.working.set_floor(&floor);
+        inner.global.publish(self.seq, &self.working, true);
+    }
 }
 
 /// The partitions `claim`'s own rows route to: none for a tombstone or a
@@ -857,51 +947,54 @@ fn for_each_bit(mut mask: u64, mut f: impl FnMut(usize)) {
 
 /// One incidence partition: the rows naming the nodes that route here,
 /// and the revisions of the claims that left them.
-fn partition_thread(inner: &Inner, index: usize, rx: Receiver<Cmd>) {
-    let handle = &inner.partitions[index];
-    let parts = inner.partitions.len();
-    let mut policy = inner.policy.load_full();
-    let keep = move |node: NodeId| route(node, parts) == index;
-    let mut working = IndexState::default();
-    working.incidence.set_spill(inner.spill.clone());
-    let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
-    loop {
-        let cmd = match pending.pop_front() {
-            Some(cmd) => cmd,
-            None => match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break,
-            },
-        };
-        match cmd {
-            Cmd::Shutdown => break,
-            Cmd::Admit(seq, claims) => {
+struct PartitionWorker {
+    inner: Arc<Inner>,
+    index: usize,
+    inbox: Inbox,
+    policy: Arc<ReverseIndex>,
+    working: IndexState,
+}
+
+impl Worker for PartitionWorker {
+    fn step(&mut self) -> Step {
+        let inner = Arc::clone(&self.inner);
+        let handle = &inner.partitions[self.index];
+        let (index, parts) = (self.index, inner.partitions.len());
+        let keep = move |node: NodeId| route(node, parts) == index;
+        match self.inbox.next(handle) {
+            None | Some(Cmd::Shutdown) => return Step::Stop,
+            Some(Cmd::Admit(seq, claims)) => {
                 for claim in &claims {
-                    working.incidence.admit_one_with(claim, &policy, keep);
+                    self.working
+                        .incidence
+                        .admit_one_with(claim, &self.policy, keep);
                 }
-                working.incidence.maybe_spill();
-                handle.publish(seq, &working, false);
+                self.working.incidence.maybe_spill();
+                handle.publish(seq, &self.working, false);
             }
-            Cmd::Floor(seq, _, done) => {
-                handle.publish(seq, &working, false);
+            Some(Cmd::Floor(seq, _, done)) => {
+                handle.publish(seq, &self.working, false);
                 let _ = done.send(());
             }
-            Cmd::Rebuild(..) => unreachable!("the global worker resolves rebuilds"),
-            Cmd::RebuildPart(seq, claims, next_plan, done) => {
+            Some(Cmd::Rebuild(..)) => unreachable!("the global worker resolves rebuilds"),
+            Some(Cmd::RebuildPart(seq, claims, next_plan, done)) => {
                 if let Some(next) = next_plan {
-                    policy = Arc::new(next.reverse.clone());
+                    self.policy = Arc::new(next.reverse.clone());
                 }
-                let build_policy = Arc::clone(&policy);
-                let build_spill = inner.spill.clone();
-                working = while_queueing(
-                    move || IndexState::partition_from(&claims, &build_policy, keep, build_spill),
-                    &rx,
-                    &mut pending,
-                );
-                handle.publish(seq, &working, true);
-                let _ = done.send(());
+                let policy = Arc::clone(&self.policy);
+                let spill = inner.spill.clone();
+                self.working = if claims.len() < INLINE_REBUILD {
+                    IndexState::partition_from(&claims, &policy, keep, spill)
+                } else {
+                    self.inbox.while_queueing(handle, move || {
+                        IndexState::partition_from(&claims, &policy, keep, spill)
+                    })
+                };
+                handle.publish(seq, &self.working, true);
+                drop(done);
             }
         }
+        Step::Done
     }
 }
 
@@ -1119,7 +1212,19 @@ impl Database {
     }
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {
+        self.subscribe_where(cursor, FeedFilter::default())
+    }
+
+    /// [`Self::subscribe`], handing out only what `filter` passes. The rest
+    /// is skipped without reading its claims, and the cursor moves past it,
+    /// so cursors of filtered and whole streams are interchangeable.
+    pub fn subscribe_where(
+        &self,
+        cursor: &VersionVector,
+        filter: FeedFilter,
+    ) -> Result<FeedStream, FeedError> {
         let source = LedgerFeed {
+            filter,
             watermarks: Arc::clone(&self.watermarks),
             indexes: Arc::clone(&self.indexes.inner),
             resolver: self.feed_resolver(),
@@ -1205,6 +1310,7 @@ fn wait_applied(
 
 /// The feed of a live database.
 struct LedgerFeed {
+    filter: FeedFilter,
     watermarks: Arc<SessionWatermarks>,
     indexes: Arc<Inner>,
     resolver: FeedResolver,
@@ -1235,6 +1341,11 @@ impl LedgerFeed {
         for key in &keys {
             target.raise(key.session, key.revision);
         }
+        let keys = if self.filter.is_open() {
+            keys
+        } else {
+            self.resolver.passing(keys, &self.filter)
+        };
         Ok(Batch { keys, target })
     }
 }
