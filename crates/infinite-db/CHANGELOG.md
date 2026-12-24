@@ -52,8 +52,8 @@ Encryption (D-050-90 to D-050-92).
 - Functions that take a database's folder take any `Root`: a path as before,
   or what `encryption::unlock_root` returns for an encrypted database.
 - `examples/encryption_cost` measures it. On the machine it was built on, a
-  page read from disk took 2% longer, a one-claim commit 6 to 10% and an import
-  4 to 8%; files grew by 0.3%.
+  page read from disk took 6% longer and a one-claim commit 9%, without the
+  time the disk takes. Files grew by less than 1%.
 
 Opening large databases (D-050-87).
 

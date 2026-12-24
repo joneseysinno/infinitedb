@@ -27,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use zeroize::Zeroizing;
 
@@ -224,11 +224,7 @@ impl FileCipher {
         let tag = self
             .0
             .pieces
-            .encrypt_inout_detached(
-                &Nonce::from(nonce),
-                &at.to_le_bytes(),
-                out[start..].as_mut().into(),
-            )
+            .encrypt_in_place_detached(&Nonce::from(nonce), &at.to_le_bytes(), &mut out[start..])
             .map_err(|_| {
                 // What was copied is still in plain text.
                 out.truncate(start);
@@ -246,10 +242,10 @@ impl FileCipher {
         let mut out = sealed.to_vec();
         self.0
             .pieces
-            .decrypt_inout_detached(
+            .decrypt_in_place_detached(
                 &Nonce::from(*nonce),
                 &at.to_le_bytes(),
-                out.as_mut_slice().into(),
+                &mut out,
                 &Tag::from(*tag),
             )
             .ok()?;

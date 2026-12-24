@@ -24,7 +24,10 @@ fault-injection = []
 
 [dependencies]
 # The encrypted file layer (D-050-91). Pure Rust, AES-NI chosen at run time.
-aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# 0.11 needs Rust 1.89, and this crate supports 1.85.
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# Only to clear its keys from memory, which aes-gcm does not pass on.
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 arc-swap = "1"
 blake3 = "1"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
