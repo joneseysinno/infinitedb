@@ -9,6 +9,7 @@
 //!
 //! The database must not be open in any process while this runs.
 
+use crate::sealed::Root;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -36,6 +37,7 @@ pub fn split_shard(
 ) -> Result<(u16, u16), EngineError> {
     let cache = std::sync::Arc::new(crate::block_cache::BlockCache::new(None));
     let mut recovered = recover(root, options, &cache)?;
+    let root = &recovered.root;
     let router = recovered.router.clone();
     let position = router.position(shard).ok_or_else(|| {
         EngineError::Io(io::Error::new(
@@ -97,14 +99,14 @@ pub fn split_shard(
 }
 
 /// Two shard ids above every live leaf and every file under `shards/`.
-pub(crate) fn fresh_ids(root: &Path, router: &Router) -> io::Result<(u16, u16)> {
+pub(crate) fn fresh_ids(root: &(impl Root + ?Sized), router: &Router) -> io::Result<(u16, u16)> {
     let mut top = router
         .leaves()
         .iter()
         .map(|leaf| leaf.shard)
         .max()
         .unwrap_or(0);
-    let dir = root.join("shards");
+    let dir = root.path().join("shards");
     if dir.exists() {
         for entry in fs::read_dir(&dir)? {
             let name = entry?.file_name();
@@ -125,12 +127,12 @@ pub(crate) fn fresh_ids(root: &Path, router: &Router) -> io::Result<(u16, u16)> 
 }
 
 /// Remove a shard's tail log and block directory, if they exist.
-pub(crate) fn clear_shard_files(root: &Path, shard: u16) -> io::Result<()> {
+pub(crate) fn clear_shard_files(root: &(impl Root + ?Sized), shard: u16) -> io::Result<()> {
     let log = shard_path(root, usize::from(shard));
     if log.exists() {
         fs::remove_file(&log)?;
     }
-    let dir = root.join("shards").join(shard.to_string());
+    let dir = root.path().join("shards").join(shard.to_string());
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }

@@ -23,7 +23,14 @@
 //! reads as empty. On Windows a write-through
 //! handle made session open and close pay an extra flush, so the WAL uses
 //! one `sync_all` instead.
+//!
+//! In an encrypted database (D-050-91) the log starts with a sealed file's
+//! header, the committed length is a sealed piece that is written again in
+//! place, and each frame is a sealed record. Frames are sealed when they are
+//! written, not when they are appended, because a checkpoint in between
+//! moves where they will stand.
 
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Root};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +45,87 @@ use crate::lock_audit::{LockSite, note_lock};
 
 const MAGIC: &[u8; 8] = b"IDB_SWAL";
 pub const HEADER_LEN: u64 = (MAGIC.len() + 8) as u64;
+
+/// Where the frames of a sealed log start: after the file's header and the
+/// sealed committed length.
+const SEALED_START: u64 = (sealed::HEADER + 8 + sealed::PIECE_EXTRA) as u64;
+
+/// The file's layout before its frames, and how a frame is stored.
+#[derive(Clone)]
+struct Form(Option<FileCipher>);
+
+impl Form {
+    /// Where the frames start.
+    fn start(&self) -> u64 {
+        match self.0 {
+            Some(_) => SEALED_START,
+            None => HEADER_LEN,
+        }
+    }
+
+    fn start_in(root: &(impl Root + ?Sized)) -> u64 {
+        match root.vault() {
+            Some(_) => SEALED_START,
+            None => HEADER_LEN,
+        }
+    }
+
+    /// Bytes a frame takes on top of its payload.
+    fn overhead(&self) -> u64 {
+        match self.0 {
+            Some(_) => sealed::RECORD_EXTRA as u64,
+            None => 8 + 32,
+        }
+    }
+
+    /// Write the committed length in its place. Moves the cursor.
+    fn write_len(&self, file: &mut File, len: u64) -> io::Result<()> {
+        let (at, bytes) = match &self.0 {
+            None => (MAGIC.len(), len.to_le_bytes().to_vec()),
+            Some(cipher) => {
+                let mut piece = Vec::new();
+                cipher.seal(sealed::HEADER as u64, &len.to_le_bytes(), &mut piece)?;
+                (sealed::HEADER, piece)
+            }
+        };
+        file.seek(SeekFrom::Start(at as u64))?;
+        file.write_all(&bytes)
+    }
+
+    /// The form of the log at `path` and its committed length, which is an
+    /// error of its own so that a cut can write it anew.
+    fn read(
+        root: &(impl Root + ?Sized),
+        file: &mut File,
+        path: &Path,
+    ) -> io::Result<(Self, io::Result<u64>)> {
+        let bad = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("session wal {what} at {}", path.display()),
+            )
+        };
+        let mut start = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        Read::by_ref(file)
+            .take(SEALED_START)
+            .read_to_end(&mut start)?;
+        if let Some(cipher) = sealed::cipher(root, path, FileKind::SessionLog, &start)? {
+            let at = sealed::HEADER;
+            let len = cipher
+                .open(at as u64, &start[at..])
+                .and_then(|len| Some(u64::from_le_bytes(len.as_slice().try_into().ok()?)))
+                .ok_or_else(|| bad("length does not decrypt"));
+            return Ok((Self(Some(cipher)), len));
+        }
+        if !start.starts_with(MAGIC) {
+            return Err(bad("magic mismatch"));
+        }
+        let len = start.get(8..16).ok_or_else(|| bad("header is cut short"))?;
+        let len = u64::from_le_bytes(len.try_into().expect("8 bytes"));
+        Ok((Self(None), Ok(len)))
+    }
+}
 
 const TAG_CLAIM: u8 = 1;
 const TAG_INTENT: u8 = 2;
@@ -83,8 +171,12 @@ pub struct SessionWalWriter {
     session: SessionId,
     path: PathBuf,
     file: File,
+    form: Form,
     committed_len: u64,
+    /// Bytes `pending` will take in the file.
     pending_bytes: u64,
+    /// Frames as a plain log stores them. For a sealed log: each payload
+    /// with its length in front, sealed when it is written.
     pending: Vec<u8>,
     poisoned: bool,
     /// Bytes known to be on disk. Below `committed_len` only while a
@@ -95,34 +187,50 @@ pub struct SessionWalWriter {
 }
 
 impl SessionWalWriter {
-    pub fn open(root: &Path, session: SessionId) -> io::Result<Self> {
-        let dir = root.join("sessions");
+    pub fn open(root: &(impl Root + ?Sized), session: SessionId) -> io::Result<Self> {
+        let dir = root.path().join("sessions");
         crate::fsio::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.wal", session.0));
-        Self::open_at_path(session, path)
+        Self::open_at_path(root, session, path)
     }
 
-    fn open_at_path(session: SessionId, path: PathBuf) -> io::Result<Self> {
+    fn open_at_path(
+        root: &(impl Root + ?Sized),
+        session: SessionId,
+        path: PathBuf,
+    ) -> io::Result<Self> {
         let (mut file, created) = crate::fsio::open_or_create(&path)?;
         let mut dir_unsynced = false;
-        let committed_len = if path.metadata()?.len() < HEADER_LEN {
+        let (form, committed_len) = if path.metadata()?.len() < Form::start_in(root) {
             // No fsync here: the first group's fsync is the barrier, and it
             // syncs the directory entry too (`dir_unsynced`). A crash before
             // that leaves a short or empty file, which recovery reads as an
             // empty log. A session per command used to pay two fsyncs here.
             file.set_len(0)?;
-            file.write_all(MAGIC)?;
-            file.write_all(&HEADER_LEN.to_le_bytes())?;
+            let form = match sealed::start(root, &path, FileKind::SessionLog)? {
+                Some((header, cipher)) => {
+                    file.write_all(&header)?;
+                    Form(Some(cipher))
+                }
+                None => {
+                    file.write_all(MAGIC)?;
+                    Form(None)
+                }
+            };
+            let start = form.start();
+            form.write_len(&mut file, start)?;
             dir_unsynced = created;
-            HEADER_LEN
+            (form, start)
         } else {
-            read_header(&mut file, &path)?
+            let (form, len) = Form::read(root, &mut file, &path)?;
+            (form, len?)
         };
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
             session,
             path,
             file,
+            form,
             committed_len,
             pending_bytes: 0,
             pending: Vec::new(),
@@ -196,13 +304,32 @@ impl SessionWalWriter {
     fn append_payload(&mut self, payload: &[u8]) -> io::Result<usize> {
         self.check_poison()?;
         let len = payload.len() as u64;
-        let checksum = blake3::hash(payload);
         self.pending.extend_from_slice(&len.to_le_bytes());
         self.pending.extend_from_slice(payload);
-        self.pending.extend_from_slice(checksum.as_bytes());
-        let added = 8 + payload.len() + 32;
+        if self.form.0.is_none() {
+            let checksum = blake3::hash(payload);
+            self.pending.extend_from_slice(checksum.as_bytes());
+        }
+        let added = payload.len() + self.form.overhead() as usize;
         self.pending_bytes = self.pending_bytes.saturating_add(added as u64);
         Ok(added)
+    }
+
+    /// Write the pending batch at the end of the file, which is
+    /// `committed_len`.
+    fn write_pending(&mut self) -> io::Result<()> {
+        let end = self.file.seek(SeekFrom::End(0))?;
+        let Some(cipher) = &self.form.0 else {
+            return self.file.write_all(&self.pending);
+        };
+        let mut out = Vec::with_capacity(self.pending_bytes as usize);
+        let mut rest = self.pending.as_slice();
+        while let Some((len, after)) = rest.split_first_chunk() {
+            let (payload, after) = after.split_at(u64::from_le_bytes(*len) as usize);
+            cipher.seal_record(end + out.len() as u64, payload, &mut out)?;
+            rest = after;
+        }
+        self.file.write_all(&out)
     }
 
     /// Write the pending batch, publish the durable length, and fsync once.
@@ -245,13 +372,9 @@ impl SessionWalWriter {
         self.check_poison()?;
         let start_len = self.committed_len;
         let result = (|| {
-            self.file.seek(SeekFrom::End(0))?;
-            if !self.pending.is_empty() {
-                self.file.write_all(&self.pending)?;
-            }
+            self.write_pending()?;
             let new_len = start_len.saturating_add(self.pending_bytes);
-            self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-            self.file.write_all(&new_len.to_le_bytes())?;
+            self.form.write_len(&mut self.file, new_len)?;
             self.file.seek(SeekFrom::End(0))?;
             Ok(())
         })();
@@ -292,13 +415,9 @@ impl SessionWalWriter {
     }
 
     fn write_pending_and_header(&mut self, start_len: u64) -> io::Result<()> {
-        self.file.seek(SeekFrom::End(0))?;
-        if !self.pending.is_empty() {
-            self.file.write_all(&self.pending)?;
-        }
+        self.write_pending()?;
         let new_len = start_len.saturating_add(self.pending_bytes);
-        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        self.file.write_all(&new_len.to_le_bytes())?;
+        self.form.write_len(&mut self.file, new_len)?;
         if TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE_ARMED.load(Ordering::SeqCst)
             && TEST_FAIL_SESSION_WAL_FSYNC_AFTER_WRITE.swap(false, Ordering::SeqCst)
         {
@@ -317,8 +436,7 @@ impl SessionWalWriter {
             return Err(io::Error::other("injected session wal rollback failure"));
         }
         self.file.set_len(start_len)?;
-        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        self.file.write_all(&start_len.to_le_bytes())?;
+        self.form.write_len(&mut self.file, start_len)?;
         self.sync_file()?;
         self.synced_len = start_len;
         self.file.seek(SeekFrom::End(0))?;
@@ -329,8 +447,10 @@ impl SessionWalWriter {
     ///
     /// Clears `pending`. Recovery, `Required` `truncate_committed_wal`, and
     /// `truncate_uncommitted` / `discard` use this because they mean to drop
-    /// the in-memory batch as well as the file tail.
+    /// the in-memory batch as well as the file tail. A `len` inside the
+    /// file's header, such as [`HEADER_LEN`], drops every frame.
     pub fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+        let len = len.max(self.form.start());
         self.pending.clear();
         self.file.set_len(len)?;
         self.committed_len = len;
@@ -345,8 +465,8 @@ impl SessionWalWriter {
     /// past the header are committed frames the checkpoint already copied
     /// onto shards.
     pub fn truncate_committed_keep_pending(&mut self) -> io::Result<()> {
-        self.file.set_len(HEADER_LEN)?;
-        self.committed_len = HEADER_LEN;
+        self.file.set_len(self.form.start())?;
+        self.committed_len = self.form.start();
         self.write_committed_len_header()?;
         self.file.seek(SeekFrom::End(0))?;
         Ok(())
@@ -360,8 +480,7 @@ impl SessionWalWriter {
     }
 
     fn write_committed_len_header(&mut self) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        self.file.write_all(&self.committed_len.to_le_bytes())?;
+        self.form.write_len(&mut self.file, self.committed_len)?;
         self.sync_file()?;
         self.synced_len = self.committed_len;
         self.file.seek(SeekFrom::End(0))?;
@@ -370,14 +489,19 @@ impl SessionWalWriter {
 }
 
 pub struct SessionWalReader {
+    root: DbRoot,
     session: SessionId,
     path: PathBuf,
 }
 
 impl SessionWalReader {
-    pub fn open(root: &Path, session: SessionId) -> io::Result<Self> {
-        let path = root.join("sessions").join(format!("{}.wal", session.0));
-        Ok(Self { session, path })
+    pub fn open(root: &(impl Root + ?Sized), session: SessionId) -> io::Result<Self> {
+        let path = wal_path(root, session);
+        Ok(Self {
+            root: DbRoot::of(root),
+            session,
+            path,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -421,13 +545,13 @@ impl SessionWalReader {
             return Ok(None);
         }
         let mut file = File::open(&self.path)?;
-        if file.metadata()?.len() < HEADER_LEN {
+        if file.metadata()?.len() < Form::start_in(&self.root) {
             // Created and never synced (see `open_at_path`): no frame of it
             // was ever reported durable.
             return Ok(None);
         }
-        let durable_len = read_header(&mut file, &self.path)?;
-        FrameCursor::new(file, durable_len).map(Some)
+        let (form, durable_len) = Form::read(&self.root, &mut file, &self.path)?;
+        FrameCursor::new(file, form, durable_len?).map(Some)
     }
 }
 
@@ -435,23 +559,41 @@ impl SessionWalReader {
 ///
 /// Recovery uses this to drop groups a durability window wrote after the
 /// last durability cut, before it reads any frame.
-pub fn cut_session_wal(root: &Path, session: SessionId, len: u64) -> io::Result<bool> {
-    let path = root.join("sessions").join(format!("{}.wal", session.0));
+pub fn cut_session_wal(
+    root: &(impl Root + ?Sized),
+    session: SessionId,
+    len: u64,
+) -> io::Result<bool> {
+    let path = wal_path(root, session);
     let Ok(meta) = path.metadata() else {
         return Ok(false);
     };
-    let len = len.max(HEADER_LEN);
+    let start = Form::start_in(root);
+    let len = len.max(start);
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)?;
-    let header = if meta.len() >= HEADER_LEN {
-        read_header(&mut file, &path).ok()
+    let header = if meta.len() >= start {
+        Form::read(root, &mut file, &path).ok()
     } else {
         None
     };
-    if meta.len() <= len && header.is_some_and(|header| header <= len) {
+    let committed = header.as_ref().and_then(|(_, len)| len.as_ref().ok());
+    if meta.len() <= len && committed.is_some_and(|committed| *committed <= len) {
         return Ok(false);
+    }
+    if root.vault().is_some() {
+        let Some((form, _)) = header else {
+            // Without its header a sealed log cannot be read, and one too
+            // short for a header holds nothing. The replay reports the first.
+            return Ok(false);
+        };
+        let kept = len.min(meta.len());
+        file.set_len(kept)?;
+        form.write_len(&mut file, kept)?;
+        file.sync_all()?;
+        return Ok(true);
     }
     file.set_len(len.min(meta.len().max(HEADER_LEN)))?;
     let kept = len.min(meta.len().max(HEADER_LEN));
@@ -462,8 +604,20 @@ pub fn cut_session_wal(root: &Path, session: SessionId, len: u64) -> io::Result<
     Ok(true)
 }
 
-pub fn list_session_wal_ids(root: &Path) -> io::Result<Vec<SessionId>> {
-    let dir = root.join("sessions");
+/// Whether the session has a log that is longer than an empty one.
+pub(crate) fn has_frames(root: &(impl Root + ?Sized), session: SessionId) -> bool {
+    let path = wal_path(root, session);
+    path.metadata()
+        .is_ok_and(|meta| meta.len() > Form::start_in(root))
+}
+
+pub(crate) fn wal_path(root: &(impl Root + ?Sized), session: SessionId) -> PathBuf {
+    let dir = root.path().join("sessions");
+    dir.join(format!("{}.wal", session.0))
+}
+
+pub fn list_session_wal_ids(root: &(impl Root + ?Sized)) -> io::Result<Vec<SessionId>> {
+    let dir = root.path().join("sessions");
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -482,21 +636,6 @@ pub fn list_session_wal_ids(root: &Path) -> io::Result<Vec<SessionId>> {
     Ok(ids)
 }
 
-fn read_header(file: &mut File, path: &Path) -> io::Result<u64> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("session wal magic mismatch at {}", path.display()),
-        ));
-    }
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)?;
-    Ok(u64::from_le_bytes(len_buf))
-}
-
 /// Frames read from a session WAL, up to the first torn one.
 #[derive(Debug, Default)]
 pub struct RecoveredFrames {
@@ -511,11 +650,10 @@ pub struct TornFrame {
     pub reason: String,
 }
 
-const FRAME_OVERHEAD: u64 = 8 + 32;
-
 /// Reads the committed part of a session log a frame at a time.
 struct FrameCursor {
     file: BufReader<File>,
+    form: Form,
     /// Where the committed part ends.
     end: u64,
     /// The file may be shorter than that.
@@ -524,14 +662,16 @@ struct FrameCursor {
 }
 
 impl FrameCursor {
-    fn new(mut file: File, end: u64) -> io::Result<Self> {
+    fn new(mut file: File, form: Form, end: u64) -> io::Result<Self> {
         let file_len = file.metadata()?.len();
-        file.seek(SeekFrom::Start(HEADER_LEN))?;
+        let pos = form.start();
+        file.seek(SeekFrom::Start(pos))?;
         Ok(Self {
             file: BufReader::new(file),
+            form,
             end,
             file_len,
-            pos: HEADER_LEN,
+            pos,
         })
     }
 
@@ -541,30 +681,53 @@ impl FrameCursor {
             return Ok(Ok(None));
         }
         let end = self.end.min(self.file_len);
-        if self.pos + FRAME_OVERHEAD > end {
+        let overhead = self.form.overhead();
+        if self.pos + overhead > end {
             return Ok(Err(self.torn("session wal frame is incomplete")));
         }
-        let mut len_buf = [0u8; 8];
-        self.file.read_exact(&mut len_buf)?;
-        let len = u64::from_le_bytes(len_buf);
+        // The payload's length: a sealed frame stores its piece's.
+        let len = if let Some(cipher) = &self.form.0 {
+            let mut head = [0u8; sealed::RECORD_HEAD];
+            self.file.read_exact(&mut head)?;
+            let piece = cipher.record_len(self.pos, &head);
+            match piece.and_then(|len| len.checked_sub(sealed::PIECE_EXTRA)) {
+                Some(len) => len as u64,
+                None => return Ok(Err(self.torn("session wal frame has no length"))),
+            }
+        } else {
+            let mut len = [0u8; 8];
+            self.file.read_exact(&mut len)?;
+            u64::from_le_bytes(len)
+        };
         // Bound the length by the bytes left before allocating for it: a
         // torn header can hold any value.
-        if len > end - self.pos - FRAME_OVERHEAD {
+        if len > end - self.pos - overhead {
             return Ok(Err(
                 self.torn("session wal frame runs past the committed length")
             ));
         }
-        let mut payload = vec![0u8; len as usize];
-        let mut checksum = [0u8; 32];
-        self.file.read_exact(&mut payload)?;
-        self.file.read_exact(&mut checksum)?;
-        if blake3::hash(&payload).as_bytes() != &checksum {
-            return Ok(Err(self.torn("session wal frame checksum mismatch")));
-        }
+        let payload = if let Some(cipher) = &self.form.0 {
+            let mut piece = vec![0u8; len as usize + sealed::PIECE_EXTRA];
+            self.file.read_exact(&mut piece)?;
+            // The piece is bound to where its record starts.
+            match cipher.open(self.pos, &piece) {
+                Some(payload) => payload,
+                None => return Ok(Err(self.torn("session wal frame does not decrypt"))),
+            }
+        } else {
+            let mut payload = vec![0u8; len as usize];
+            let mut checksum = [0u8; 32];
+            self.file.read_exact(&mut payload)?;
+            self.file.read_exact(&mut checksum)?;
+            if blake3::hash(&payload).as_bytes() != &checksum {
+                return Ok(Err(self.torn("session wal frame checksum mismatch")));
+            }
+            payload
+        };
         // A frame whose checksum holds but does not decode is not torn:
         // it is data this version cannot read.
         let frame = decode_payload(&payload)?;
-        self.pos += FRAME_OVERHEAD + len;
+        self.pos += overhead + len;
         Ok(Ok(Some(frame)))
     }
 
@@ -599,7 +762,7 @@ pub(crate) struct LogCheck {
 }
 
 impl LogCheck {
-    pub(crate) fn open(root: &Path, session: SessionId) -> io::Result<Self> {
+    pub(crate) fn open(root: &(impl Root + ?Sized), session: SessionId) -> io::Result<Self> {
         let reader = SessionWalReader::open(root, session)?;
         Ok(Self {
             cursor: reader.cursor()?,
@@ -783,7 +946,10 @@ mod tests {
     }
 
     /// Reads a log a few bytes at a time: how it ends, and in how many parts.
-    fn check_in_parts(root: &Path, session: SessionId) -> io::Result<(bool, usize)> {
+    fn check_in_parts(
+        root: &(impl Root + ?Sized),
+        session: SessionId,
+    ) -> io::Result<(bool, usize)> {
         let mut check = LogCheck::open(root, session)?;
         let mut parts = 1;
         loop {

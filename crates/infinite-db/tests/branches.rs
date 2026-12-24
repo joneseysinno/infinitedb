@@ -328,7 +328,12 @@ fn damage_before_a_whole_commit_is_refused_wherever_it_is() {
     commit_on(&db, branch, vec![step(2, 0, &[1])]);
     drop(db);
     let full = std::fs::read(&path).unwrap();
-    for at in 8..whole {
+    // The start of an encrypted log is a header that damage refuses too.
+    let start = match infinite_db::open::testing_encrypted() {
+        true => 48,
+        false => 8,
+    };
+    for at in start..whole {
         for bit in [0, 7] {
             let mut damaged = full.clone();
             damaged[at] ^= 1 << bit;
@@ -372,6 +377,9 @@ fn a_large_torn_commit_opens_quickly() {
 /// Overlays before 0.7.0 were bare claims, one after another.
 #[test]
 fn an_overlay_from_before_the_log_is_read_and_carried_over() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir);
     commit(&db, vec![step(1, 0, &[])]);

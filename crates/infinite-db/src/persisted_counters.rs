@@ -3,8 +3,8 @@
 //! The 0.4 file was bincode. Format V6 has no 0.4 databases to open (D-ID5),
 //! so this is a fixed little-endian layout.
 
+use crate::sealed::Root;
 use std::io;
-use std::path::Path;
 
 pub const COUNTERS_MAGIC: &[u8; 8] = b"IDB_CTR1";
 const COUNTERS_LEN: usize = 8 + 8 * 4 + 4;
@@ -30,11 +30,11 @@ impl PersistedCounters {
     }
 }
 
-pub fn counters_path(root: &Path) -> std::path::PathBuf {
-    root.join("counters.bin")
+pub fn counters_path(root: &(impl Root + ?Sized)) -> std::path::PathBuf {
+    root.path().join("counters.bin")
 }
 
-pub fn load_counters(root: &Path) -> io::Result<PersistedCounters> {
+pub fn load_counters(root: &(impl Root + ?Sized)) -> io::Result<PersistedCounters> {
     let path = counters_path(root);
     if !path.exists() {
         return Ok(PersistedCounters::fresh());
@@ -43,7 +43,7 @@ pub fn load_counters(root: &Path) -> io::Result<PersistedCounters> {
     decode_counters(&bytes)
 }
 
-pub fn save_counters(root: &Path, counters: &PersistedCounters) -> io::Result<()> {
+pub fn save_counters(root: &(impl Root + ?Sized), counters: &PersistedCounters) -> io::Result<()> {
     crate::format::write_state(root, &counters_path(root), &encode_counters(counters))
 }
 

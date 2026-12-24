@@ -19,6 +19,7 @@
 //! An index only makes a read faster, never different: `find_by_tag` on a
 //! tag no recipe names scans the live rows instead and returns the same ids.
 
+use crate::sealed::{self, Root};
 use std::collections::BTreeSet;
 
 use crate::claim::Claim;
@@ -388,14 +389,14 @@ pub(crate) fn latest_recipes(claims: &[Claim], names: SystemKindNames) -> Vec<In
 /// Where the last open's tag selection is cached, so the next open loads
 /// shards under it and builds the tag index once. Only a cache: open
 /// recomputes the plan from the ledger and corrects it.
-pub(crate) fn plan_cache_path(root: &std::path::Path) -> std::path::PathBuf {
-    root.join("meta").join("index_plan.bin")
+pub(crate) fn plan_cache_path(root: &(impl Root + ?Sized)) -> std::path::PathBuf {
+    root.path().join("meta").join("index_plan.bin")
 }
 
 /// The cached tag and scope selection, or everything if there is none or
 /// it is unreadable.
-pub(crate) fn read_cached_filters(root: &std::path::Path) -> crate::shard_view::IndexFilters {
-    std::fs::read(plan_cache_path(root))
+pub(crate) fn read_cached_filters(root: &(impl Root + ?Sized)) -> crate::shard_view::IndexFilters {
+    sealed::read_whole(root, &plan_cache_path(root))
         .ok()
         .and_then(|bytes| IndexRecipe::decode(&bytes).ok())
         .map_or_else(crate::shard_view::IndexFilters::all, |recipe| {
@@ -407,7 +408,7 @@ pub(crate) fn read_cached_filters(root: &std::path::Path) -> crate::shard_view::
 }
 
 pub(crate) fn write_cached_filters(
-    root: &std::path::Path,
+    root: &(impl Root + ?Sized),
     filters: &crate::shard_view::IndexFilters,
 ) -> std::io::Result<()> {
     if *filters == crate::shard_view::IndexFilters::all() {
@@ -422,7 +423,7 @@ pub(crate) fn write_cached_filters(
         scopes: filters.scopes.clone(),
         ..IndexRecipe::everything()
     };
-    crate::fsio::write_atomic(&plan_cache_path(root), &recipe.encode())
+    sealed::write_whole(root, &plan_cache_path(root), &recipe.encode())
 }
 
 impl IndexPlan {

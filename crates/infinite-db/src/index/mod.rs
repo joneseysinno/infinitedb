@@ -37,9 +37,9 @@ pub mod judgment;
 pub(crate) mod runs;
 pub(crate) mod shared_vec;
 
+use crate::sealed::{self, Root};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -484,7 +484,7 @@ pub(crate) type Spills = (Option<Arc<runs::Spill>>, Option<Arc<runs::KeySpill>>)
 /// half for the tag index and scope sets across `shards` (D-050-60).
 /// `None` keeps everything in memory.
 pub(crate) fn spill_for(
-    root: &std::path::Path,
+    root: &(impl Root + ?Sized),
     bytes: Option<u64>,
     partitions: usize,
     shards: usize,
@@ -492,7 +492,7 @@ pub(crate) fn spill_for(
     let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS) as u64;
     let Some(bytes) = bytes else {
         // Clear runs a spilling open left behind.
-        let left = root.join(runs::RUNS_DIR);
+        let left = root.path().join(runs::RUNS_DIR);
         if left.exists() {
             let _ = std::fs::remove_dir_all(left);
         }
@@ -717,7 +717,7 @@ impl Indexes {
         self.inner.wait_all(deadline)
     }
 
-    pub(crate) fn persist_floor(&self, root: &Path) -> io::Result<()> {
+    pub(crate) fn persist_floor(&self, root: &(impl Root + ?Sized)) -> io::Result<()> {
         write_floor(root, &self.inner.global.newest().feed.floor_vector())
     }
 
@@ -1502,7 +1502,7 @@ impl Database {
     }
 
     pub fn drop_indexes(&self) -> Result<(), crate::engine_error::EngineError> {
-        let dir = self.root.join("indexes");
+        let dir = self.root.path().join("indexes");
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
@@ -1588,17 +1588,18 @@ impl Source for LedgerFeed {
     }
 }
 
-pub(crate) fn read_floor(root: &Path) -> VersionVector {
-    let path = root.join("indexes").join("layout.bin");
-    let Ok(bytes) = std::fs::read(path) else {
+pub(crate) fn read_floor(root: &(impl Root + ?Sized)) -> VersionVector {
+    let path = root.path().join("indexes").join("layout.bin");
+    let Ok(bytes) = sealed::read_whole(root, &path) else {
         return VersionVector::default();
     };
     decode_floor(&bytes)
 }
 
-fn write_floor(root: &Path, floor: &VersionVector) -> io::Result<()> {
-    crate::fsio::write_atomic(
-        &root.join("indexes").join("layout.bin"),
+fn write_floor(root: &(impl Root + ?Sized), floor: &VersionVector) -> io::Result<()> {
+    sealed::write_whole(
+        root,
+        &root.path().join("indexes").join("layout.bin"),
         &encode_floor(floor),
     )
 }

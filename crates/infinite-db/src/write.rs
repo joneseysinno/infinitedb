@@ -5,8 +5,9 @@
 //! and to no other shard. Nothing on this path takes a lock shared with writers
 //! of unrelated ids.
 
+use crate::sealed::{DbRoot, Root};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -44,7 +45,7 @@ use crate::watermark::RevisionRange;
 use crate::write_queue::ShardQueue;
 
 pub struct Database {
-    pub(crate) root: PathBuf,
+    pub(crate) root: DbRoot,
     catalog: ScopeCatalog,
     pub(crate) watermarks: Arc<SessionWatermarks>,
     store: Arc<SessionWalStore>,
@@ -512,7 +513,7 @@ impl Database {
             writer.add_block(block, &mut seen, |id| next.route(id) != low_at)?;
         }
         writer.finish_chunks()?;
-        crate::fsio::sync_dir(&self.root.join("shards"))?;
+        crate::fsio::sync_dir(&self.root.path().join("shards"))?;
         // The children load the copied blocks now, still outside the pause.
         let mut children = Vec::with_capacity(2);
         for child in [low, high] {
@@ -1218,7 +1219,16 @@ impl Database {
     /// logs still hold. The rest is gone: restore the file from a backup
     /// instead if there is one.
     pub fn repair_commit_log(path: impl AsRef<Path>) -> Result<usize, EngineError> {
-        Ok(crate::commit_log::repair(path.as_ref())?)
+        Self::repair_commit_log_with(path, None)
+    }
+
+    /// [`Self::repair_commit_log`] of a database that may be encrypted.
+    pub fn repair_commit_log_with(
+        path: impl AsRef<Path>,
+        encryption: Option<&crate::encryption::Encryption>,
+    ) -> Result<usize, EngineError> {
+        let root = crate::encryption::unlock_root(path.as_ref(), encryption)?;
+        Ok(crate::commit_log::repair(&root)?)
     }
 
     /// Make the closed database at `path` openable again when a shard's tail
@@ -1229,7 +1239,18 @@ impl Database {
     pub fn repair_shard_logs(
         path: impl AsRef<Path>,
     ) -> Result<Vec<crate::shard_log::ShardRepair>, EngineError> {
-        Ok(crate::shard_log::repair(path.as_ref())?)
+        Self::repair_shard_logs_with(path, None)
+    }
+
+    /// [`Self::repair_shard_logs`] of a database that may be encrypted. If
+    /// the first 48 bytes of a log are damaged, none of its records can be
+    /// decrypted any more.
+    pub fn repair_shard_logs_with(
+        path: impl AsRef<Path>,
+        encryption: Option<&crate::encryption::Encryption>,
+    ) -> Result<Vec<crate::shard_log::ShardRepair>, EngineError> {
+        let root = crate::encryption::unlock_root(path.as_ref(), encryption)?;
+        Ok(crate::shard_log::repair(&root)?)
     }
 
     /// Fsync shards and `commits.bin`, persist retirement markers, then
@@ -2339,20 +2360,20 @@ impl Database {
 
 /// Writes a split's two children as sealed blocks, newest claims first.
 struct SplitWriter {
-    root: std::path::PathBuf,
+    root: DbRoot,
     ids: [u16; 2],
     next_local: [u64; 2],
     pending: [Vec<Claim>; 2],
 }
 
 impl SplitWriter {
-    fn new(root: &Path, low: u16, high: u16) -> std::io::Result<Self> {
+    fn new(root: &(impl Root + ?Sized), low: u16, high: u16) -> std::io::Result<Self> {
         for child in [low, high] {
             // Left over from a split that crashed before its commit.
             crate::reshard::clear_shard_files(root, child)?;
         }
         Ok(Self {
-            root: root.to_path_buf(),
+            root: DbRoot::of(root),
             ids: [low, high],
             next_local: [1, 1],
             pending: [Vec::new(), Vec::new()],
@@ -2709,9 +2730,9 @@ impl SpaceReport {
     }
 }
 
-fn directory_bytes(root: &Path) -> std::io::Result<u64> {
+fn directory_bytes(root: &(impl Root + ?Sized)) -> std::io::Result<u64> {
     let mut total = 0u64;
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![root.path().to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -2816,7 +2837,7 @@ fn plan_from(
 
 /// Settles plan changes off the commit path (D-050-57).
 struct PlanWorker {
-    root: PathBuf,
+    root: DbRoot,
     commit_gate: Arc<RwLock<()>>,
     layout: Arc<arc_swap::ArcSwap<Layout>>,
     indexes: crate::index::IndexHandle,

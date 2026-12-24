@@ -1,12 +1,13 @@
 //! Snapshot files under `snapshots/{id}.cut`.
 
+use crate::sealed::Root;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::snapshot::{Snapshot, decode_snapshot, encode_snapshot};
 
-pub fn save_snapshot(root: &Path, snapshot: &Snapshot) -> io::Result<()> {
+pub fn save_snapshot(root: &(impl Root + ?Sized), snapshot: &Snapshot) -> io::Result<()> {
     crate::format::write_state(
         root,
         &path_for(root, snapshot.id),
@@ -14,7 +15,7 @@ pub fn save_snapshot(root: &Path, snapshot: &Snapshot) -> io::Result<()> {
     )
 }
 
-pub fn load_snapshot(root: &Path, id: u64) -> io::Result<Snapshot> {
+pub fn load_snapshot(root: &(impl Root + ?Sized), id: u64) -> io::Result<Snapshot> {
     let bytes = crate::format::read_state(root, &path_for(root, id))?;
     decode_snapshot(&bytes).ok_or_else(|| {
         io::Error::new(
@@ -24,8 +25,8 @@ pub fn load_snapshot(root: &Path, id: u64) -> io::Result<Snapshot> {
     })
 }
 
-fn snapshot_ids(root: &Path) -> io::Result<Vec<u64>> {
-    let dir = root.join("snapshots");
+fn snapshot_ids(root: &(impl Root + ?Sized)) -> io::Result<Vec<u64>> {
+    let dir = root.path().join("snapshots");
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -40,16 +41,16 @@ fn snapshot_ids(root: &Path) -> io::Result<Vec<u64>> {
     Ok(ids)
 }
 
-pub(crate) fn snapshot_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn snapshot_paths(root: &(impl Root + ?Sized)) -> io::Result<Vec<PathBuf>> {
     let ids = snapshot_ids(root)?;
     Ok(ids.into_iter().map(|id| path_for(root, id)).collect())
 }
 
-pub fn next_snapshot_id(root: &Path) -> io::Result<u64> {
+pub fn next_snapshot_id(root: &(impl Root + ?Sized)) -> io::Result<u64> {
     let max = snapshot_ids(root)?.into_iter().max().unwrap_or(0);
     Ok(max.saturating_add(1).max(1))
 }
 
-fn path_for(root: &Path, id: u64) -> PathBuf {
-    root.join("snapshots").join(format!("{id}.cut"))
+fn path_for(root: &(impl Root + ?Sized), id: u64) -> PathBuf {
+    root.path().join("snapshots").join(format!("{id}.cut"))
 }

@@ -135,7 +135,10 @@ fn repair_keeps_what_is_readable_and_says_what_is_not() {
     let db = Database::open_with(dir.path(), options()).unwrap();
     write(&db, 0..COUNT);
     drop(db);
-    assert_eq!(Database::repair_shard_logs(dir.path()).unwrap(), []);
+    assert_eq!(
+        Database::repair_shard_logs_with(dir.path(), options().encryption.as_ref()).unwrap(),
+        []
+    );
     let mut bytes = std::fs::read(tail(dir.path())).unwrap();
     let middle = bytes.len() / 2;
     bytes[middle] ^= 1;
@@ -148,7 +151,8 @@ fn repair_keeps_what_is_readable_and_says_what_is_not() {
         "{refused}"
     );
 
-    let repairs = Database::repair_shard_logs(dir.path()).unwrap();
+    let repairs =
+        Database::repair_shard_logs_with(dir.path(), options().encryption.as_ref()).unwrap();
     assert_eq!(repairs.len(), 1);
     assert_eq!((repairs[0].shard, repairs[0].kept), (0, COUNT as usize - 1));
     assert!(repairs[0].lost[0].contains(&(middle as u64)));
@@ -163,6 +167,9 @@ fn repair_keeps_what_is_readable_and_says_what_is_not() {
 
 #[test]
 fn an_existing_ledger_gets_checksums_when_asked() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open_with(dir.path(), plain()).unwrap();
     write(&db, 0..20);
@@ -209,6 +216,9 @@ fn an_existing_ledger_gets_checksums_when_asked() {
 
 #[test]
 fn log_checksums_moves_an_existing_ledger_to_format_10() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open_with(dir.path(), plain()).unwrap();
     write(&db, 0..COUNT);

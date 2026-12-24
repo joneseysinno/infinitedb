@@ -11,9 +11,10 @@
 //! longer applies (audit C2). A version 1 record has no block numbers and
 //! keeps the old rule.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use crate::sealed::{self, Root};
+use std::fs::{self};
+use std::io::{self};
+use std::path::PathBuf;
 
 const MAGIC_V1: &[u8; 8] = b"IDB_CKPT";
 const MAGIC_V2: &[u8; 8] = b"IDB_CKP2";
@@ -57,12 +58,12 @@ impl CheckpointRecord {
     }
 }
 
-fn path(root: &Path) -> PathBuf {
-    root.join("meta").join("checkpoint.bin")
+fn path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("checkpoint.bin")
 }
 
-fn tmp_path(root: &Path) -> PathBuf {
-    root.join("meta").join("checkpoint.bin.tmp")
+fn tmp_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("checkpoint.bin.tmp")
 }
 
 fn encode(record: &CheckpointRecord) -> Vec<u8> {
@@ -152,54 +153,35 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> io::Result<&'a [u8]> 
     Ok(slice)
 }
 
-fn fsync_meta_dir(root: &Path) -> io::Result<()> {
-    crate::fsio::sync_dir(&root.join("meta"))
-}
-
 /// Write `checkpoint.bin` atomically: tmp, fsync, rename.
-pub fn write(root: &Path, record: &CheckpointRecord) -> io::Result<()> {
-    let dir = root.join("meta");
-    crate::fsio::create_dir_all(&dir)?;
-    let tmp = tmp_path(root);
-    let bytes = encode(record);
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path(root))?;
-    fsync_meta_dir(root)?;
-    Ok(())
+pub fn write(root: &(impl Root + ?Sized), record: &CheckpointRecord) -> io::Result<()> {
+    sealed::write_whole(root, &path(root), &encode(record))
 }
 
-pub fn load(root: &Path) -> io::Result<Option<CheckpointRecord>> {
+pub fn load(root: &(impl Root + ?Sized)) -> io::Result<Option<CheckpointRecord>> {
     let path = path(root);
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(path)?;
+    let bytes = sealed::read_whole(root, &path)?;
     Ok(Some(decode(&bytes)?))
 }
 
 /// Drop an interrupted rewrite. The previous `checkpoint.bin` is intact.
-pub fn discard_tmp(root: &Path) {
+pub fn discard_tmp(root: &(impl Root + ?Sized)) {
     let tmp = tmp_path(root);
     if tmp.exists() {
         let _ = fs::remove_file(tmp);
     }
 }
 
-pub fn current_commits_len(root: &Path) -> u64 {
-    fs::metadata(root.join("meta").join("commits.bin"))
+pub fn current_commits_len(root: &(impl Root + ?Sized)) -> u64 {
+    fs::metadata(root.path().join("meta").join("commits.bin"))
         .map(|meta| meta.len())
         .unwrap_or(0)
 }
 
-pub fn current_shard_len(root: &Path, index: usize) -> u64 {
+pub fn current_shard_len(root: &(impl Root + ?Sized), index: usize) -> u64 {
     fs::metadata(crate::shard_log::shard_path(root, index))
         .map(|meta| meta.len())
         .unwrap_or(0)

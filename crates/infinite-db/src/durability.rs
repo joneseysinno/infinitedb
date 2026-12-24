@@ -18,9 +18,10 @@
 //! real-time order. Sealed blocks wait for a flush first, and shard tails
 //! past the last checkpoint are rebuilt from the cut logs.
 
+use crate::sealed::{self, DbRoot, Root};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -81,20 +82,20 @@ impl DurabilityCut {
     }
 }
 
-pub fn cut_path(root: &Path) -> PathBuf {
-    root.join("meta").join("durability_cut.bin")
+pub fn cut_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("durability_cut.bin")
 }
 
 /// The cut the last open left, if it ran with a window.
-pub fn read_cut(root: &Path) -> io::Result<Option<DurabilityCut>> {
-    match std::fs::read(cut_path(root)) {
+pub fn read_cut(root: &(impl Root + ?Sized)) -> io::Result<Option<DurabilityCut>> {
+    match sealed::read_whole(root, &cut_path(root)) {
         Ok(bytes) => DurabilityCut::decode(&bytes).map(Some),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-pub fn remove_cut(root: &Path) -> io::Result<()> {
+pub fn remove_cut(root: &(impl Root + ?Sized)) -> io::Result<()> {
     crate::fsio::remove_file(&cut_path(root)).map(|_| ())
 }
 
@@ -106,7 +107,7 @@ struct Timer {
 }
 
 pub struct DurabilityWindow {
-    root: PathBuf,
+    root: DbRoot,
     window: Duration,
     store: Arc<SessionWalStore>,
     watermarks: Arc<SessionWatermarks>,
@@ -125,13 +126,13 @@ pub struct DurabilityWindow {
 
 impl DurabilityWindow {
     pub fn start(
-        root: &Path,
+        root: &(impl Root + ?Sized),
         window: Duration,
         store: Arc<SessionWalStore>,
         watermarks: Arc<SessionWatermarks>,
     ) -> io::Result<Arc<Self>> {
         let this = Arc::new(Self {
-            root: root.to_path_buf(),
+            root: DbRoot::of(root),
             window,
             store,
             watermarks,
@@ -207,7 +208,7 @@ impl DurabilityWindow {
             *unwrap_lock(&self.last_error) = Some(err.to_string());
             return Err(err);
         }
-        crate::fsio::write_atomic(&cut_path(&self.root), &cut.encode())
+        sealed::write_whole(&self.root, &cut_path(&self.root), &cut.encode())
     }
 
     /// The last flush failure, if any (reported by `checkpoint_health`).
@@ -279,7 +280,11 @@ fn flusher(window: std::sync::Weak<DurabilityWindow>) {
 }
 
 /// Recovery's half (D-050-52): cut every session log to `cut` before replay.
-pub fn apply_cut(root: &Path, cut: &DurabilityCut, sessions: &[SessionId]) -> io::Result<()> {
+pub fn apply_cut(
+    root: &(impl Root + ?Sized),
+    cut: &DurabilityCut,
+    sessions: &[SessionId],
+) -> io::Result<()> {
     for session in sessions {
         let len = match cut.lens.get(&session.0) {
             Some(len) => *len,

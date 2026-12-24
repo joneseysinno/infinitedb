@@ -12,8 +12,9 @@
 //! A leaf also carries a `shard` id: the name of its files under `shards/`.
 //! Ids are never reused, so a file name never changes meaning.
 
+use crate::sealed::{self, Root};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::ids::NodeId;
 
@@ -267,23 +268,23 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-pub fn path(root: &Path) -> PathBuf {
-    root.join("meta").join(FILE_NAME)
+pub fn path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join(FILE_NAME)
 }
 
 /// The stored router, if the database has one.
-pub fn read(root: &Path) -> io::Result<Option<Router>> {
+pub fn read(root: &(impl Root + ?Sized)) -> io::Result<Option<Router>> {
     let path = path(root);
     if !path.exists() {
         return Ok(None);
     }
-    Router::decode(&std::fs::read(path)?).map(Some)
+    Router::decode(&sealed::read_whole(root, &path)?).map(Some)
 }
 
 /// Replace `routing.bin` atomically. The rename is the commit point of a
 /// split.
-pub fn write(root: &Path, router: &Router) -> io::Result<()> {
-    crate::fsio::write_atomic(&path(root), &router.encode())
+pub fn write(root: &(impl Root + ?Sized), router: &Router) -> io::Result<()> {
+    sealed::write_whole(root, &path(root), &router.encode())
 }
 
 #[cfg(test)]

@@ -4,8 +4,8 @@
 //! its sealed blocks. Writers only send on this shard's channel. Readers load
 //! the published view and do not take the queue.
 
+use crate::sealed::Root;
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use crate::ids::NodeId;
 use crate::lock_audit::{LockSite, note_lock, unwrap_lock};
 use crate::seal_pool::SealPool;
 use crate::shard::{Sealer, ShardState};
-use crate::shard_log::{LogFormat, ShardLog, shard_path};
+use crate::shard_log::ShardLog;
 use crate::shard_view::{ShardViewHandle, claims_for};
 
 /// `NodeId` bytes mixed into a shard slot. Stable for a given `n`.
@@ -249,7 +249,7 @@ pub struct ShardQueue {
 impl ShardQueue {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
-        root: &Path,
+        root: &(impl Root + ?Sized),
         index: usize,
         preloaded: Vec<Claim>,
         capacity: usize,
@@ -274,7 +274,7 @@ impl ShardQueue {
     /// [`Self::spawn`], with a durability window that seals wait on.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with(
-        root: &Path,
+        root: &(impl Root + ?Sized),
         index: usize,
         preloaded: Vec<Claim>,
         capacity: usize,
@@ -305,7 +305,7 @@ impl ShardQueue {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_in(
         pool: &Arc<IoPool>,
-        root: &Path,
+        root: &(impl Root + ?Sized),
         index: usize,
         blocks: crate::block_codec::ShardBlocks,
         preloaded: Vec<Claim>,
@@ -317,8 +317,7 @@ impl ShardQueue {
         window: Option<Arc<crate::durability::DurabilityWindow>>,
         filters: crate::shard_view::ViewFilters,
     ) -> io::Result<Arc<Self>> {
-        let path = shard_path(root, index);
-        let log = ShardLog::open(&path, LogFormat::of_database(root)?)?;
+        let log = ShardLog::open(root, index)?;
         let view = Arc::new(ShardViewHandle::with_filters(filters));
         let mut state = ShardState::open(
             root,
@@ -868,9 +867,7 @@ mod tests {
             assert!(live.contains(&100), "{live:?}");
         }
         // Reopen the shard from disk alone.
-        let tail = crate::shard_log::load(&shard_path(dir.path(), 0), 0, None)
-            .unwrap()
-            .claims;
+        let tail = crate::shard_log::load(dir.path(), 0, None).unwrap().claims;
         let queue = ShardQueue::spawn(
             dir.path(),
             0,

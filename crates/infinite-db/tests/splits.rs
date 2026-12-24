@@ -50,6 +50,9 @@ fn assert_all_present(db: &Database, n: u128, revisions: usize) {
 
 #[test]
 fn an_unsplit_database_converts_without_moving_a_claim() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open_with(dir.path(), base(8)).unwrap();
@@ -70,6 +73,9 @@ fn an_unsplit_database_converts_without_moving_a_claim() {
 
 #[test]
 fn a_split_keeps_every_claim_and_its_history() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open_with(dir.path(), base(8)).unwrap();

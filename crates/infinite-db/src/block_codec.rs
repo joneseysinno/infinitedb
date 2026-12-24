@@ -1,5 +1,6 @@
 //! Block file: magic, identity, the sorted id filter, then the claims.
 
+use crate::sealed::{self, FileCipher, FileKind, Root};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,12 @@ const MAGIC: &[u8; 8] = b"IDB_BLK6";
 const MAGIC_COMPRESSED: &[u8; 8] = b"IDB_BLK7";
 const SUM_MAGIC: &[u8; 8] = b"IDB_BSUM";
 const TRAILER_LEN: usize = 8 + 32;
+/// Block format 8 (D-050-91), in an encrypted database: a sealed file's
+/// header, then a sealed record that starts with this and holds what comes
+/// before the pages of format 7 with the table of the pages, then each
+/// compressed page as a sealed piece. The pieces carry their own checks, so
+/// there is no trailer.
+const MAGIC_SEALED: &[u8; 8] = b"IDB_BLK8";
 
 /// Write `block` durably at `path`, plain, and return its page layout.
 pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<Layout> {
@@ -27,17 +34,72 @@ pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<Layout> {
 
 /// Write `block` into the database at `root`: compressed when the
 /// database is format 9, so a build that cannot read compressed blocks
-/// never opens it (D-050-63).
-pub fn write_block_in(root: &Path, block: &SealedBlock) -> io::Result<Layout> {
+/// never opens it (D-050-63), and sealed when it is encrypted.
+pub fn write_block_in(root: &(impl Root + ?Sized), block: &SealedBlock) -> io::Result<Layout> {
+    let path = block_path(root, block.id());
+    if let Some((header, cipher)) = sealed::start(root, &path, FileKind::Block)? {
+        let (bytes, pages) = seal_block(block.id(), &block.decoded(), &header, &cipher)?;
+        write_file(&path, &bytes)?;
+        return Ok(Layout::sealed(&block.decoded(), &pages, cipher));
+    }
     let compress = crate::format::read_format(root)?
         .is_some_and(|found| found >= crate::format::FORMAT_VERSION_V9);
-    write_decoded(
-        &block_path(root, block.id()),
-        block.id(),
-        &block.decoded(),
-        compress,
-    )
+    write_decoded(&path, block.id(), &block.decoded(), compress)
 }
+
+/// `block` as a sealed file that starts with `header`, and its pages.
+fn seal_block(
+    id: BlockId,
+    block: &DecodedBlock,
+    header: &[u8],
+    cipher: &FileCipher,
+) -> io::Result<(Vec<u8>, Vec<CompressedPage>)> {
+    let mut plain = Vec::new();
+    let spans = records(block, &mut plain)?;
+    let runs = crate::block::page_runs(block, &spans);
+    let ids = sorted_ids(block.claims());
+    let mut front = MAGIC_SEALED.to_vec();
+    front.extend_from_slice(&id.shard.to_le_bytes());
+    front.extend_from_slice(&id.local.to_le_bytes());
+    front.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for id in &ids {
+        front.extend_from_slice(&id.raw().to_le_bytes());
+    }
+    front.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    front.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+    // A page's place depends on the length of the front, which is known: it
+    // has one entry of a fixed width for each page.
+    let first = header.len() + sealed::RECORD_EXTRA + front.len() + runs.len() * PAGE_ENTRY;
+    let mut body = Vec::new();
+    let mut pages = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let raw = &plain[run.bytes.clone()];
+        let packed = lz4_flex::block::compress(raw);
+        let offset = (first + body.len()) as u64;
+        let before = body.len();
+        cipher.seal(offset, &packed, &mut body)?;
+        let page = CompressedPage {
+            start: run.claims.start as u32,
+            count: run.claims.len() as u32,
+            offset,
+            len: (body.len() - before) as u32,
+            raw_len: raw.len() as u32,
+        };
+        front.extend_from_slice(&page.count.to_le_bytes());
+        front.extend_from_slice(&page.raw_len.to_le_bytes());
+        front.extend_from_slice(&page.len.to_le_bytes());
+        pages.push(page);
+    }
+    let mut out = Vec::with_capacity(first + body.len());
+    out.extend_from_slice(header);
+    cipher.seal_record(header.len() as u64, &front, &mut out)?;
+    debug_assert_eq!(out.len(), first);
+    out.extend_from_slice(&body);
+    Ok((out, pages))
+}
+
+/// Bytes of one page in the table: claims, bytes decompressed, bytes stored.
+const PAGE_ENTRY: usize = 12;
 
 fn write_decoded(
     path: &Path,
@@ -45,9 +107,6 @@ fn write_decoded(
     block: &DecodedBlock,
     compress: bool,
 ) -> io::Result<Layout> {
-    if let Some(parent) = path.parent() {
-        crate::fsio::create_dir_all(parent)?;
-    }
     let ids = sorted_ids(block.claims());
     let mut bytes = Vec::new();
     bytes.extend_from_slice(if compress { MAGIC_COMPRESSED } else { MAGIC });
@@ -92,16 +151,24 @@ fn write_decoded(
     let sum = blake3::hash(&bytes);
     bytes.extend_from_slice(SUM_MAGIC);
     bytes.extend_from_slice(sum.as_bytes());
+    write_file(path, &bytes)?;
+    Ok(layout)
+}
+
+/// Write a block file durably, whole or not at all.
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        crate::fsio::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("tmp");
     let mut file = File::create(&tmp)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(tmp, path)?;
     // The caller truncates the tail next. Without this, a power loss can keep
     // the truncate and lose the rename, and the claims are in neither place.
-    crate::fsio::sync_parent(path)?;
-    Ok(layout)
+    crate::fsio::sync_parent(path)
 }
 
 /// Append each claim's length-prefixed record to `out`; return where each
@@ -123,12 +190,25 @@ fn records(block: &DecodedBlock, out: &mut Vec<u8>) -> io::Result<Spans> {
 /// Read one page of a block file back and check it against the sum taken
 /// when the block was written or opened (D-050-51).
 pub fn read_page(path: &Path, page: &PageRef) -> io::Result<Vec<crate::claim::Claim>> {
+    read_page_with(path, page, None)
+}
+
+/// [`read_page`] of a block that `cipher` opens, if it is a sealed one.
+pub(crate) fn read_page_with(
+    path: &Path,
+    page: &PageRef,
+    cipher: Option<&FileCipher>,
+) -> io::Result<Vec<crate::claim::Claim>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(page.offset))?;
     let mut bytes = vec![0u8; page.len as usize];
     file.read_exact(&mut bytes)?;
-    if blake3::hash(&bytes).as_bytes()[..16] != page.sum {
+    if let Some(cipher) = cipher {
+        bytes = cipher
+            .open(page.offset, &bytes)
+            .ok_or_else(|| corrupt("block page does not decrypt"))?;
+    } else if blake3::hash(&bytes).as_bytes()[..16] != page.sum {
         return Err(corrupt("block page checksum mismatch"));
     }
     let bytes = if page.raw_len == 0 {
@@ -231,7 +311,8 @@ fn sorted_ids(claims: &[crate::claim::Claim]) -> Vec<NodeId> {
     ids
 }
 
-/// Read and check a block file. The block is pinned in memory.
+/// Read and check a block file of a database that is not encrypted. The
+/// block is pinned in memory.
 pub fn read_block(path: &Path) -> io::Result<SealedBlock> {
     Ok(read_block_with_layout(path)?.0)
 }
@@ -239,10 +320,28 @@ pub fn read_block(path: &Path) -> io::Result<SealedBlock> {
 /// [`read_block`], with the file's page layout.
 pub fn read_block_with_layout(path: &Path) -> io::Result<(SealedBlock, Layout)> {
     let bytes = fs::read(path)?;
-    let (id, decoded, paging) = decode_block(&bytes)?;
+    if sealed::is_sealed(&bytes) {
+        return Err(sealed::locked(path));
+    }
+    with_layout(&bytes)
+}
+
+/// [`read_block_with_layout`] of a file of the database at `root`.
+fn read_block_in(root: &(impl Root + ?Sized), path: &Path) -> io::Result<(SealedBlock, Layout)> {
+    let bytes = fs::read(path)?;
+    let Some(cipher) = sealed::cipher(root, path, FileKind::Block, &bytes)? else {
+        return with_layout(&bytes);
+    };
+    let (id, decoded, pages) = open_block(&bytes, &cipher)?;
+    let layout = Layout::sealed(&decoded, &pages, cipher);
+    Ok((SealedBlock::from_decoded(id, Arc::new(decoded)), layout))
+}
+
+fn with_layout(bytes: &[u8]) -> io::Result<(SealedBlock, Layout)> {
+    let (id, decoded, paging) = decode_block(bytes)?;
     let layout = match &paging {
-        Paging::Plain(spans) => Layout::build(&decoded, spans, &bytes),
-        Paging::Compressed(pages) => Layout::from_pages(&decoded, pages, &bytes),
+        Paging::Plain(spans) => Layout::build(&decoded, spans, bytes),
+        Paging::Compressed(pages) => Layout::from_pages(&decoded, pages, bytes),
     };
     Ok((
         SealedBlock::from_decoded(id, std::sync::Arc::new(decoded)),
@@ -252,7 +351,26 @@ pub fn read_block_with_layout(path: &Path) -> io::Result<(SealedBlock, Layout)> 
 
 /// Read a block file back after eviction. It must still be block `expect`.
 pub fn read_decoded(path: &Path, expect: BlockId) -> io::Result<DecodedBlock> {
-    let (id, decoded, _) = decode_block(&fs::read(path)?)?;
+    read_stored(path, expect, &Layout::default())
+}
+
+/// [`read_decoded`] of a file laid out as `layout`.
+pub(crate) fn read_stored(
+    path: &Path,
+    expect: BlockId,
+    layout: &Layout,
+) -> io::Result<DecodedBlock> {
+    let bytes = fs::read(path)?;
+    let (id, decoded) = match &layout.cipher {
+        Some(cipher) => {
+            let (id, decoded, _) = open_block(&bytes, cipher)?;
+            (id, decoded)
+        }
+        None => {
+            let (id, decoded, _) = decode_block(&bytes)?;
+            (id, decoded)
+        }
+    };
     if id != expect {
         return Err(corrupt("block file names a different block"));
     }
@@ -268,6 +386,79 @@ enum Paging {
     Plain(Spans),
     /// A compressed block: its pages.
     Compressed(Vec<CompressedPage>),
+}
+
+/// The claims of one page's records.
+fn page_claims(raw: &[u8], count: u32, claims: &mut Vec<Claim>) -> io::Result<()> {
+    let mut inner = Cursor { bytes: raw, at: 0 };
+    for _ in 0..count {
+        let n = inner.u32()? as usize;
+        let encoded = inner.take(n)?;
+        claims.push(decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?);
+    }
+    if inner.left() != 0 || count == 0 {
+        return Err(corrupt("compressed page does not hold its claims"));
+    }
+    Ok(())
+}
+
+/// The block in the sealed file `bytes`, and its pages.
+fn open_block(
+    bytes: &[u8],
+    cipher: &FileCipher,
+) -> io::Result<(BlockId, DecodedBlock, Vec<CompressedPage>)> {
+    let rest = bytes
+        .get(sealed::HEADER..)
+        .ok_or_else(|| corrupt("block truncated"))?;
+    let (front, len) = cipher
+        .open_record(sealed::HEADER as u64, rest)
+        .map_err(|why| corrupt(&format!("the front of the block {why}")))?;
+    let mut cursor = Cursor {
+        bytes: &front,
+        at: 0,
+    };
+    if cursor.take(8)? != MAGIC_SEALED {
+        return Err(corrupt("block magic mismatch"));
+    }
+    let shard = cursor.u16()?;
+    let local = cursor.u64()?;
+    let id_count = cursor.count(16)?;
+    let mut ids = Vec::with_capacity(id_count);
+    for _ in 0..id_count {
+        ids.push(NodeId::from_raw(cursor.u128()?));
+    }
+    let claim_count = cursor.u32()? as usize;
+    let page_count = cursor.count(PAGE_ENTRY)?;
+    let mut pages = Vec::with_capacity(page_count);
+    let mut claims = Vec::new();
+    let mut at = sealed::HEADER + len;
+    for _ in 0..page_count {
+        let (count, raw_len, len) = (cursor.u32()?, cursor.u32()?, cursor.u32()?);
+        let packed = at
+            .checked_add(len as usize)
+            .and_then(|end| bytes.get(at..end))
+            .and_then(|piece| cipher.open(at as u64, piece))
+            .ok_or_else(|| corrupt("block page does not decrypt"))?;
+        let start = u32::try_from(claims.len()).map_err(|_| corrupt("too many claims"))?;
+        page_claims(&inflate(&packed, raw_len as usize)?, count, &mut claims)?;
+        pages.push(CompressedPage {
+            start,
+            count,
+            offset: at as u64,
+            len,
+            raw_len,
+        });
+        at += len as usize;
+    }
+    if at != bytes.len() || cursor.left() != 0 {
+        return Err(corrupt("block has trailing bytes"));
+    }
+    if claims.len() != claim_count || sorted_ids(&claims) != ids {
+        return Err(corrupt("block does not hold the claims it lists"));
+    }
+    let decoded = DecodedBlock::from_ordered(claims)
+        .map_err(|_| corrupt("compressed block is not in block order"))?;
+    Ok((BlockId { shard, local }, decoded, pages))
 }
 
 /// The block, and where its claims sit, in decoded order.
@@ -296,16 +487,8 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Paging)> {
             let len = cursor.u32()?;
             let offset = cursor.at as u64;
             let raw = inflate(cursor.take(len as usize)?, raw_len as usize)?;
-            let mut inner = Cursor { bytes: &raw, at: 0 };
             let start = u32::try_from(claims.len()).map_err(|_| corrupt("too many claims"))?;
-            for _ in 0..count {
-                let n = inner.u32()? as usize;
-                let encoded = inner.take(n)?;
-                claims.push(decode_claim(encoded).map_err(|err| corrupt(&err.to_string()))?);
-            }
-            if inner.left() != 0 || count == 0 || raw_len == 0 {
-                return Err(corrupt("compressed page does not hold its claims"));
-            }
+            page_claims(&raw, count, &mut claims)?;
             pages.push(CompressedPage {
                 start,
                 count,
@@ -374,8 +557,9 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Paging)> {
     Ok((BlockId { shard, local }, decoded, Paging::Plain(spans)))
 }
 
-pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
-    root.join("shards")
+pub fn block_path(root: &(impl Root + ?Sized), id: BlockId) -> std::path::PathBuf {
+    root.path()
+        .join("shards")
         .join(id.shard.to_string())
         .join("blocks")
         .join(format!("{:016x}.blk", id.local))
@@ -493,7 +677,7 @@ fn local_from_name(name: &str) -> Option<u64> {
 /// A block that fails to read (bad magic, a count past its bytes, a bad
 /// checksum) is quarantined: reported in [`ShardBlocks::corrupt`] and left
 /// on disk, and the rest of the shard opens (M6).
-pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
+pub fn load_shard_blocks(root: &(impl Root + ?Sized), shard: u16) -> io::Result<ShardBlocks> {
     let mut loaded = load_blocks(root, &[shard], None, 1)?;
     Ok(loaded.pop().expect("one shard was asked for"))
 }
@@ -503,7 +687,7 @@ pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
 /// go to it as soon as the block is read, so no more blocks are decoded at
 /// once than there are threads.
 pub(crate) fn load_blocks(
-    root: &Path,
+    root: &(impl Root + ?Sized),
     shards: &[u16],
     cache: Option<&Arc<BlockCache>>,
     threads: usize,
@@ -511,7 +695,11 @@ pub(crate) fn load_blocks(
     let cache = cache.filter(|cache| cache.is_bounded());
     let mut files = Vec::new();
     for (at, shard) in shards.iter().enumerate() {
-        let dir = root.join("shards").join(shard.to_string()).join("blocks");
+        let dir = root
+            .path()
+            .join("shards")
+            .join(shard.to_string())
+            .join("blocks");
         if !dir.exists() {
             continue;
         }
@@ -523,7 +711,7 @@ pub(crate) fn load_blocks(
         }
     }
     let read = crate::parallel::map(threads, files, |(at, path)| {
-        let found = read_block_with_layout(&path).map(|(block, layout)| {
+        let found = read_block_in(root, &path).map(|(block, layout)| {
             let block = Loaded::new(block, path.clone(), layout);
             if let Some(cache) = cache {
                 block.evict(cache);
@@ -611,7 +799,7 @@ pub(crate) fn block_rows(block: &SealedBlock) -> Vec<IdRow> {
 
 /// `found` in id order, less every claim that a newer block holds too.
 fn each_claim_once(
-    root: &Path,
+    root: &(impl Root + ?Sized),
     mut found: Vec<Loaded>,
     cache: Option<&Arc<BlockCache>>,
 ) -> io::Result<Vec<Loaded>> {

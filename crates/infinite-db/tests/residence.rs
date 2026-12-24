@@ -167,7 +167,7 @@ fn opening_a_v4_or_v5_directory_writes_nothing() {
         match err {
             EngineError::Storage(StorageError::UnsupportedFormat { found, supported }) => {
                 assert_eq!(found, version);
-                assert_eq!(supported, infinite_db::format::FORMAT_VERSION_V10);
+                assert_eq!(supported, infinite_db::format::FORMAT_VERSION_V11);
             }
             other => panic!("unexpected error: {other}"),
         }
@@ -246,6 +246,9 @@ fn reopening_with_another_shard_count_is_refused() {
 
 #[test]
 fn a_database_without_a_recorded_shard_count_is_checked_against_its_files() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     {
         let db = Database::open_with(dir.path(), with_shards(8)).unwrap();
@@ -267,6 +270,9 @@ fn a_database_without_a_recorded_shard_count_is_checked_against_its_files() {
 
 #[test]
 fn a_new_database_records_its_shard_count() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     drop(Database::open_with(dir.path(), with_shards(3)).unwrap());
     assert_eq!(
@@ -344,6 +350,9 @@ fn a_block_count_past_its_bytes_does_not_allocate_it() {
 
 #[test]
 fn a_block_without_the_checksum_trailer_still_reads() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let blocks = sealed_db(dir.path());
     for block in &blocks {

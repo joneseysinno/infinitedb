@@ -106,6 +106,9 @@ fn zero_filled_shard_tail_is_truncated_on_open() {
 
 #[test]
 fn corruption_below_checkpointed_length_fails_open() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
     let session = db.open_session().unwrap();
@@ -198,6 +201,9 @@ fn set_committed_len(path: &std::path::Path, len: u64) {
 // every commit since the last checkpoint.
 #[test]
 fn a_header_past_the_written_frames_keeps_every_earlier_commit() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let sid = three_commits_then_power_loss(dir.path());
     let wal = wal_path(dir.path(), sid);
@@ -251,6 +257,9 @@ fn a_torn_last_frame_loses_only_that_commit() {
 
 #[test]
 fn a_torn_length_field_does_not_allocate_its_value() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let sid = three_commits_then_power_loss(dir.path());
     let wal = wal_path(dir.path(), sid);

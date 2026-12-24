@@ -157,7 +157,7 @@ fn insert_with_session_survives_reopen_and_retires_the_wal() {
     assert_eq!(rows[0].payload(), &[42]);
     assert_eq!(rows[0].revision().session(), sid.0);
     assert!(
-        SessionWalReader::open(dir.path(), sid)
+        SessionWalReader::open(&infinite_db::open::testing_root(dir.path()), sid)
             .unwrap()
             .read_committed_claims()
             .unwrap()
@@ -260,7 +260,7 @@ fn session_wal_retains_the_intent_checkpoint_frame() {
     let durable = db.sync_session_wal(&session).unwrap();
     let outcome = db.commit_session_intent(&session, &durable).unwrap();
     assert_eq!(outcome.checkpoint.kind, IntentOperationKind::Insert);
-    let frames = SessionWalReader::open(dir.path(), sid)
+    let frames = SessionWalReader::open(&infinite_db::open::testing_root(dir.path()), sid)
         .unwrap()
         .read_committed_frames()
         .unwrap();
@@ -271,7 +271,7 @@ fn session_wal_retains_the_intent_checkpoint_frame() {
         "a successful commit leaves the intent checkpoint on the WAL until checkpoint"
     );
     db.checkpoint().unwrap();
-    let frames = SessionWalReader::open(dir.path(), sid)
+    let frames = SessionWalReader::open(&infinite_db::open::testing_root(dir.path()), sid)
         .unwrap()
         .read_committed_frames()
         .unwrap();
@@ -280,7 +280,9 @@ fn session_wal_retains_the_intent_checkpoint_frame() {
         "checkpoint truncates the live log to its header"
     );
     let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
-    assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
+    if !infinite_db::open::testing_encrypted() {
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), HEADER_LEN);
+    }
     drop(session);
     drop(db);
     let reopened = Database::open(dir.path()).unwrap();
@@ -388,6 +390,9 @@ fn fifty_one_command_sessions_leave_no_session_files() {
 
 #[test]
 fn long_lived_session_truncates_the_wal_after_each_commit() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
     let session = db.open_session().unwrap();
