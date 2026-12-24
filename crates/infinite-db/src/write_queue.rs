@@ -6,6 +6,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,7 +18,8 @@ use crate::group_commit::{
 };
 use crate::ids::NodeId;
 use crate::lock_audit::{LockSite, note_lock, unwrap_lock};
-use crate::shard::ShardState;
+use crate::seal_pool::SealPool;
+use crate::shard::{Sealer, ShardState};
 use crate::shard_log::{LogFormat, ShardLog, shard_path};
 use crate::shard_view::{ShardViewHandle, claims_for};
 
@@ -48,6 +50,19 @@ struct Actor {
     log: ShardLog,
     interval: Duration,
     carried: Option<IoCommand>,
+    /// Answers held back until the seal under way is done, because the tail
+    /// behind it has grown too large (D-050-80).
+    waiting: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl Actor {
+    /// Finish the seal under way and let the commits that waited go on.
+    fn settle(&mut self) {
+        self.state.settle(&mut self.log);
+        for answer in self.waiting.drain(..) {
+            answer();
+        }
+    }
 }
 
 enum Turn {
@@ -67,7 +82,7 @@ const TURN_BUDGET: usize = 64;
 struct Slot {
     actor: Mutex<Option<Actor>>,
     /// Set while the slot is in the ready queue or being run.
-    scheduled: std::sync::atomic::AtomicBool,
+    scheduled: AtomicBool,
     /// Dropped when the actor stops; `ShardQueue::drop` waits on it.
     stopped: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -85,19 +100,19 @@ pub struct IoPool {
     ready: Mutex<Ready>,
     wake: std::sync::Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    seals: Arc<SealPool>,
 }
 
 impl IoPool {
     /// `threads` workers; zero means one per available CPU.
     pub fn start(threads: usize) -> io::Result<Arc<Self>> {
-        let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
-        };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = if threads == 0 { cpus } else { threads };
         let pool = Arc::new(Self {
             ready: Mutex::new(Ready::default()),
             wake: std::sync::Condvar::new(),
             threads: Mutex::new(Vec::new()),
+            seals: SealPool::start(threads.min(cpus) / 2)?,
         });
         for n in 0..threads {
             let pool_for = Arc::clone(&pool);
@@ -109,15 +124,13 @@ impl IoPool {
         Ok(pool)
     }
 
+    /// Shard threads and the threads that write their blocks.
     pub fn threads(&self) -> usize {
-        unwrap_lock(&self.threads).len()
+        unwrap_lock(&self.threads).len() + self.seals.threads()
     }
 
     fn schedule(&self, slot: &Arc<Slot>) {
-        if !slot
-            .scheduled
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if !slot.scheduled.swap(true, Ordering::SeqCst) {
             unwrap_lock(&self.ready).queue.push_back(Arc::clone(slot));
             self.wake.notify_one();
         }
@@ -160,14 +173,17 @@ impl IoPool {
                     self.wake.notify_one();
                 }
                 Turn::Idle => {
-                    slot.scheduled
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    slot.scheduled.store(false, Ordering::SeqCst);
                     // A command sent after the queue looked empty but before
                     // the flag cleared found it set and did not schedule:
                     // look once more, and keep what arrived for the next turn.
                     let arrived = {
                         let mut actor = unwrap_lock(&slot.actor);
+                        let sealed = actor
+                            .as_mut()
+                            .is_some_and(|running| running.state.seal_ready());
                         match actor.as_mut() {
+                            Some(_) if sealed => true,
                             Some(running) if running.carried.is_none() => {
                                 match running.rx.try_recv() {
                                     Ok(cmd) => {
@@ -213,6 +229,8 @@ pub struct ShardQueue {
     pool: Arc<IoPool>,
     /// Closed when the actor stops.
     stopped: Mutex<Option<Receiver<()>>>,
+    sealing: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
 }
 
 impl ShardQueue {
@@ -299,15 +317,30 @@ impl ShardQueue {
         let (tx, rx) = sync_channel(capacity.max(1));
         let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
         let slot = Arc::new(Slot {
-            actor: Mutex::new(Some(Actor {
-                rx,
-                state,
-                log,
-                interval,
-                carried: None,
-            })),
-            scheduled: std::sync::atomic::AtomicBool::new(false),
+            actor: Mutex::new(None),
+            scheduled: AtomicBool::new(false),
             stopped: Mutex::new(Some(stopped_tx)),
+        });
+        let sealing = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let (weak_slot, weak_pool) = (Arc::downgrade(&slot), Arc::downgrade(pool));
+        state.set_sealer(Sealer {
+            pool: Arc::clone(&pool.seals),
+            wake: Arc::new(move || {
+                if let (Some(slot), Some(pool)) = (weak_slot.upgrade(), weak_pool.upgrade()) {
+                    pool.schedule(&slot);
+                }
+            }),
+            sealing: Arc::clone(&sealing),
+            pause: Arc::clone(&pause),
+        });
+        *unwrap_lock(&slot.actor) = Some(Actor {
+            rx,
+            state,
+            log,
+            interval,
+            carried: None,
+            waiting: Vec::new(),
         });
         Ok(Arc::new(Self {
             tx,
@@ -315,7 +348,20 @@ impl ShardQueue {
             slot,
             pool: Arc::clone(pool),
             stopped: Mutex::new(Some(stopped_rx)),
+            sealing,
+            pause,
         }))
+    }
+
+    /// Whether a block of this shard is being written.
+    pub(crate) fn is_sealing(&self) -> bool {
+        self.sealing.load(Ordering::SeqCst)
+    }
+
+    /// Start no more seals until this is called with `false`, unless the
+    /// tail outgrows what may wait.
+    pub(crate) fn pause_seals(&self, pause: bool) {
+        self.pause.store(pause, Ordering::SeqCst);
     }
 
     /// Keep `claims` unpublished. The tail file is not written yet.
@@ -353,10 +399,15 @@ impl ShardQueue {
 
     /// Fsync the tail. Returns its length and the next block number.
     pub fn sync(&self) -> io::Result<(u64, u64)> {
+        self.start_sync()?.recv().map_err(|_| broken())?
+    }
+
+    /// [`Self::sync`] without waiting for its answer.
+    pub(crate) fn start_sync(&self) -> io::Result<Receiver<io::Result<(u64, u64)>>> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.send(IoCommand::Sync { done: done_tx })
             .map_err(|_| broken())?;
-        done_rx.recv().map_err(|_| broken())?
+        Ok(done_rx)
     }
 
     pub fn seal(&self) -> io::Result<()> {
@@ -492,16 +543,30 @@ impl Drop for ShardQueue {
 /// calls this while it holds the shard, so one shard's commands still run
 /// one at a time and in order.
 fn turn(actor: &mut Actor, budget: usize) -> Turn {
-    let Actor {
-        rx,
-        state,
-        log,
-        interval,
-        carried,
-    } = actor;
-    let interval = *interval;
+    let turn = run_commands(actor, budget);
+    if matches!(turn, Turn::Stopped) {
+        // The block being written is this shard's last word on its files.
+        actor.settle();
+    }
+    turn
+}
+
+fn run_commands(actor: &mut Actor, budget: usize) -> Turn {
     let mut done_count = 0usize;
     loop {
+        // Also after a command that finished the seal itself.
+        if actor.state.seal_ready() || !actor.state.must_wait() && !actor.waiting.is_empty() {
+            actor.settle();
+        }
+        let Actor {
+            rx,
+            state,
+            log,
+            interval,
+            carried,
+            waiting,
+        } = actor;
+        let interval = *interval;
         if done_count >= budget {
             return Turn::More;
         }
@@ -540,12 +605,13 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 continue;
             }
             IoCommand::MaybeSeal { done } => {
-                let result = if state.should_seal() {
-                    state.seal(log)
+                let result = state.maybe_seal(log);
+                let answer = move || drop(done.send(result));
+                if state.must_wait() {
+                    waiting.push(Box::new(answer));
                 } else {
-                    Ok(())
-                };
-                let _ = done.send(result);
+                    answer();
+                }
                 continue;
             }
             IoCommand::CommitOne {
@@ -567,15 +633,18 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 // One shard: the publish is one view swap, so no reader
                 // can see half of it, and no publish gate is needed.
                 state.publish_held(token);
-                let seal_error = if state.should_seal() {
-                    state.seal(log).err()
-                } else {
-                    None
+                let seal_error = state.maybe_seal(log).err();
+                let answer = move || {
+                    let _ = done.send(CommitOneResult {
+                        published,
+                        seal_error,
+                    });
                 };
-                let _ = done.send(CommitOneResult {
-                    published,
-                    seal_error,
-                });
+                if state.must_wait() {
+                    waiting.push(Box::new(answer));
+                } else {
+                    answer();
+                }
                 continue;
             }
             IoCommand::AbortHold { token, done } => {
@@ -598,8 +667,8 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 if !accepted.is_empty() {
                     state.push_all(accepted);
                 }
-                if failed.is_none() && state.should_seal() {
-                    if let Err(err) = state.seal(log) {
+                if failed.is_none() {
+                    if let Err(err) = state.maybe_seal(log) {
                         failed = Some(err);
                     }
                 }

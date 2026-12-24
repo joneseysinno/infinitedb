@@ -19,7 +19,8 @@ fn a_ledger_more_costs_no_thread_more() {
         block_cache_bytes: None,
     })
     .unwrap();
-    assert_eq!(runtime.threads(), 6);
+    // Two for shards, one to seal, two for indexes, two for commit logs.
+    assert_eq!(runtime.threads(), 7);
     let with_runtime = own_threads();
     let mut open = Vec::new();
     for n in 0..12u128 {

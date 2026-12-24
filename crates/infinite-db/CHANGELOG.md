@@ -30,6 +30,18 @@ Breaking changes, in short:
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses it ("truncated branch file") until 0.7.0 drops that branch.
 
+One busy company on a shared server (D-050-80, D-050-81).
+
+- Sealed blocks are written behind the commits. With one client writing flat
+  out on a database shared by 1,000 companies, the slowest 1 in 100 lookups of
+  the others take 3 ms; they took 1.3 s. A commit past the seal limits returns
+  before its block exists: call `Database::seal` where that matters.
+- The server takes turns between tenants, and saves leave a thread free for
+  lookups.
+- `EngineRuntime::threads` counts the threads that write blocks. There is one
+  for every two I/O threads.
+- A checkpoint syncs its logs at once and skips unchanged ones.
+
 Found by the stress test (D-050-74 to D-050-79).
 
 - Fixed: when the disk was full during a seal and the program carried on,

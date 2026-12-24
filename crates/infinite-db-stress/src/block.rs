@@ -69,6 +69,11 @@ impl Client {
     }
 }
 
+/// The company behind quiet client `lane` of 100.
+fn quiet_company(lane: usize, companies: usize) -> usize {
+    1 + lane * (companies - 1) / 100
+}
+
 struct World {
     addrs: Vec<SocketAddr>,
     refused: Arc<AtomicUsize>,
@@ -93,7 +98,7 @@ impl World {
     async fn quiet(&self, companies: usize, secs: u64) -> (Vec<f64>, Vec<f64>) {
         let mut tasks = Vec::new();
         for lane in 0..100usize {
-            let company = 1 + lane * (companies - 1) / 100;
+            let company = quiet_company(lane, companies);
             let addr = self.addrs[company % self.addrs.len()];
             let refused = Arc::clone(&self.refused);
             tasks.push(tokio::spawn(async move {
@@ -138,6 +143,23 @@ impl World {
             saves.extend(s);
         }
         (reads, saves)
+    }
+
+    /// Every database checkpoints after 64 commits. Fresh ones that save at
+    /// the same rate all do it in the same instant, which no real server
+    /// sees and which looks like a noisy neighbour. Start each somewhere else
+    /// in its 64.
+    async fn stagger(&self, companies: usize) {
+        for lane in 0..100usize {
+            let company = quiet_company(lane, companies);
+            let mut client = Client::open(self.addrs[company % self.addrs.len()], company).await;
+            for item in 0..lane * 64 / 100 {
+                client
+                    .ask(Request::Assert(Box::new(own(company, item as u128))))
+                    .await;
+                client.ask(Request::Commit).await;
+            }
+        }
     }
 
     async fn measure(&self, what: &str, companies: usize, secs: u64) -> (f64, f64) {
@@ -251,6 +273,9 @@ pub fn run(companies: usize, shared: bool) {
                 "one idle client, as it is"
             };
             show(how, &mut times, 0);
+        }
+        if !shared {
+            world.stagger(companies).await;
         }
         let base = world.measure("quiet", companies, 8).await;
         let stop = Arc::new(AtomicBool::new(false));

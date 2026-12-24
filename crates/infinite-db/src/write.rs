@@ -338,6 +338,13 @@ impl Database {
         self.fail_shard_hold.store(true, Ordering::SeqCst);
     }
 
+    /// Whether a block is being written behind the commits (D-050-80).
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn testing_is_sealing(&self) -> bool {
+        self.layout().shards.iter().any(|shard| shard.is_sealing())
+    }
+
     #[cfg(feature = "fault-injection")]
     /// Embedded checkpoints are skipped until the handle drops without
     /// clearing this flag. Recovery then rebuilds from the session WAL.
@@ -1139,7 +1146,11 @@ impl Database {
 
     fn maybe_checkpoint(&self) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.checkpoint_commits > 0 && n >= self.checkpoint_commits && self.checkpoint_due(n) {
+        if self.checkpoint_commits > 0
+            && n >= self.checkpoint_commits
+            && self.checkpoint_due(n)
+            && (self.seals_settled() || n >= self.checkpoint_ceiling())
+        {
             if let Err(err) = self.timed_checkpoint() {
                 self.note_checkpoint_error(err);
             }
@@ -1147,6 +1158,11 @@ impl Database {
         if let Err(err) = self.store.drop_covered_logs(COVERED_LOGS_PER_COMMIT) {
             self.note_checkpoint_error(err);
         }
+    }
+
+    /// Commits after which a checkpoint runs whatever it costs.
+    fn checkpoint_ceiling(&self) -> u64 {
+        self.checkpoint_commits.saturating_mul(64)
     }
 
     /// Whether a count-triggered checkpoint should run now (D-050-49).
@@ -1162,7 +1178,7 @@ impl Database {
         let Some(share) = self.checkpoint_pacing else {
             return true;
         };
-        if since >= self.checkpoint_commits.saturating_mul(64) {
+        if since >= self.checkpoint_ceiling() {
             return true;
         }
         let cost = self.last_checkpoint_cost_ns.load(Ordering::Relaxed) as f64;
@@ -1199,6 +1215,18 @@ impl Database {
             .drop_covered_logs(usize::MAX)
             .inspect_err(|err| self.note_checkpoint_error(err))?;
         Ok(())
+    }
+
+    /// Whether no block is being written. A checkpoint waits for the ones
+    /// under way, with every commit waiting behind it, so one that can be
+    /// put off is, and no new seal starts before it has run (D-050-80).
+    fn seals_settled(&self) -> bool {
+        let layout = self.layout();
+        let settled = !layout.shards.iter().any(|shard| shard.is_sealing());
+        for shard in &layout.shards {
+            shard.pause_seals(!settled);
+        }
+        settled
     }
 
     /// A checkpoint without deleting the session logs it covers.
@@ -1242,8 +1270,15 @@ impl Database {
     fn write_checkpoint(&self, queues: &[(u16, &ShardQueue)]) -> Result<(), EngineError> {
         let mut shards = Vec::with_capacity(queues.len());
         let mut blocks = Vec::with_capacity(queues.len());
-        for (id, shard) in queues {
-            let (len, next_block) = shard.sync()?;
+        // All at once: the logs are separate files, and commits wait.
+        let started: Vec<_> = queues
+            .iter()
+            .map(|(id, shard)| (id, shard.start_sync()))
+            .collect();
+        for (id, synced) in started {
+            let (len, next_block) = synced?.recv().map_err(|_| {
+                EngineError::Io(std::io::Error::other("a shard stopped before its sync"))
+            })??;
             shards.push((*id, len));
             blocks.push((*id, next_block));
         }
@@ -1276,6 +1311,9 @@ impl Database {
         }
         self.store.cover_closed_logs();
         self.since_checkpoint.store(0, Ordering::SeqCst);
+        for (_, shard) in queues {
+            shard.pause_seals(false);
+        }
         *unwrap_lock(&self.last_checkpoint_error) = None;
         Ok(())
     }

@@ -44,6 +44,11 @@ fn present(db: &Database, i: u128) -> bool {
 }
 
 fn crash(db: Database, sessions: Vec<infinite_db::WriteSession>) {
+    // The threads of a forgotten database run on, unlike a crashed one's:
+    // let the block being written land first.
+    while db.testing_is_sealing() {
+        std::thread::yield_now();
+    }
     for session in sessions {
         std::mem::forget(session);
     }
@@ -160,6 +165,11 @@ fn a_seal_flushes_the_window_first() {
         db.import_claims(&session, vec![member(id(i), vec![1])])
             .unwrap();
         db.commit(&session).unwrap();
+        // The block is written behind the commit. Waiting puts the seals at
+        // commits 4 and 8.
+        while db.testing_is_sealing() {
+            std::thread::yield_now();
+        }
     }
     crash(db, vec![session]);
     lose_unsynced(dir.path());

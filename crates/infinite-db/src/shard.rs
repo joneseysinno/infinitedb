@@ -1,13 +1,20 @@
 //! One id-hash shard: a live tail, sealed blocks, and the published view.
 //!
-//! Routing stays `hash(NodeId) mod N`. Seal and compaction run on this shard's
-//! I/O thread. Readers load the published `Arc` and do not take that thread's
-//! queue.
+//! Routing stays `hash(NodeId) mod N`. Commands and compaction run on this
+//! shard's I/O thread. A full tail is frozen there and written to a block on a
+//! [`SealPool`] thread, while commits go on into a new tail (D-050-80).
+//! Readers load the published `Arc` and do not take that thread's queue.
+//!
+//! While a seal is under way the log holds the frozen claims and the new ones.
+//! No checkpoint is taken in that time ([`ShardState::sync`] waits), so the
+//! session logs hold everything after the freeze and recovery needs no rule
+//! for a half-sealed tail.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use crate::block::SealedBlock;
@@ -16,9 +23,11 @@ use crate::block_codec::{self, load_shard_blocks};
 use crate::catalog::CompactionPolicy;
 use crate::claim::Claim;
 use crate::gc;
+use crate::ids::NodeId;
 use crate::live_tail::LiveTail;
+use crate::seal_pool::SealPool;
 use crate::shard_log::ShardLog;
-use crate::shard_view::ShardViewHandle;
+use crate::shard_view::{RevisionList, ShardView, ShardViewHandle, relocated};
 
 /// `sync_all` calls from [`ShardState::flush_held`]. Test-only.
 #[doc(hidden)]
@@ -40,11 +49,40 @@ pub struct ShardState {
     cache: Arc<BlockCache>,
     /// A failed seal is not tried again by a commit before this.
     retry_seal: Option<Instant>,
-    /// The log lost records the tail or a held batch still has: a seal
-    /// cleared it and could not write them back. [`Self::sync`] repairs it
-    /// before a checkpoint may count on it.
-    log_behind: bool,
+    sealer: Option<Sealer>,
+    in_flight: Option<InFlight>,
+    /// A background seal's failure, for the next caller that can report it.
+    seal_error: Option<io::Error>,
+    /// Whether a seal is in flight, for the threads outside.
+    sealing: Arc<AtomicBool>,
+    /// Set while a checkpoint waits for the seals to finish: start no more.
+    pause: Arc<AtomicBool>,
 }
+
+/// Where a full tail is written, and how to run the shard once it is.
+#[derive(Clone)]
+pub(crate) struct Sealer {
+    pub pool: Arc<SealPool>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub sealing: Arc<AtomicBool>,
+    pub pause: Arc<AtomicBool>,
+}
+
+struct InFlight {
+    done: Receiver<io::Result<SealedTail>>,
+    /// The answer, once it has come.
+    outcome: Option<io::Result<SealedTail>>,
+}
+
+/// A frozen tail that is a durable block now.
+struct SealedTail {
+    block: SealedBlock,
+    revisions: imbl::HashMap<NodeId, RevisionList>,
+}
+
+/// A tail this many times past its limits makes commits wait for the seal
+/// before it, so writers cannot outrun the disk without bound.
+const OVERFULL: usize = 4;
 
 /// Commits past a failed seal wait this long before they try another.
 const SEAL_RETRY: Duration = Duration::from_secs(1);
@@ -98,7 +136,11 @@ impl ShardState {
             window: None,
             cache,
             retry_seal: None,
-            log_behind: false,
+            sealer: None,
+            in_flight: None,
+            seal_error: None,
+            sealing: Arc::default(),
+            pause: Arc::default(),
         };
         state.publish();
         // Every block came from its file, so each is durable: from here its
@@ -160,64 +202,132 @@ impl ShardState {
         self.window = window;
     }
 
-    fn flush_window(&self) -> io::Result<()> {
-        match &self.window {
-            Some(window) => window.flush(),
-            None => Ok(()),
-        }
+    /// Seal on `sealer`'s threads from here on.
+    pub(crate) fn set_sealer(&mut self, sealer: Sealer) {
+        self.sealing = Arc::clone(&sealer.sealing);
+        self.pause = Arc::clone(&sealer.pause);
+        self.sealer = Some(sealer);
     }
 
-    pub fn should_seal(&self) -> bool {
-        self.tail.should_seal(self.seal_claims, self.seal_bytes)
+    fn should_seal(&self) -> bool {
+        self.in_flight.is_none()
+            && self.tail.should_seal(self.seal_claims, self.seal_bytes)
             && self.retry_seal.is_none_or(|at| Instant::now() >= at)
+            && (!self.pause.load(Ordering::SeqCst) || self.overfull())
     }
 
-    /// Move the tail into a block. On an error every claim is still in the
-    /// tail and its log, or in a block that is durable (D-050-74).
-    pub fn seal(&mut self, log: &mut ShardLog) -> io::Result<()> {
-        if self.tail.is_empty() {
-            return Ok(());
+    fn overfull(&self) -> bool {
+        self.tail.should_seal(
+            self.seal_claims.saturating_mul(OVERFULL),
+            self.seal_bytes.saturating_mul(OVERFULL),
+        )
+    }
+
+    /// Whether commits should wait for the seal under way.
+    pub(crate) fn must_wait(&self) -> bool {
+        self.in_flight.is_some() && self.overfull()
+    }
+
+    /// Start a seal if the tail is past its limits. Returns the failure of
+    /// one before it, if nobody has heard of it yet.
+    pub(crate) fn maybe_seal(&mut self, log: &mut ShardLog) -> io::Result<()> {
+        if self.should_seal() {
+            match self.sealer.clone() {
+                Some(sealer) => self.start_seal(&sealer),
+                None => self.seal(log)?,
+            }
         }
-        let sealed = self.write_tail_block();
-        self.retry_seal = sealed.is_err().then(|| Instant::now() + SEAL_RETRY);
-        sealed?;
-        // A batch another commit has flushed but not yet published lived on
-        // the bytes just truncated, and it is not in the block: the block
-        // holds published claims only. Write it back, or a checkpoint after
-        // its publish records it as resident in a file that lost it.
-        self.log_behind |= self.held.values().any(|batch| batch.flushed);
-        log.clear()?;
-        self.catch_up(log)
+        self.seal_error.take().map_or(Ok(()), Err)
     }
 
-    fn write_tail_block(&mut self) -> io::Result<()> {
-        self.flush_window()?;
-        let block = SealedBlock::seal(self.shard, self.next_local, self.tail.take());
-        // The number is spent even if the write fails: the file may exist.
-        self.next_local = self.next_local.saturating_add(1);
-        let path = block_codec::block_path(&self.root, block.id());
-        let layout = match block_codec::write_block_in(&self.root, &block) {
-            Ok(layout) => layout,
+    fn start_seal(&mut self, sealer: &Sealer) {
+        let claims = self.tail.take();
+        let frozen = self.view.freeze_tail();
+        let job = SealJob {
+            root: self.root.clone(),
+            shard: self.shard,
+            local: self.take_local(),
+            window: self.window.clone(),
+            cache: Arc::clone(&self.cache),
+            frozen,
+            claims,
+        };
+        let (tx, done) = channel();
+        self.in_flight = Some(InFlight {
+            done,
+            outcome: None,
+        });
+        self.sealing.store(true, Ordering::SeqCst);
+        let wake = Arc::clone(&sealer.wake);
+        sealer.pool.submit(move || {
+            let _ = tx.send(job.run());
+            wake();
+        });
+    }
+
+    /// The number is spent even if the write fails: the file may exist.
+    fn take_local(&mut self) -> u64 {
+        let local = self.next_local;
+        self.next_local = local.saturating_add(1);
+        local
+    }
+
+    /// Whether a seal finished and [`Self::settle`] will not block.
+    pub(crate) fn seal_ready(&mut self) -> bool {
+        let Some(running) = &mut self.in_flight else {
+            return false;
+        };
+        if running.outcome.is_none() {
+            running.outcome = match running.done.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(seal_stopped())),
+            };
+        }
+        running.outcome.is_some()
+    }
+
+    /// Finish the seal under way, if there is one, waiting for its block. On
+    /// a failure the frozen claims are back in the tail, and the log never
+    /// let go of them (D-050-74).
+    pub(crate) fn settle(&mut self, log: &mut ShardLog) {
+        let Some(running) = self.in_flight.take() else {
+            return;
+        };
+        let outcome = running
+            .outcome
+            .unwrap_or_else(|| running.done.recv().unwrap_or_else(|_| Err(seal_stopped())));
+        let result = match outcome {
+            Ok(sealed) => self.adopt(sealed, log),
             Err(err) => {
-                self.tail = LiveTail::from_claims(block.decoded().claims().to_vec());
-                return Err(err);
+                let mut claims = self.view.thaw_tail();
+                claims.extend(self.tail.take());
+                self.tail = LiveTail::from_claims(claims);
+                self.retry_seal = Some(Instant::now() + SEAL_RETRY);
+                Err(err)
             }
         };
-        self.blocks.push(block.clone());
-        self.view.publish_sealed(&self.blocks, &block);
-        // Synced, renamed and the directory synced: the block is durable,
-        // so its decoded claims may now leave memory (D-050-51).
-        block.make_evictable(path, layout, &self.cache);
-        Ok(())
+        if let Err(err) = result {
+            self.seal_error = Some(err);
+        }
+        self.sealing.store(false, Ordering::SeqCst);
     }
 
-    /// Write back what a seal cleared from the log and no block holds.
-    fn catch_up(&mut self, log: &mut ShardLog) -> io::Result<()> {
-        if !self.log_behind {
-            return Ok(());
+    /// Publish a block and drop from the log what it holds.
+    fn adopt(&mut self, sealed: SealedTail, log: &mut ShardLog) -> io::Result<()> {
+        self.retry_seal = None;
+        self.blocks.push(sealed.block);
+        let old = self
+            .view
+            .publish_sealed(&self.blocks, sealed.revisions, self.tail.claims());
+        if let Some(sealer) = &self.sealer {
+            // Freeing the replaced maps takes as long as building them.
+            sealer.pool.submit(move || drop(old));
         }
-        // Records the log still has are written twice; open keeps one.
-        let missing: Vec<Claim> = self
+        // A batch another commit has flushed but not yet published is not in
+        // the block either. If this fails the log only holds too much, and
+        // open drops what a block has.
+        let left: Vec<Claim> = self
             .tail
             .claims()
             .iter()
@@ -229,15 +339,45 @@ impl ShardState {
             )
             .cloned()
             .collect();
-        log.append(&missing)?;
-        log.sync()?;
-        self.log_behind = false;
-        Ok(())
+        log.replace(&left)
+    }
+
+    /// Move the whole tail into a block before returning. On an error every
+    /// claim is still in the tail and its log, or in a block that is durable
+    /// (D-050-74).
+    pub fn seal(&mut self, log: &mut ShardLog) -> io::Result<()> {
+        self.settle(log);
+        self.seal_error = None;
+        if self.tail.is_empty() {
+            return Ok(());
+        }
+        let claims = self.tail.take();
+        let job = SealJob {
+            root: self.root.clone(),
+            shard: self.shard,
+            local: self.take_local(),
+            window: self.window.clone(),
+            cache: Arc::clone(&self.cache),
+            frozen: self.view.freeze_tail(),
+            claims,
+        };
+        let (tx, done) = channel();
+        let _ = tx.send(job.run());
+        self.in_flight = Some(InFlight {
+            done,
+            outcome: None,
+        });
+        self.settle(log);
+        self.seal_error.take().map_or(Ok(()), Err)
     }
 
     /// Fsync the log for a checkpoint: its length and the next block number.
+    ///
+    /// Waits for a seal under way. The length recorded here covers claims
+    /// whose session logs the checkpoint then drops, and adopting a block
+    /// afterwards would shorten the log below it.
     pub fn sync(&mut self, log: &mut ShardLog) -> io::Result<(u64, u64)> {
-        self.catch_up(log)?;
+        self.settle(log);
         log.sync()?;
         Ok((log.len()?, self.next_local))
     }
@@ -288,4 +428,36 @@ impl ShardState {
     fn publish(&self) {
         self.view.publish_full(&self.blocks, self.tail.claims());
     }
+}
+
+/// Everything a seal needs, so that it can run on any thread.
+struct SealJob {
+    root: PathBuf,
+    shard: u16,
+    local: u64,
+    window: Option<Arc<crate::durability::DurabilityWindow>>,
+    cache: Arc<BlockCache>,
+    /// The view whose tail is `claims`.
+    frozen: Arc<ShardView>,
+    claims: Vec<Claim>,
+}
+
+impl SealJob {
+    fn run(self) -> io::Result<SealedTail> {
+        if let Some(window) = &self.window {
+            window.flush()?;
+        }
+        let block = SealedBlock::seal(self.shard, self.local, self.claims);
+        let layout = block_codec::write_block_in(&self.root, &block)?;
+        let revisions = relocated(&self.frozen, block.decoded().claims(), self.local);
+        // Synced, renamed and the directory synced: the block is durable,
+        // so its decoded claims may now leave memory (D-050-51).
+        let path = block_codec::block_path(&self.root, block.id());
+        block.make_evictable(path, layout, &self.cache);
+        Ok(SealedTail { block, revisions })
+    }
+}
+
+fn seal_stopped() -> io::Error {
+    io::Error::other("the seal stopped before its block was written")
 }

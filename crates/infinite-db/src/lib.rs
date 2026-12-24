@@ -80,6 +80,7 @@ pub mod revision_codec;
 pub mod routing;
 pub mod runtime;
 pub mod scope_commit;
+mod seal_pool;
 pub mod sealed_cut;
 pub mod session;
 pub mod session_wal;
