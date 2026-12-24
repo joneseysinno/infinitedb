@@ -42,15 +42,52 @@ fn size(dir: &Path) -> u64 {
 struct Taken {
     bulk: Duration,
     commit: Duration,
+    windowed: Duration,
     open: Duration,
     read: Duration,
     bytes: u64,
 }
 
-fn run(encryption: Option<Encryption>) -> Taken {
+/// The middle of [`COMMITS`] commits of one claim, a session each.
+fn commits(db: &Database, from: u128) -> Duration {
+    let mut each = Vec::new();
+    for id in from..from + COMMITS {
+        let start = Instant::now();
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, claim(id)).unwrap();
+        db.commit(&session).unwrap();
+        drop(session);
+        each.push(start.elapsed());
+    }
+    each.sort_unstable();
+    each[each.len() / 2]
+}
+
+/// [`commits`] that do not wait for the disk, so that only the work counts.
+fn windowed(encryption: Option<Encryption>) -> Duration {
     let dir = tempfile::tempdir_in(".").unwrap();
     let options = OpenOptions {
         encryption,
+        durability_window: Some(Duration::from_secs(3600)),
+        ..OpenOptions::default()
+    };
+    let db = Database::open_with(dir.path(), options).unwrap();
+    let session = db.open_session().unwrap();
+    let mut each = Vec::new();
+    for id in 0..10 * COMMITS {
+        let start = Instant::now();
+        db.assert_claim(&session, claim(id)).unwrap();
+        db.commit(&session).unwrap();
+        each.push(start.elapsed());
+    }
+    each.sort_unstable();
+    each[each.len() / 2]
+}
+
+fn run(encryption: Option<Encryption>) -> Taken {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let options = OpenOptions {
+        encryption: encryption.clone(),
         // Every read below is of a page that is not in memory.
         block_cache_bytes: Some(1),
         ..OpenOptions::default()
@@ -66,16 +103,7 @@ fn run(encryption: Option<Encryption>) -> Taken {
     db.seal().unwrap();
     let bulk = start.elapsed();
     drop(session);
-    let mut each = Vec::new();
-    for id in BULK..BULK + COMMITS {
-        let start = Instant::now();
-        let session = db.open_session().unwrap();
-        db.assert_claim(&session, claim(id)).unwrap();
-        db.commit(&session).unwrap();
-        drop(session);
-        each.push(start.elapsed());
-    }
-    each.sort_unstable();
+    let commit = commits(&db, BULK);
     drop(db);
     let bytes = size(dir.path());
     let start = Instant::now();
@@ -88,7 +116,8 @@ fn run(encryption: Option<Encryption>) -> Taken {
     }
     Taken {
         bulk,
-        commit: each[each.len() / 2],
+        commit,
+        windowed: windowed(encryption),
         open,
         read: start.elapsed() / READS as u32,
         bytes,
@@ -125,6 +154,9 @@ fn main() {
     println!("{:<28} plain, middle of {rounds}; encrypted; change", "");
     row("import 200,000 claims, ms", 1e3, &|t| t.bulk.as_secs_f64());
     row("commit one claim, us", 1e6, &|t| t.commit.as_secs_f64());
+    row("the same, not waiting, us", 1e6, &|t| {
+        t.windowed.as_secs_f64()
+    });
     row("open, ms", 1e3, &|t| t.open.as_secs_f64());
     row("read a page from disk, us", 1e6, &|t| t.read.as_secs_f64());
     row("size on disk, KB", 1e-3, &|t| t.bytes as f64);

@@ -7,7 +7,7 @@
 //! claim that was written. In an encrypted database the log starts with a
 //! sealed file's header and each record is one sealed piece (D-050-91).
 
-use crate::sealed::{self, DbRoot, FileCipher, FileKind, Root};
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -75,10 +75,16 @@ impl LogFormat {
 
     /// Append to `out` the record of `claim` that will stand at byte `at` of
     /// the file.
-    fn put(&self, claim: &Claim, at: u64, out: &mut Vec<u8>) -> io::Result<()> {
+    fn put(
+        &self,
+        claim: &Claim,
+        at: u64,
+        out: &mut Vec<u8>,
+        nonces: &mut Nonces,
+    ) -> io::Result<()> {
         let bytes = encode_claim(claim);
         if let Self::Sealed(cipher) = self {
-            return cipher.seal_record(at, &bytes, out);
+            return cipher.seal_record(at, &bytes, out, nonces);
         }
         let len = u32::try_from(bytes.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
@@ -195,8 +201,10 @@ impl ShardLog {
     /// Write records of `claims` at byte `at`, where the file's cursor is.
     fn write_records(&mut self, mut at: u64, claims: &[Claim]) -> io::Result<()> {
         let mut out = Vec::new();
+        let mut nonces = Nonces::new(claims.len());
         for claim in claims {
-            self.format.put(claim, at + out.len() as u64, &mut out)?;
+            let start = at + out.len() as u64;
+            self.format.put(claim, start, &mut out, &mut nonces)?;
             if out.len() >= WRITE_BYTES {
                 self.file.write_all(&out)?;
                 at += out.len() as u64;
@@ -352,8 +360,9 @@ pub(crate) fn rewrite(
 ) -> io::Result<u64> {
     let path = shard_path(root, index);
     let (format, mut out) = LogFormat::fresh(root, &path)?;
+    let mut nonces = Nonces::new(claims.len());
     for claim in claims {
-        format.put(claim, out.len() as u64, &mut out)?;
+        format.put(claim, out.len() as u64, &mut out, &mut nonces)?;
     }
     crate::fsio::write_atomic(&path, &out)?;
     Ok(out.len() as u64)

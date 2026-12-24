@@ -11,7 +11,7 @@
 //! (D-050-86). Overlays from before 0.7.0 are read, and rewritten as a log by
 //! the first append. In an encrypted database a frame is one sealed record.
 
-use crate::sealed::{self, DbRoot, FileCipher, FileKind, Root};
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -692,7 +692,7 @@ fn put_frame(
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     if let Some(cipher) = cipher {
-        return cipher.seal_record(at, payload, out);
+        return cipher.seal_record(at, payload, out, &mut Nonces::new(1));
     }
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&blake3::hash(payload).as_bytes()[..SUM_BYTES]);

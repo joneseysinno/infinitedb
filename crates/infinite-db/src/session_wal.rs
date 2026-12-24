@@ -30,7 +30,7 @@
 //! written, not when they are appended, because a checkpoint in between
 //! moves where they will stand.
 
-use crate::sealed::{self, DbRoot, FileCipher, FileKind, Root};
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -323,10 +323,12 @@ impl SessionWalWriter {
             return self.file.write_all(&self.pending);
         };
         let mut out = Vec::with_capacity(self.pending_bytes as usize);
+        // A guess at how many frames there are; more are fetched if not enough.
+        let mut nonces = Nonces::new(self.pending.len() / 64 + 1);
         let mut rest = self.pending.as_slice();
         while let Some((len, after)) = rest.split_first_chunk() {
             let (payload, after) = after.split_at(u64::from_le_bytes(*len) as usize);
-            cipher.seal_record(end + out.len() as u64, payload, &mut out)?;
+            cipher.seal_record(end + out.len() as u64, payload, &mut out, &mut nonces)?;
             rest = after;
         }
         self.file.write_all(&out)

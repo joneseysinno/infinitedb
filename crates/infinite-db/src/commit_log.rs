@@ -22,7 +22,7 @@
 //! One worker owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
-use crate::sealed::{self, DbRoot, FileCipher, FileKind, Root};
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -501,9 +501,10 @@ fn stored_from_records(records: &[CommitRecord]) -> Vec<Stored> {
 
 fn encode_log(root: &(impl Root + ?Sized), records: &[CommitRecord]) -> io::Result<Vec<u8>> {
     let (mut bytes, cipher) = fresh(root)?;
+    let mut nonces = Nonces::new(records.len());
     for record in &stored_from_records(records) {
         let at = bytes.len() as u64;
-        put_record(&mut bytes, record, cipher.as_ref(), at)?;
+        put_record(&mut bytes, record, cipher.as_ref(), at, &mut nonces)?;
     }
     Ok(bytes)
 }
@@ -603,7 +604,13 @@ fn append_record(log: &mut LogFile, record: &Stored, sync: bool) -> io::Result<(
     } else if file.metadata()?.len() == 0 {
         bytes.extend_from_slice(MAGIC_V3);
     }
-    put_record(&mut bytes, record, log.cipher.as_ref(), at)?;
+    put_record(
+        &mut bytes,
+        record,
+        log.cipher.as_ref(),
+        at,
+        &mut Nonces::new(1),
+    )?;
     file.write_all(&bytes)?;
     if sync {
         note_commit_fsync();
@@ -738,11 +745,12 @@ fn put_record(
     record: &Stored,
     cipher: Option<&FileCipher>,
     at: u64,
+    nonces: &mut Nonces,
 ) -> io::Result<()> {
     let mut body = Vec::new();
     write_record_body(&mut body, record);
     if let Some(cipher) = cipher {
-        return cipher.seal_record(at, &body, out);
+        return cipher.seal_record(at, &body, out, nonces);
     }
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
@@ -905,7 +913,7 @@ mod tests {
                 delta,
                 folded: None,
             };
-            put_record(&mut bytes, &stored, None, 0).unwrap();
+            put_record(&mut bytes, &stored, None, 0, &mut Nonces::new(1)).unwrap();
             records.push(record(session, u64::from(session), vector));
         }
         fs::write(meta.join("commits.bin"), &bytes).unwrap();
@@ -930,7 +938,7 @@ mod tests {
             folded: Some((2, rev(1))),
         };
         let mut bytes = Vec::from(MAGIC_V2.as_slice());
-        put_record(&mut bytes, &stored, None, 0).unwrap();
+        put_record(&mut bytes, &stored, None, 0, &mut Nonces::new(1)).unwrap();
         fs::write(meta.join("commits.bin"), &bytes).unwrap();
         assert!(
             load(dir.path()).unwrap().is_empty(),

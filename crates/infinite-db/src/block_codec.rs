@@ -1,6 +1,6 @@
 //! Block file: magic, identity, the sorted id filter, then the claims.
 
-use crate::sealed::{self, FileCipher, FileKind, Root};
+use crate::sealed::{self, FileCipher, FileKind, Nonces, Root};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -92,7 +92,7 @@ fn seal_block(
     }
     let mut out = Vec::with_capacity(first + body.len());
     out.extend_from_slice(header);
-    cipher.seal_record(header.len() as u64, &front, &mut out)?;
+    cipher.seal_record(header.len() as u64, &front, &mut out, &mut Nonces::new(1))?;
     debug_assert_eq!(out.len(), first);
     out.extend_from_slice(&body);
     Ok((out, pages))

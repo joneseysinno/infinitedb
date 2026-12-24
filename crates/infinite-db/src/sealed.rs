@@ -27,16 +27,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use zeroize::Zeroizing;
 
 pub(crate) const MAGIC: &[u8; 8] = b"IDB_SEAL";
 /// Bytes of a sealed file's header.
 pub(crate) const HEADER: usize = 48;
 const NONCE: usize = 12;
+const TAG: usize = 16;
 /// What sealing adds to a piece: its nonce and its tag.
-pub(crate) const PIECE_EXTRA: usize = NONCE + 16;
+pub(crate) const PIECE_EXTRA: usize = NONCE + TAG;
 /// What sealing adds to a log record: its head and a piece's extra.
 pub(crate) const RECORD_EXTRA: usize = RECORD_HEAD + PIECE_EXTRA;
 /// Bytes in front of a log record's piece: its length and a check of it.
@@ -67,6 +68,35 @@ pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
 
 fn damaged(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Random nonces for the records of one write, fetched together: a trip to
+/// the system for each would cost as much as encrypting a small record. None
+/// outlive the write, so a copied or restored process cannot use one again.
+pub(crate) struct Nonces {
+    ready: Vec<[u8; NONCE]>,
+    wanted: usize,
+}
+
+impl Nonces {
+    /// For a write of about `wanted` records.
+    pub(crate) fn new(wanted: usize) -> Self {
+        Self {
+            ready: Vec::new(),
+            wanted,
+        }
+    }
+
+    fn next(&mut self) -> io::Result<[u8; NONCE]> {
+        const MOST: usize = 256;
+        if self.ready.is_empty() {
+            self.ready = vec![[0; NONCE]; self.wanted.clamp(1, MOST)];
+            getrandom::fill(self.ready.as_flattened_mut())
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            self.wanted = self.wanted.saturating_sub(self.ready.len());
+        }
+        Ok(self.ready.pop().expect("just filled"))
+    }
 }
 
 /// The opened data keys of one database.
@@ -176,47 +206,54 @@ impl FileCipher {
         Ok(Self::of_key(&Zeroizing::new(random()?)))
     }
 
-    fn seal_bound(&self, bound: &[u8], plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let nonce: [u8; NONCE] = random()?;
-        let sealed = self
-            .0
-            .pieces
-            .encrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: plain,
-                    aad: bound,
-                },
-            )
-            .map_err(|_| io::Error::other("a piece is too long to encrypt"))?;
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        Ok(())
-    }
-
-    fn open_bound(&self, bound: &[u8], piece: &[u8]) -> Option<Vec<u8>> {
-        let (nonce, sealed) = piece.split_first_chunk::<NONCE>()?;
-        self.0
-            .pieces
-            .decrypt(
-                &Nonce::from(*nonce),
-                Payload {
-                    msg: sealed,
-                    aad: bound,
-                },
-            )
-            .ok()
-    }
-
     /// Append to `out` the piece that will stand at byte `at` of the file.
     pub(crate) fn seal(&self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        self.seal_bound(&at.to_le_bytes(), plain, out)
+        self.seal_with(at, plain, out, random()?)
+    }
+
+    fn seal_with(
+        &self,
+        at: u64,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+        nonce: [u8; NONCE],
+    ) -> io::Result<()> {
+        out.extend_from_slice(&nonce);
+        let start = out.len();
+        out.extend_from_slice(plain);
+        let tag = self
+            .0
+            .pieces
+            .encrypt_inout_detached(
+                &Nonce::from(nonce),
+                &at.to_le_bytes(),
+                out[start..].as_mut().into(),
+            )
+            .map_err(|_| {
+                // What was copied is still in plain text.
+                out.truncate(start);
+                io::Error::other("a piece is too long to encrypt")
+            })?;
+        out.extend_from_slice(&tag);
+        Ok(())
     }
 
     /// The content of the piece at byte `at`. `None` when it is not what was
     /// written there.
     pub(crate) fn open(&self, at: u64, piece: &[u8]) -> Option<Vec<u8>> {
-        self.open_bound(&at.to_le_bytes(), piece)
+        let (nonce, sealed) = piece.split_first_chunk::<NONCE>()?;
+        let (sealed, tag) = sealed.split_last_chunk::<TAG>()?;
+        let mut out = sealed.to_vec();
+        self.0
+            .pieces
+            .decrypt_inout_detached(
+                &Nonce::from(*nonce),
+                &at.to_le_bytes(),
+                out.as_mut_slice().into(),
+                &Tag::from(*tag),
+            )
+            .ok()?;
+        Some(out)
     }
 
     fn length_check(&self, at: u64, len: [u8; 4]) -> [u8; 4] {
@@ -237,12 +274,18 @@ impl FileCipher {
 
     /// Append to `out` a log record that will stand at byte `at` of the
     /// file: its length and the check of it, then the piece.
-    pub(crate) fn seal_record(&self, at: u64, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn seal_record(
+        &self,
+        at: u64,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+        nonces: &mut Nonces,
+    ) -> io::Result<()> {
         let len = u32::try_from(plain.len() + PIECE_EXTRA)
             .map_err(|_| damaged("a log record exceeds u32"))?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&self.length_check(at, len.to_le_bytes()));
-        self.seal(at, plain, out)
+        self.seal_with(at, plain, out, nonces.next()?)
     }
 
     /// The content of the log record at the start of `bytes`, which stands
@@ -449,7 +492,10 @@ mod tests {
         let vault = vault(&[1]);
         let (header, cipher) = vault.start("shards/3.log", FileKind::ShardLog).unwrap();
         let mut out = Vec::new();
-        cipher.seal_record(48, b"claim", &mut out).unwrap();
+        let mut nonces = Nonces::new(1);
+        cipher
+            .seal_record(48, b"claim", &mut out, &mut nonces)
+            .unwrap();
         assert_eq!(out.len(), b"claim".len() + RECORD_EXTRA);
         let again = vault
             .cipher("shards/3.log", FileKind::ShardLog, &header)
@@ -471,6 +517,14 @@ mod tests {
         for len in 0..out.len() {
             assert!(again.open_record(48, &out[..len]).is_err(), "cut at {len}");
         }
+    }
+
+    #[test]
+    fn nonces_do_not_repeat_and_do_not_run_out() {
+        let mut nonces = Nonces::new(300);
+        let seen: std::collections::HashSet<_> =
+            (0..1000).map(|_| nonces.next().unwrap()).collect();
+        assert_eq!(seen.len(), 1000);
     }
 
     #[test]
