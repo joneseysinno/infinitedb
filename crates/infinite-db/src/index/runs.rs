@@ -12,12 +12,16 @@
 //! a crash leaves nothing that has to be trusted or repaired. A run file is
 //! deleted when the last snapshot that can read it is dropped. Merging
 //! keeps every row: past cuts still read older revisions (D-050-36).
+//!
+//! In an encrypted database each [`FENCE`] rows are one sealed piece, under
+//! a key that only this process holds: no later open reads a run (D-050-91).
 
+use crate::sealed::{FileCipher, PIECE_EXTRA, Root};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,6 +45,7 @@ pub(crate) const RUNS_DIR: &str = "index_runs";
 pub(crate) struct Spill {
     dir: PathBuf,
     next: AtomicU64,
+    cipher: Option<FileCipher>,
     /// Rows a partition keeps in memory before writing a run.
     pub(crate) rows: usize,
 }
@@ -48,8 +53,8 @@ pub(crate) struct Spill {
 impl Spill {
     /// Clear `root`'s scratch folder (runs from an earlier open are never
     /// read again) and make a fresh one.
-    pub(crate) fn create(root: &Path, rows: usize) -> io::Result<Self> {
-        let base = root.join(RUNS_DIR);
+    pub(crate) fn create(root: &(impl Root + ?Sized), rows: usize) -> io::Result<Self> {
+        let base = root.path().join(RUNS_DIR);
         if base.exists() {
             fs::remove_dir_all(&base)?;
         }
@@ -57,17 +62,156 @@ impl Spill {
         Ok(Self {
             dir: base,
             next: AtomicU64::new(0),
+            cipher: match root.vault() {
+                Some(_) => Some(FileCipher::ephemeral()?),
+                None => None,
+            },
             rows: rows.max(FENCE),
         })
     }
 
-    fn next_path(&self) -> PathBuf {
-        self.next_named("run")
+    fn run_file(&self) -> io::Result<RowFileWriter> {
+        self.file("run", ROW_BYTES)
     }
 
-    fn next_named(&self, prefix: &str) -> PathBuf {
+    fn key_file(&self) -> io::Result<RowFileWriter> {
+        self.file("keys", ENTRY_BYTES)
+    }
+
+    /// A new file of rows of `width` bytes.
+    fn file(&self, prefix: &str, width: usize) -> io::Result<RowFileWriter> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        self.dir.join(format!("{prefix}-{n:08}.idx"))
+        let path = self.dir.join(format!("{prefix}-{n:08}.idx"));
+        // Each file's pieces are bound to its number and their place, so one
+        // key serves them all.
+        RowFileWriter::new(path, width, self.cipher.clone(), n)
+    }
+}
+
+/// What the pieces of file `number` are bound to: its number and the piece's
+/// place. A run holds far fewer than 2^40 pieces.
+fn piece_id(number: u64, piece: u64) -> u64 {
+    (number << 40) | piece
+}
+
+/// Rows of one width, one after another. In an encrypted database every
+/// [`FENCE`] of them are one sealed piece, so a read starts at a multiple of
+/// it.
+struct RowFile {
+    path: PathBuf,
+    file: Option<File>,
+    width: usize,
+    cipher: Option<FileCipher>,
+    number: u64,
+}
+
+impl Drop for RowFile {
+    fn drop(&mut self) {
+        // Close before removing: Windows cannot delete an open file.
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl RowFile {
+    /// A run is written by this process and never changes, so a failed read
+    /// means the scratch folder was disturbed under us.
+    fn unreadable(&self, err: &io::Error) -> ! {
+        panic!("index run {} unreadable: {err}", self.path.display())
+    }
+
+    /// The bytes of the rows `from..to`. `from` is a multiple of [`FENCE`],
+    /// and `to` is too or is the end of the file.
+    fn read(&self, from: u64, to: u64) -> io::Result<Vec<u8>> {
+        debug_assert_eq!(from % FENCE as u64, 0);
+        let file = self.file.as_ref().expect("a live run keeps its file");
+        let rows = (to - from) as usize;
+        let Some(cipher) = &self.cipher else {
+            let mut buf = vec![0u8; rows * self.width];
+            read_exact_at(file, &mut buf, from * self.width as u64)?;
+            return Ok(buf);
+        };
+        let full = FENCE * self.width + PIECE_EXTRA;
+        let first = from / FENCE as u64;
+        let mut buf = vec![0u8; rows * self.width + rows.div_ceil(FENCE) * PIECE_EXTRA];
+        read_exact_at(file, &mut buf, first * full as u64)?;
+        let mut out = Vec::with_capacity(rows * self.width);
+        for (piece, bytes) in (first..).zip(buf.chunks(full)) {
+            let rows = cipher.open(piece_id(self.number, piece), bytes);
+            out.extend_from_slice(&rows.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "index run does not decrypt")
+            })?);
+        }
+        Ok(out)
+    }
+}
+
+struct RowFileWriter {
+    file: RowFile,
+    out: BufWriter<File>,
+    /// Rows waiting to fill a piece, when the file is sealed.
+    waiting: Vec<u8>,
+    pieces: u64,
+}
+
+impl RowFileWriter {
+    fn new(
+        path: PathBuf,
+        width: usize,
+        cipher: Option<FileCipher>,
+        number: u64,
+    ) -> io::Result<Self> {
+        let out = BufWriter::with_capacity(1 << 20, File::create(&path)?);
+        Ok(Self {
+            file: RowFile {
+                path,
+                file: None,
+                width,
+                cipher,
+                number,
+            },
+            out,
+            waiting: Vec::new(),
+            pieces: 0,
+        })
+    }
+
+    fn push(&mut self, row: &[u8]) -> io::Result<()> {
+        debug_assert_eq!(row.len(), self.file.width);
+        if self.file.cipher.is_none() {
+            return self.out.write_all(row);
+        }
+        self.waiting.extend_from_slice(row);
+        if self.waiting.len() == FENCE * self.file.width {
+            self.seal()?;
+        }
+        Ok(())
+    }
+
+    fn seal(&mut self) -> io::Result<()> {
+        if let Some(cipher) = self
+            .file
+            .cipher
+            .as_ref()
+            .filter(|_| !self.waiting.is_empty())
+        {
+            let mut piece = Vec::with_capacity(self.waiting.len() + PIECE_EXTRA);
+            let id = piece_id(self.file.number, self.pieces);
+            cipher.seal(id, &self.waiting, &mut piece)?;
+            self.out.write_all(&piece)?;
+            self.pieces += 1;
+            self.waiting.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<RowFile> {
+        self.seal()?;
+        // Reopen for reading; the writer handle closes here. Runs are
+        // scratch, so no fsync: a crash discards the folder.
+        drop(self.out.into_inner().map_err(|err| err.into_error())?);
+        self.file.file = Some(File::open(&self.file.path)?);
+        Ok(self.file)
     }
 }
 
@@ -81,8 +225,7 @@ impl Drop for Spill {
 
 /// One immutable sorted run.
 pub(crate) struct Run {
-    path: PathBuf,
-    file: Option<File>,
+    file: RowFile,
     rows: u64,
     /// Kinds in this run, sorted; a row stores its index here.
     kinds: Vec<Kind>,
@@ -93,17 +236,9 @@ pub(crate) struct Run {
 impl std::fmt::Debug for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Run")
-            .field("path", &self.path)
+            .field("path", &self.file.path)
             .field("rows", &self.rows)
             .finish()
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        // Close before removing: Windows cannot delete an open file.
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -213,8 +348,7 @@ pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) ->
 
 /// Writes rows in run order and builds the fence as it goes.
 struct RunWriter {
-    path: PathBuf,
-    out: BufWriter<File>,
+    out: RowFileWriter,
     kinds: Vec<Kind>,
     fences: Vec<NodeId>,
     rows: u64,
@@ -222,11 +356,9 @@ struct RunWriter {
 }
 
 impl RunWriter {
-    fn new(path: PathBuf, kinds: Vec<Kind>) -> io::Result<Self> {
-        let file = File::create(&path)?;
+    fn new(spill: &Spill, kinds: Vec<Kind>) -> io::Result<Self> {
         Ok(Self {
-            path,
-            out: BufWriter::with_capacity(1 << 20, file),
+            out: spill.run_file()?,
             kinds,
             fences: Vec::new(),
             rows: 0,
@@ -244,20 +376,14 @@ impl RunWriter {
             .expect("the run's kinds name every row's kind") as u32;
         self.buf.clear();
         encode(row, kind, &mut self.buf);
-        self.out.write_all(&self.buf)?;
+        self.out.push(&self.buf)?;
         self.rows += 1;
         Ok(())
     }
 
     fn finish(self) -> io::Result<Run> {
-        let file = self.out.into_inner().map_err(|err| err.into_error())?;
-        // Reopen for reading; the writer handle closes here. Runs are
-        // scratch, so no fsync: a crash discards the folder.
-        drop(file);
-        let file = File::open(&self.path)?;
         Ok(Run {
-            path: self.path,
-            file: Some(file),
+            file: self.out.finish()?,
             rows: self.rows,
             kinds: self.kinds,
             fences: self.fences,
@@ -270,7 +396,7 @@ impl Run {
     pub(crate) fn write(spill: &Spill, rows: &[IncidenceRow]) -> io::Result<Run> {
         let kinds: BTreeSet<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
         let kinds: Vec<Kind> = kinds.into_iter().map(Kind::new).collect();
-        let mut writer = RunWriter::new(spill.next_path(), kinds)?;
+        let mut writer = RunWriter::new(spill, kinds)?;
         for row in rows {
             writer.push(row)?;
         }
@@ -279,16 +405,6 @@ impl Run {
 
     pub(crate) fn rows(&self) -> u64 {
         self.rows
-    }
-
-    fn file(&self) -> &File {
-        self.file.as_ref().expect("a live run keeps its file")
-    }
-
-    fn read_rows(&self, from: u64, to: u64) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; ((to - from) as usize) * ROW_BYTES];
-        read_exact_at(self.file(), &mut buf, from * ROW_BYTES as u64)?;
-        Ok(buf)
     }
 
     /// Every row naming `node` (and `kind`, when given).
@@ -315,11 +431,10 @@ impl Run {
             },
             None => None,
         };
-        // A run is written by this process and never changes, so a failed
-        // read means the scratch folder was disturbed under us.
         let bytes = self
-            .read_rows(from, to)
-            .unwrap_or_else(|err| panic!("index run {} unreadable: {err}", self.path.display()));
+            .file
+            .read(from, to)
+            .unwrap_or_else(|err| self.file.unreadable(&err));
         bytes
             .chunks_exact(ROW_BYTES)
             .filter(|row| node_at(row) == node)
@@ -339,7 +454,7 @@ impl Run {
             .flat_map(|run| run.kinds.iter().map(Kind::as_str))
             .collect();
         let kinds: Vec<Kind> = kinds.into_iter().map(Kind::new).collect();
-        let mut writer = RunWriter::new(spill.next_path(), kinds)?;
+        let mut writer = RunWriter::new(spill, kinds)?;
         let mut cursors: Vec<Cursor<'_>> = runs.iter().map(|run| Cursor::new(run)).collect();
         let mut heap = BinaryHeap::new();
         for (index, cursor) in cursors.iter_mut().enumerate() {
@@ -381,7 +496,7 @@ impl<'a> Cursor<'a> {
             return Ok(None);
         }
         let to = (self.at + MERGE_CHUNK as u64).min(self.run.rows);
-        let bytes = self.run.read_rows(self.at, to)?;
+        let bytes = self.run.file.read(self.at, to)?;
         self.at = to;
         let rows: Vec<IncidenceRow> = bytes
             .chunks_exact(ROW_BYTES)
@@ -530,8 +645,7 @@ pub(crate) fn meaning(key: &EntryKey) -> KeyMeaning {
 /// against the id's latest revision, so entries a later write made stale
 /// are skipped, and a merge drops them.
 pub(crate) struct KeyRun {
-    path: PathBuf,
-    file: Option<File>,
+    file: RowFile,
     entries: u64,
     /// Key of every [`FENCE`]th entry.
     fences: Vec<EntryKey>,
@@ -540,32 +654,22 @@ pub(crate) struct KeyRun {
 impl std::fmt::Debug for KeyRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyRun")
-            .field("path", &self.path)
+            .field("path", &self.file.path)
             .field("entries", &self.entries)
             .finish()
     }
 }
 
-impl Drop for KeyRun {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 struct KeyRunWriter {
-    path: PathBuf,
-    out: BufWriter<File>,
+    out: RowFileWriter,
     fences: Vec<EntryKey>,
     entries: u64,
 }
 
 impl KeyRunWriter {
-    fn new(path: PathBuf) -> io::Result<Self> {
-        let file = File::create(&path)?;
+    fn new(spill: &Spill) -> io::Result<Self> {
         Ok(Self {
-            path,
-            out: BufWriter::with_capacity(1 << 20, file),
+            out: spill.key_file()?,
             fences: Vec::new(),
             entries: 0,
         })
@@ -575,19 +679,17 @@ impl KeyRunWriter {
         if self.entries % FENCE as u64 == 0 {
             self.fences.push(*key);
         }
-        self.out.write_all(key)?;
-        self.out.write_all(&id.raw().to_be_bytes())?;
+        let mut entry = [0u8; ENTRY_BYTES];
+        entry[..KEY_BYTES].copy_from_slice(key);
+        entry[KEY_BYTES..].copy_from_slice(&id.raw().to_be_bytes());
+        self.out.push(&entry)?;
         self.entries += 1;
         Ok(())
     }
 
     fn finish(self) -> io::Result<KeyRun> {
-        let file = self.out.into_inner().map_err(|err| err.into_error())?;
-        drop(file);
-        let file = File::open(&self.path)?;
         Ok(KeyRun {
-            path: self.path,
-            file: Some(file),
+            file: self.out.finish()?,
             entries: self.entries,
             fences: self.fences,
         })
@@ -607,7 +709,7 @@ fn entry_of(bytes: &[u8]) -> (EntryKey, NodeId) {
 impl KeyRun {
     /// Write `entries`, sorted and without duplicates, to a new run.
     pub(crate) fn write(spill: &Spill, entries: &[(EntryKey, NodeId)]) -> io::Result<KeyRun> {
-        let mut writer = KeyRunWriter::new(spill.next_named("keys"))?;
+        let mut writer = KeyRunWriter::new(spill)?;
         for (key, id) in entries {
             writer.push(key, *id)?;
         }
@@ -616,16 +718,6 @@ impl KeyRun {
 
     pub(crate) fn entries(&self) -> u64 {
         self.entries
-    }
-
-    fn read(&self, from: u64, to: u64) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; ((to - from) as usize) * ENTRY_BYTES];
-        read_exact_at(
-            self.file.as_ref().expect("a live run keeps its file"),
-            &mut buf,
-            from * ENTRY_BYTES as u64,
-        )?;
-        Ok(buf)
     }
 
     /// Every id this run holds under `key`, unchecked.
@@ -644,8 +736,9 @@ impl KeyRun {
             return Vec::new();
         }
         let bytes = self
+            .file
             .read(from, to)
-            .unwrap_or_else(|err| panic!("index run {} unreadable: {err}", self.path.display()));
+            .unwrap_or_else(|err| self.file.unreadable(&err));
         bytes
             .chunks_exact(ENTRY_BYTES)
             .map(entry_of)
@@ -661,7 +754,7 @@ impl KeyRun {
         runs: &[Arc<KeyRun>],
         keep: &dyn Fn(&EntryKey, NodeId) -> bool,
     ) -> io::Result<KeyRun> {
-        let mut writer = KeyRunWriter::new(spill.next_named("keys"))?;
+        let mut writer = KeyRunWriter::new(spill)?;
         let mut cursors: Vec<KeyCursor<'_>> = runs.iter().map(|run| KeyCursor::new(run)).collect();
         let mut heap = BinaryHeap::new();
         for (index, cursor) in cursors.iter_mut().enumerate() {
@@ -706,7 +799,7 @@ impl<'a> KeyCursor<'a> {
             return Ok(None);
         }
         let to = (self.at + MERGE_CHUNK as u64).min(self.run.entries);
-        let bytes = self.run.read(self.at, to)?;
+        let bytes = self.run.file.read(self.at, to)?;
         self.at = to;
         let entries: Vec<(EntryKey, NodeId)> =
             bytes.chunks_exact(ENTRY_BYTES).map(entry_of).collect();

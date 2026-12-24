@@ -6,17 +6,18 @@
 //! Each session's record sits behind that session's mutex. The map lock is
 //! taken to find the record, not to append a claim.
 
+use crate::sealed::{self, DbRoot, Root};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 use crate::replication_gate::ReplicationGatePolicy;
-use crate::session_wal::{LogCheck, SessionWalWriter};
+use crate::session_wal::{LogCheck, SessionWalWriter, wal_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionWalRetirement {
@@ -98,12 +99,10 @@ fn unpack(bytes: &[u8]) -> RevisionId {
     RevisionId::from_stamp(HlcStamp::unpack(u128::from_le_bytes(raw)))
 }
 
-fn retirement_path(root: &Path, session: SessionId) -> PathBuf {
-    root.join("sessions").join(format!("{}.retire", session.0))
-}
-
-fn wal_path(root: &Path, session: SessionId) -> PathBuf {
-    root.join("sessions").join(format!("{}.wal", session.0))
+fn retirement_path(root: &(impl Root + ?Sized), session: SessionId) -> PathBuf {
+    root.path()
+        .join("sessions")
+        .join(format!("{}.retire", session.0))
 }
 
 /// The log of a closed session that a checkpoint covers.
@@ -114,7 +113,7 @@ struct CoveredLog {
 }
 
 pub struct SessionWalStore {
-    root: PathBuf,
+    root: DbRoot,
     retirements: RwLock<BTreeMap<u32, Arc<Mutex<SessionWalRetirement>>>>,
     quarantined: Mutex<BTreeMap<u32, String>>,
     torn: Mutex<BTreeMap<u32, String>>,
@@ -146,10 +145,10 @@ impl Drop for UnpublishedHold<'_> {
 }
 
 impl SessionWalStore {
-    pub fn open(root: PathBuf, policy: ReplicationGatePolicy) -> Arc<Self> {
-        let _ = fs::create_dir_all(root.join("sessions"));
+    pub fn open(root: impl Root, policy: ReplicationGatePolicy) -> Arc<Self> {
+        let _ = fs::create_dir_all(root.path().join("sessions"));
         let store = Arc::new(Self {
-            root,
+            root: DbRoot::of(&root),
             retirements: RwLock::new(BTreeMap::new()),
             quarantined: Mutex::new(BTreeMap::new()),
             torn: Mutex::new(BTreeMap::new()),
@@ -166,7 +165,7 @@ impl SessionWalStore {
         store
     }
 
-    pub fn root(&self) -> &Path {
+    pub fn root(&self) -> &DbRoot {
         &self.root
     }
 
@@ -175,7 +174,7 @@ impl SessionWalStore {
     }
 
     fn load_retirements(&self) {
-        let dir = self.root.join("sessions");
+        let dir = self.root.path().join("sessions");
         let Ok(entries) = fs::read_dir(&dir) else {
             return;
         };
@@ -189,7 +188,7 @@ impl SessionWalStore {
             let Ok(id) = stem.parse::<u32>() else {
                 continue;
             };
-            let Ok(bytes) = fs::read(entry.path()) else {
+            let Ok(bytes) = sealed::read_whole(&self.root, &entry.path()) else {
                 continue;
             };
             let record = SessionWalRetirement::decode(&bytes).unwrap_or_default();
@@ -322,7 +321,11 @@ impl SessionWalStore {
         session: SessionId,
         record: &SessionWalRetirement,
     ) -> io::Result<()> {
-        crate::fsio::write_atomic(&retirement_path(&self.root, session), &record.encode())
+        sealed::write_whole(
+            &self.root,
+            &retirement_path(&self.root, session),
+            &record.encode(),
+        )
     }
 
     pub fn defer_persist(&self) -> bool {
@@ -441,7 +444,7 @@ impl SessionWalStore {
             }
         }
         if removed_any && limit == usize::MAX {
-            crate::fsio::sync_dir(&self.root.join("sessions"))?;
+            crate::fsio::sync_dir(&self.root.path().join("sessions"))?;
         }
         Ok(())
     }
@@ -485,7 +488,7 @@ impl SessionWalStore {
     /// onto the shards, so leftover 0.5.0 WALs and their markers can go.
     /// `Required` keeps a WAL until the replication gate covers it.
     pub fn gc_finished_logs(&self) -> io::Result<()> {
-        let dir = self.root.join("sessions");
+        let dir = self.root.path().join("sessions");
         if !dir.exists() {
             return Ok(());
         }

@@ -28,6 +28,19 @@ pub enum StorageError {
         stored: crate::kind::SystemKindNames,
         requested: crate::kind::SystemKindNames,
     },
+    /// The database is encrypted and `OpenOptions::encryption` is `None`
+    /// (D-050-90).
+    KeyRequired,
+    /// The key given is not this database's. Nothing was changed.
+    WrongKey,
+    /// The key provider could not reach its key. Nothing was changed.
+    KeyUnavailable(String),
+    /// `meta/keys.bin` and its copy `meta/keys.bak` are missing, damaged or
+    /// changed. Nothing was changed; put one back from a backup.
+    KeysDamaged(String),
+    /// Encryption was asked for and the database has none. An existing
+    /// database is copied into a new encrypted one, not changed in place.
+    NotEncrypted,
     Corrupt(String),
     Io(io::Error),
 }
@@ -48,6 +61,20 @@ impl std::fmt::Display for StorageError {
                 f,
                 "database reads system kinds as {stored:?} but was opened with {requested:?}; \
                  the rule is fixed when the database is created"
+            ),
+            StorageError::KeyRequired => {
+                f.write_str("the database is encrypted; open it with OpenOptions::encryption")
+            }
+            StorageError::WrongKey => f.write_str("the key does not open this database"),
+            StorageError::KeyUnavailable(why) => {
+                write!(f, "the database's key is unavailable: {why}")
+            }
+            StorageError::KeysDamaged(why) => {
+                write!(f, "the database's key files are unusable: {why}")
+            }
+            StorageError::NotEncrypted => f.write_str(
+                "the database is not encrypted, and an existing one is not encrypted in place; \
+                 make an encrypted copy with copy_database",
             ),
             StorageError::Corrupt(message) => f.write_str(message),
             StorageError::Io(err) => write!(f, "{err}"),

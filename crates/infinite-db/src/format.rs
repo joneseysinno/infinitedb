@@ -3,6 +3,7 @@
 //! with a leaf deeper than the base. A database is written as 7 only when its
 //! first shard splits, so an unsplit database stays readable by 6 builds.
 
+use crate::sealed::{self, Root};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -26,14 +27,19 @@ pub const FORMAT_VERSION_V9: u32 = 9;
 /// Some(true)`.
 pub const FORMAT_VERSION_V10: u32 = 10;
 
+/// An encrypted database (D-050-90): every other file but `meta/keys.bin` is
+/// sealed. A database is created as 11 and never moves here from an older
+/// format, so nothing in one was ever written in plain text.
+pub const FORMAT_VERSION_V11: u32 = 11;
+
 const FILE_NAME: &str = "format_version.bin";
 
-fn marker(root: &Path) -> std::path::PathBuf {
-    root.join("meta").join(FILE_NAME)
+fn marker(root: &(impl Root + ?Sized)) -> std::path::PathBuf {
+    root.path().join("meta").join(FILE_NAME)
 }
 
 /// `None` when the directory has no marker yet.
-pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
+pub fn read_format(root: &(impl Root + ?Sized)) -> io::Result<Option<u32>> {
     let path = marker(root);
     if !path.exists() {
         return Ok(None);
@@ -50,10 +56,10 @@ pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
 
 /// Write format 6 when the directory has no marker. A database that already
 /// carries 6 or 7 is left untouched.
-pub fn ensure_v6(root: &Path) -> io::Result<()> {
+pub fn ensure_v6(root: &(impl Root + ?Sized)) -> io::Result<()> {
     if matches!(
         read_format(root)?,
-        Some(FORMAT_VERSION_V6..=FORMAT_VERSION_V10)
+        Some(FORMAT_VERSION_V6..=FORMAT_VERSION_V11)
     ) {
         return Ok(());
     }
@@ -62,7 +68,7 @@ pub fn ensure_v6(root: &Path) -> io::Result<()> {
 
 /// Write format 7, before the first split commits, so a 6 build refuses a
 /// database whose ids no longer route by `hash % shard_count`.
-pub fn ensure_v7(root: &Path) -> io::Result<()> {
+pub fn ensure_v7(root: &(impl Root + ?Sized)) -> io::Result<()> {
     if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V7) {
         return Ok(());
     }
@@ -70,7 +76,7 @@ pub fn ensure_v7(root: &Path) -> io::Result<()> {
 }
 
 /// Write format 8 before the first codec version 3 claim is stored.
-pub fn ensure_v8(root: &Path) -> io::Result<()> {
+pub fn ensure_v8(root: &(impl Root + ?Sized)) -> io::Result<()> {
     if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V8) {
         return Ok(());
     }
@@ -78,26 +84,43 @@ pub fn ensure_v8(root: &Path) -> io::Result<()> {
 }
 
 /// Write format 9 before the first compressed block is written.
-pub fn ensure_v9(root: &Path) -> io::Result<()> {
+pub fn ensure_v9(root: &(impl Root + ?Sized)) -> io::Result<()> {
     if read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V9) {
         return Ok(());
     }
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V9.to_le_bytes())
 }
 
+/// Mark a new plain database as format 10 before it has any file.
+pub(crate) fn write_v10(root: &(impl Root + ?Sized)) -> io::Result<()> {
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V10.to_le_bytes())
+}
+
+/// Mark a new database as encrypted. Its keys are on disk before this.
+pub(crate) fn write_v11(root: &(impl Root + ?Sized)) -> io::Result<()> {
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V11.to_le_bytes())
+}
+
+/// Whether the database at `root` is encrypted. One that has keys but not
+/// the format is too: its creation or its marker was cut short.
+pub(crate) fn is_encrypted(root: &(impl Root + ?Sized)) -> io::Result<bool> {
+    Ok(read_format(root)? == Some(FORMAT_VERSION_V11)
+        || crate::encryption::keys_path(root).exists())
+}
+
 /// Whether the database at `root` checksums its logs and state files.
-pub(crate) fn is_checked(root: &Path) -> io::Result<bool> {
+pub(crate) fn is_checked(root: &(impl Root + ?Sized)) -> io::Result<bool> {
     Ok(read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V10))
 }
 
-fn pending_checks(root: &Path) -> std::path::PathBuf {
-    root.join("meta").join("checksums.pending")
+fn pending_checks(root: &(impl Root + ?Sized)) -> std::path::PathBuf {
+    root.path().join("meta").join("checksums.pending")
 }
 
 /// Write format 10, so an older build refuses the database from here on.
 /// Until [`finish_checks`], files without a checksum are still accepted, so
 /// a crash in the middle leaves a database that opens and carries on.
-pub(crate) fn begin_checks(root: &Path) -> io::Result<()> {
+pub(crate) fn begin_checks(root: &(impl Root + ?Sized)) -> io::Result<()> {
     if is_checked(root)? {
         return Ok(());
     }
@@ -106,12 +129,12 @@ pub(crate) fn begin_checks(root: &Path) -> io::Result<()> {
 }
 
 /// Whether files from before format 10 are still being rewritten.
-pub(crate) fn checks_pending(root: &Path) -> bool {
+pub(crate) fn checks_pending(root: &(impl Root + ?Sized)) -> bool {
     pending_checks(root).exists()
 }
 
 /// Every file has its checksum.
-pub(crate) fn finish_checks(root: &Path) -> io::Result<()> {
+pub(crate) fn finish_checks(root: &(impl Root + ?Sized)) -> io::Result<()> {
     crate::fsio::remove_file(&pending_checks(root)).map(|_| ())
 }
 
@@ -120,20 +143,27 @@ const STATE_SUM: usize = 8;
 
 /// Replace the state file `path` of the database at `root`. From format 10
 /// it ends in a checksum and a tag that says so.
-pub(crate) fn write_state(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if !is_checked(root)? {
-        return crate::fsio::write_atomic(path, bytes);
+pub(crate) fn write_state(
+    root: &(impl Root + ?Sized),
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if root.vault().is_some() || !is_checked(root)? {
+        return sealed::write_whole(root, path, bytes);
     }
     let mut out = Vec::with_capacity(bytes.len() + STATE_SUM + STATE_TAG.len());
     out.extend_from_slice(bytes);
     out.extend_from_slice(&blake3::hash(bytes).as_bytes()[..STATE_SUM]);
     out.extend_from_slice(STATE_TAG);
-    crate::fsio::write_atomic(path, &out)
+    sealed::write_whole(root, path, &out)
 }
 
 /// What [`write_state`] was given, once its checksum agrees.
-pub(crate) fn read_state(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = fs::read(path)?;
+pub(crate) fn read_state(root: &(impl Root + ?Sized), path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = sealed::read_whole(root, path)?;
+    if root.vault().is_some() {
+        return Ok(bytes);
+    }
     let damaged = |what: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -157,11 +187,11 @@ pub(crate) fn read_state(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Give the state files from before format 10 their checksums.
-pub(crate) fn check_state_files(root: &Path) -> io::Result<()> {
+pub(crate) fn check_state_files(root: &(impl Root + ?Sized)) -> io::Result<()> {
     let mut paths = vec![
         crate::persisted_counters::counters_path(root),
-        root.join("branches").join("registry.bin"),
-        root.join("meta").join(SYSTEM_KINDS_FILE),
+        root.path().join("branches").join("registry.bin"),
+        root.path().join("meta").join(SYSTEM_KINDS_FILE),
         crate::replica::replica_path(root),
         crate::replica::WriterMap::path(root),
     ];
@@ -176,17 +206,17 @@ pub(crate) fn check_state_files(root: &Path) -> io::Result<()> {
 
 const SHARD_COUNT_FILE: &str = "shard_count.bin";
 
-fn shard_count_marker(root: &Path) -> std::path::PathBuf {
-    root.join("meta").join(SHARD_COUNT_FILE)
+fn shard_count_marker(root: &(impl Root + ?Sized)) -> std::path::PathBuf {
+    root.path().join("meta").join(SHARD_COUNT_FILE)
 }
 
 /// The recorded shard count, if the database has one.
-pub fn read_shard_count(root: &Path) -> io::Result<Option<usize>> {
+pub fn read_shard_count(root: &(impl Root + ?Sized)) -> io::Result<Option<usize>> {
     let path = shard_count_marker(root);
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(path)?;
+    let bytes = sealed::read_whole(root, &path)?;
     let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -204,8 +234,8 @@ pub fn read_shard_count(root: &Path) -> io::Result<Option<usize>> {
 
 /// The lowest shard count the files under `shards/` allow: one past the
 /// highest shard index that has a tail log or a block directory.
-fn shard_floor(root: &Path) -> io::Result<usize> {
-    let dir = root.join("shards");
+fn shard_floor(root: &(impl Root + ?Sized)) -> io::Result<usize> {
+    let dir = root.path().join("shards");
     if !dir.exists() {
         return Ok(0);
     }
@@ -232,13 +262,13 @@ const SYSTEM_KINDS_FILE: &str = "system_kinds.bin";
 /// record is written only when the rule differs, so such a database stays
 /// byte-identical.
 pub(crate) fn settle_system_kind_names(
-    root: &Path,
+    root: &(impl Root + ?Sized),
     requested: Option<crate::kind::SystemKindNames>,
     creating: bool,
 ) -> Result<crate::kind::SystemKindNames, crate::storage_error::StorageError> {
     use crate::kind::SystemKindNames;
     use crate::storage_error::StorageError;
-    let path = root.join("meta").join(SYSTEM_KINDS_FILE);
+    let path = root.path().join("meta").join(SYSTEM_KINDS_FILE);
     let stored = if path.exists() {
         let bytes = read_state(root, &path)?;
         let [byte] = bytes.as_slice() else {
@@ -274,7 +304,7 @@ pub(crate) fn settle_system_kind_names(
 }
 
 pub(crate) fn settle_shard_count(
-    root: &Path,
+    root: &(impl Root + ?Sized),
     requested: usize,
 ) -> Result<(), crate::storage_error::StorageError> {
     use crate::storage_error::StorageError;
@@ -293,6 +323,6 @@ pub(crate) fn settle_shard_count(
     }
     let count = u32::try_from(requested)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shard_count exceeds u32"))?;
-    crate::fsio::write_atomic(&shard_count_marker(root), &count.to_le_bytes())?;
+    sealed::write_whole(root, &shard_count_marker(root), &count.to_le_bytes())?;
     Ok(())
 }

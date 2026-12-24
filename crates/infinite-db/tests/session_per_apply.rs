@@ -29,8 +29,9 @@ fn apply(db: &Database, id: u128) -> u32 {
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn counters_session(root: &std::path::Path) -> u32 {
-    let bytes = std::fs::read(root.join("counters.bin")).unwrap();
-    u32::from_le_bytes(bytes[40..44].try_into().unwrap())
+    let root = infinite_db::open::testing_root(root);
+    let counters = infinite_db::persisted_counters::load_counters(&root);
+    counters.unwrap().next_session
 }
 
 #[test]

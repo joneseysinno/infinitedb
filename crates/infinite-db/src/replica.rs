@@ -19,9 +19,10 @@
 //! nothing may be added to one. Each import therefore mints a new session
 //! for every writer it brings new claims of (D-050-65).
 
+use crate::sealed::Root;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::claim::{Claim, ClaimOrigin, RevisionUse};
 use crate::engine_error::EngineError;
@@ -84,11 +85,11 @@ pub(crate) struct WriterMap {
 }
 
 impl WriterMap {
-    pub(crate) fn path(root: &Path) -> PathBuf {
-        root.join("meta").join("writers.bin")
+    pub(crate) fn path(root: &(impl Root + ?Sized)) -> PathBuf {
+        root.path().join("meta").join("writers.bin")
     }
 
-    pub(crate) fn load(root: &Path) -> io::Result<Self> {
+    pub(crate) fn load(root: &(impl Root + ?Sized)) -> io::Result<Self> {
         let bytes = match crate::format::read_state(root, &Self::path(root)) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -123,7 +124,7 @@ impl WriterMap {
         Ok(map)
     }
 
-    pub(crate) fn save(&self, root: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, root: &(impl Root + ?Sized)) -> io::Result<()> {
         let mut entries: Vec<(&Writer, &SessionId)> = self
             .to_local
             .iter()
@@ -193,12 +194,12 @@ fn true_form(
     Ok((claim.with_origin(None), writers))
 }
 
-pub(crate) fn replica_path(root: &Path) -> PathBuf {
-    root.join("meta").join("replica_id.bin")
+pub(crate) fn replica_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("replica_id.bin")
 }
 
 /// This database's replica id, minting and saving it the first time.
-pub(crate) fn load_or_mint_replica(root: &Path) -> io::Result<ReplicaId> {
+pub(crate) fn load_or_mint_replica(root: &(impl Root + ?Sized)) -> io::Result<ReplicaId> {
     match crate::format::read_state(root, &replica_path(root)) {
         Ok(bytes) => {
             let bytes: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {

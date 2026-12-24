@@ -258,6 +258,9 @@ fn marker(dir: &std::path::Path) -> u32 {
 
 #[test]
 fn the_first_version_3_claim_raises_the_format_marker_to_8() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     // Plain blocks, so the database starts below 8 (D-050-63).
     let plain = infinite_db::open::OpenOptions {

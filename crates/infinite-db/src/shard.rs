@@ -10,8 +10,8 @@
 //! session logs hold everything after the freeze and recovery needs no rule
 //! for a half-sealed tail.
 
+use crate::sealed::{DbRoot, Root};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -34,7 +34,7 @@ use crate::shard_view::{RevisionList, ShardView, ShardViewHandle, relocated};
 pub static TEST_SHARD_FLUSH_FSYNC_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub struct ShardState {
-    root: PathBuf,
+    root: DbRoot,
     shard: u16,
     blocks: Vec<SealedBlock>,
     tail: LiveTail,
@@ -97,7 +97,7 @@ impl ShardState {
     /// that a block holds is dropped.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
-        root: &Path,
+        root: &(impl Root + ?Sized),
         shard: u16,
         loaded: ShardBlocks,
         mut tail: Vec<Claim>,
@@ -122,7 +122,7 @@ impl ShardState {
         // Past every block file, readable or quarantined (M6).
         let next_local = newest_local.unwrap_or(0).saturating_add(1);
         let state = Self {
-            root: root.to_path_buf(),
+            root: DbRoot::of(root),
             shard,
             blocks,
             tail,
@@ -442,7 +442,7 @@ impl ShardState {
 
 /// Everything a seal needs, so that it can run on any thread.
 struct SealJob {
-    root: PathBuf,
+    root: DbRoot,
     shard: u16,
     local: u64,
     window: Option<Arc<crate::durability::DurabilityWindow>>,

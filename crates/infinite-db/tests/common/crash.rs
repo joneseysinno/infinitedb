@@ -49,7 +49,8 @@ pub fn die(db: infinite_db::Database) {
 
 /// Record the lengths a later crash is allowed to keep.
 pub fn capture_checkpointed(root: &Path) {
-    if let Ok(Some(record)) = infinite_db::checkpoint::load(root) {
+    if let Ok(Some(record)) = infinite_db::checkpoint::load(&infinite_db::open::testing_root(root))
+    {
         let mut shards = BTreeMap::new();
         for (index, len) in record.shards {
             shards.insert(index, len);
@@ -125,7 +126,8 @@ fn apply_capture(root: &Path, captured: &Captured) {
 /// Drop every byte that a checkpoint has not fsynced: shard tails past
 /// their checkpointed length and `commits.bin` past its checkpointed length.
 pub fn lose_unsynced(root: &Path) {
-    if let Ok(Some(record)) = infinite_db::checkpoint::load(root) {
+    if let Ok(Some(record)) = infinite_db::checkpoint::load(&infinite_db::open::testing_root(root))
+    {
         let mut shards = BTreeMap::new();
         for (index, len) in record.shards {
             shards.insert(index, len);

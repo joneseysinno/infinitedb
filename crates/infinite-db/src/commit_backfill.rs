@@ -8,9 +8,10 @@
 //! know. This module lists those claims, takes the boundaries once, and
 //! keeps a mark that they were reconstructed and not observed.
 
+use crate::sealed::{self, Root};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::commit_log::CommitRecord;
@@ -256,11 +257,11 @@ fn with_past_commits(records: Vec<CommitRecord>, spans: &[CommitSpan]) -> Vec<Co
     out
 }
 
-fn marks_path(root: &Path) -> PathBuf {
-    root.join("meta").join("reconstructed_commits.bin")
+fn marks_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("reconstructed_commits.bin")
 }
 
-fn write_marks(root: &Path, marks: &[CommitSpan]) -> io::Result<()> {
+fn write_marks(root: &(impl Root + ?Sized), marks: &[CommitSpan]) -> io::Result<()> {
     let mut bytes = Vec::from(MAGIC.as_slice());
     for mark in marks {
         bytes.extend_from_slice(&mark.session.0.to_le_bytes());
@@ -269,11 +270,11 @@ fn write_marks(root: &Path, marks: &[CommitSpan]) -> io::Result<()> {
     }
     let hash = blake3::hash(&bytes);
     bytes.extend_from_slice(hash.as_bytes());
-    crate::fsio::write_atomic(&marks_path(root), &bytes)
+    sealed::write_whole(root, &marks_path(root), &bytes)
 }
 
-fn read_marks(root: &Path) -> io::Result<Vec<CommitSpan>> {
-    let bytes = match std::fs::read(marks_path(root)) {
+fn read_marks(root: &(impl Root + ?Sized)) -> io::Result<Vec<CommitSpan>> {
+    let bytes = match sealed::read_whole(root, &marks_path(root)) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),

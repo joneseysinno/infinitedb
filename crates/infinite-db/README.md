@@ -74,6 +74,11 @@ by RAM, and open time grows with the ledger. That is the embedded trade-off;
 `memory_gate` records the bytes per claim. `export_claims` and
 `query_operation_errors` scan every claim.
 
+`OpenOptions::encryption` encrypts a new database's files under a master key
+that you keep: without it the ledger and its backups cannot be read, by you
+either. See the `encryption` module. The `server` feature's connections are not
+encrypted by this.
+
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue
 returns `Busy`. Without `ServerConfig::auth` every connection gets the bind

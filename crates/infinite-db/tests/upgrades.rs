@@ -54,6 +54,9 @@ fn assert_cut(db: &InfiniteDb, revision: &Claim) {
 
 #[test]
 fn every_published_version_opens_with_all_its_claims() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     for version in VERSIONS {
         let dir = ledger(version);
         for _ in 0..2 {
@@ -67,6 +70,9 @@ fn every_published_version_opens_with_all_its_claims() {
 
 #[test]
 fn every_published_version_can_take_checksums() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     for version in VERSIONS {
         let dir = ledger(version);
         let read = |log_checksums| {
@@ -85,6 +91,9 @@ fn every_published_version_can_take_checksums() {
 
 #[test]
 fn versions_with_a_commit_log_answer_for_every_commit() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     for version in ["0.5.1", "0.6.0", "0.6.1"] {
         let dir = ledger(version);
         let db = InfiniteDb::open(dir.path()).unwrap();
@@ -97,6 +106,9 @@ fn versions_with_a_commit_log_answer_for_every_commit() {
 
 #[test]
 fn commits_from_before_the_log_are_recorded_once_and_then_exact() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = ledger("0.5.0");
     let db = InfiniteDb::open(dir.path()).unwrap();
     let history = db.history(hub(), ReadView::Live);
@@ -146,6 +158,9 @@ fn commits_from_before_the_log_are_recorded_once_and_then_exact() {
 /// it. Recording the past mends those cuts too.
 #[test]
 fn a_log_rebuilt_without_the_past_gains_it() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = ledger("0.5.0");
     drop(InfiniteDb::open(dir.path()).unwrap());
     let mut records = commit_log::load(dir.path()).unwrap();
@@ -170,6 +185,9 @@ fn a_log_rebuilt_without_the_past_gains_it() {
 
 #[test]
 fn a_missing_commit_log_is_refused_until_it_is_repaired() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = ledger("0.6.1");
     drop(InfiniteDb::open(dir.path()).unwrap());
     let log = dir.path().join("meta/commits.bin");

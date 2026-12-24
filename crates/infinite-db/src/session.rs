@@ -5,8 +5,8 @@
 //! and watermark. Minting a session id takes the counter lock; appending a
 //! claim does not.
 
+use crate::sealed::{DbRoot, Root};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -316,7 +316,7 @@ pub struct SessionWatermarks {
     counters: Mutex<PersistedCounters>,
     /// Changed only while `counters` is held.
     lease: Mutex<SessionLease>,
-    counters_root: PathBuf,
+    counters_root: DbRoot,
     /// Commits made stable so far. A capture that sees it move starts over
     /// (D-050-64).
     retired_commits: AtomicU64,
@@ -364,7 +364,7 @@ impl SessionWatermarks {
         &self.stamp_floor
     }
 
-    pub fn open(root: &Path) -> std::io::Result<Arc<Self>> {
+    pub fn open(root: &(impl Root + ?Sized)) -> std::io::Result<Arc<Self>> {
         let mut counters = persisted_counters::load_counters(root)?;
         if counters.next_session == 0 {
             counters.next_session = 1;
@@ -387,7 +387,7 @@ impl SessionWatermarks {
                 end: counters.next_session,
             }),
             counters: Mutex::new(counters),
-            counters_root: root.to_path_buf(),
+            counters_root: DbRoot::of(root),
             retired_commits: AtomicU64::new(0),
             stamp_floor: StampFloor::default(),
         }))
@@ -772,12 +772,7 @@ impl SessionInner {
             self.watermarks.fold(self.id);
             return Ok(());
         }
-        let wal = self
-            .store
-            .root()
-            .join("sessions")
-            .join(format!("{}.wal", self.id.0));
-        if wal.exists() && wal.metadata().map(|meta| meta.len()).unwrap_or(0) > HEADER_LEN {
+        if crate::session_wal::has_frames(self.store.root(), self.id) {
             // A checkpointed intent that did not finish publishing stays for
             // recovery. The log file staying does not stop the fold: once no
             // revision is outstanding, nothing more of this session can be

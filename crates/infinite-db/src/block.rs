@@ -22,6 +22,7 @@
 //! shard view names the block that holds it (D-050-51). The block file still
 //! stores the sorted id list, which decode checks against the claims.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -30,6 +31,7 @@ use arc_swap::ArcSwapOption;
 use crate::block_cache::BlockCache;
 use crate::claim::{Claim, Endpoint};
 use crate::ids::{NodeId, RevisionId};
+use crate::sealed::FileCipher;
 
 /// Encoded bytes a page aims for. A page ends at the first record past it,
 /// so a page holds at least one claim.
@@ -65,53 +67,39 @@ pub struct Layout {
     pub ordinary_pages: usize,
     /// Place claims by `(id, revision)`, with their offsets in the block.
     places: Box<[(NodeId, RevisionId, u32)]>,
+    /// Opens the pages of an encrypted block (D-050-91).
+    pub(crate) cipher: Option<FileCipher>,
 }
 
 impl Layout {
     /// Cut `block`'s claims into pages. `spans[i]` is the byte offset and
     /// length (prefix included) of claim `i`'s record in `file`.
     pub fn build(block: &DecodedBlock, spans: &[(u64, u32)], file: &[u8]) -> Self {
-        debug_assert_eq!(spans.len(), block.len());
         let mut pages = Vec::new();
         let mut ordinary_pages = 0;
-        let mut start = 0usize;
-        while start < block.len() {
-            let limit = if start < block.place_from {
-                block.place_from
-            } else {
-                block.len()
-            };
-            let mut end = start;
-            let mut bytes = 0usize;
-            while end < limit && (end == start || bytes < PAGE_BYTES) {
-                bytes += spans[end].1 as usize;
-                end += 1;
-            }
-            let offset = spans[start].0;
-            let len = (spans[end - 1].0 + u64::from(spans[end - 1].1) - offset) as u32;
-            let at = offset as usize;
-            let hash = blake3::hash(&file[at..at + len as usize]);
+        for run in page_runs(block, spans) {
+            let hash = blake3::hash(&file[run.bytes.clone()]);
             let mut sum = [0u8; 16];
             sum.copy_from_slice(&hash.as_bytes()[..16]);
-            let claim = &block.claims[start];
+            let claim = &block.claims[run.claims.start];
             pages.push(PageRef {
                 first: (claim.id(), claim.revision()),
-                start: start as u32,
-                count: (end - start) as u32,
-                offset,
-                len,
+                start: run.claims.start as u32,
+                count: run.claims.len() as u32,
+                offset: run.bytes.start as u64,
+                len: run.bytes.len() as u32,
                 sum,
                 raw_len: 0,
             });
-            if end <= block.place_from {
+            if run.claims.end <= block.place_from {
                 ordinary_pages = pages.len();
             }
-            start = end;
         }
         Self {
             pages: pages.into_boxed_slice(),
             ordinary_pages,
             places: block.places.clone(),
+            cipher: None,
         }
     }
 
@@ -119,13 +107,35 @@ impl Layout {
     /// claim, claim count, and the file range of its compressed bytes, with
     /// its decompressed length.
     pub fn from_pages(block: &DecodedBlock, pages: &[CompressedPage], file: &[u8]) -> Self {
-        let mut out = Vec::with_capacity(pages.len());
-        let mut ordinary_pages = 0;
-        for page in pages {
+        Self::from_pages_with(block, pages, |page| {
             let at = page.offset as usize;
             let hash = blake3::hash(&file[at..at + page.len as usize]);
             let mut sum = [0u8; 16];
             sum.copy_from_slice(&hash.as_bytes()[..16]);
+            sum
+        })
+    }
+
+    /// The layout of an encrypted block, whose pages carry their own check.
+    pub(crate) fn sealed(
+        block: &DecodedBlock,
+        pages: &[CompressedPage],
+        cipher: FileCipher,
+    ) -> Self {
+        Self {
+            cipher: Some(cipher),
+            ..Self::from_pages_with(block, pages, |_| [0; 16])
+        }
+    }
+
+    fn from_pages_with(
+        block: &DecodedBlock,
+        pages: &[CompressedPage],
+        sum: impl Fn(&CompressedPage) -> [u8; 16],
+    ) -> Self {
+        let mut out = Vec::with_capacity(pages.len());
+        let mut ordinary_pages = 0;
+        for page in pages {
             let claim = &block.claims[page.start as usize];
             out.push(PageRef {
                 first: (claim.id(), claim.revision()),
@@ -133,7 +143,7 @@ impl Layout {
                 count: page.count,
                 offset: page.offset,
                 len: page.len,
-                sum,
+                sum: sum(page),
                 raw_len: page.raw_len,
             });
             if (page.start + page.count) as usize <= block.place_from {
@@ -144,6 +154,7 @@ impl Layout {
             pages: out.into_boxed_slice(),
             ordinary_pages,
             places: block.places.clone(),
+            cipher: None,
         }
     }
 
@@ -184,6 +195,41 @@ impl Layout {
         out.dedup();
         out
     }
+}
+
+/// The claims of one page, and the bytes of their records.
+pub(crate) struct PageRun {
+    pub(crate) claims: Range<usize>,
+    pub(crate) bytes: Range<usize>,
+}
+
+/// Cut `block`'s claims into pages. `spans[i]` is the byte offset and length
+/// (prefix included) of claim `i`'s record, one after another.
+pub(crate) fn page_runs(block: &DecodedBlock, spans: &[(u64, u32)]) -> Vec<PageRun> {
+    debug_assert_eq!(spans.len(), block.len());
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < block.len() {
+        let limit = if start < block.place_from {
+            block.place_from
+        } else {
+            block.len()
+        };
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < limit && (end == start || bytes < PAGE_BYTES) {
+            bytes += spans[end].1 as usize;
+            end += 1;
+        }
+        let from = spans[start].0 as usize;
+        let to = spans[end - 1].0 as usize + spans[end - 1].1 as usize;
+        runs.push(PageRun {
+            claims: start..end,
+            bytes: from..to,
+        });
+        start = end;
+    }
+    runs
 }
 
 /// Where one compressed page sits in a block file.
@@ -411,7 +457,7 @@ impl SealedBlock {
             return pinned;
         }
         let store = self.store();
-        match crate::block_codec::read_decoded(&store.path, self.0.id) {
+        match crate::block_codec::read_stored(&store.path, self.0.id, &store.layout) {
             Ok(decoded) => Arc::new(decoded),
             Err(err) => self.unreadable(&err),
         }
@@ -485,7 +531,7 @@ impl SealedBlock {
         store
             .cache
             .get_or_load((self.0.id, page as u32), || {
-                crate::block_codec::read_page(&store.path, at)
+                crate::block_codec::read_page_with(&store.path, at, store.layout.cipher.as_ref())
             })
             .unwrap_or_else(|err| self.unreadable(&err))
     }

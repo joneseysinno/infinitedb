@@ -22,9 +22,10 @@
 //! One worker owns the file. Writers send a record and do not take a lock
 //! shared with writers of unrelated ids.
 
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,7 @@ pub struct CommitRecord {
     pub vector: VersionVector,
 }
 
+#[derive(PartialEq, Eq)]
 struct Stored {
     session: SessionId,
     first: RevisionId,
@@ -88,18 +90,18 @@ pub struct CommitLog {
 
 impl CommitLog {
     /// Open the log with a thread of its own.
-    pub fn open(root: &Path) -> io::Result<Self> {
+    pub fn open(root: &(impl Root + ?Sized)) -> io::Result<Self> {
         Self::open_in(root, &TaskPool::start("commit-log", 1)?)
     }
 
     /// Open the log on `pool`'s threads (D-050-70).
-    pub(crate) fn open_in(root: &Path, pool: &Arc<TaskPool>) -> io::Result<Self> {
-        let dir = root.join("meta");
+    pub(crate) fn open_in(root: &(impl Root + ?Sized), pool: &Arc<TaskPool>) -> io::Result<Self> {
+        let dir = root.path().join("meta");
         crate::fsio::create_dir_all(&dir)?;
         discard_tmp(root);
         let path = dir.join("commits.bin");
         let records = if path.exists() {
-            read_records(&path, None)?
+            read_records(root, None)?
         } else {
             Vec::new()
         };
@@ -108,9 +110,9 @@ impl CommitLog {
         let (task, stopped) = Task::new(pool);
         task.install(LogWorker {
             current: replay(&records, records.len()),
-            file: open_log(&path).ok(),
+            file: open_log(root).ok(),
             rx,
-            path,
+            root: DbRoot::of(root),
             records,
             failed: Arc::clone(&async_failed),
         });
@@ -224,11 +226,11 @@ impl Drop for CommitLog {
 
 struct LogWorker {
     rx: Receiver<Cmd>,
-    path: PathBuf,
+    root: DbRoot,
     records: Vec<Stored>,
     /// The vector after the last record.
     current: VersionVector,
-    file: Option<File>,
+    file: Option<LogFile>,
     failed: Arc<AtomicBool>,
 }
 
@@ -236,7 +238,7 @@ impl Worker for LogWorker {
     fn step(&mut self) -> Step {
         let Self {
             rx,
-            path,
+            root,
             records,
             current,
             file,
@@ -276,7 +278,7 @@ impl Worker for LogWorker {
                 let result = match file.as_mut() {
                     Some(file) => {
                         note_commit_fsync();
-                        file.sync_all()
+                        file.file.sync_all()
                     }
                     None => Err(broken()),
                 };
@@ -286,13 +288,9 @@ impl Worker for LogWorker {
                 // Windows cannot rename over a file this process still holds.
                 *file = None;
                 let result = (|| {
-                    let root = path
-                        .parent()
-                        .and_then(|meta| meta.parent())
-                        .unwrap_or_else(|| Path::new("."));
                     rewrite(root, &next)?;
                     let stored = stored_from_records(&next);
-                    *file = Some(open_log(path)?);
+                    *file = Some(open_log(root)?);
                     Ok(stored)
                 })();
                 match result {
@@ -302,7 +300,7 @@ impl Worker for LogWorker {
                         let _ = done.send(Ok(()));
                     }
                     Err(err) => {
-                        *file = open_log(path).ok();
+                        *file = open_log(root).ok();
                         let _ = done.send(Err(err));
                     }
                 }
@@ -330,44 +328,73 @@ impl Worker for LogWorker {
     }
 }
 
-fn open_log(path: &Path) -> io::Result<File> {
+/// The log, open for appending.
+struct LogFile {
+    file: File,
+    cipher: Option<FileCipher>,
+}
+
+fn log_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("commits.bin")
+}
+
+/// The bytes a new log starts with, and its cipher when it is sealed.
+fn fresh(root: &(impl Root + ?Sized)) -> io::Result<(Vec<u8>, Option<FileCipher>)> {
+    Ok(
+        match sealed::start(root, &log_path(root), FileKind::CommitLog)? {
+            Some((header, cipher)) => (header.to_vec(), Some(cipher)),
+            None => (MAGIC_V3.to_vec(), None),
+        },
+    )
+}
+
+fn open_log(root: &(impl Root + ?Sized)) -> io::Result<LogFile> {
+    let path = &log_path(root);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
         .open(path)?;
-    if file.metadata()?.len() == 0 {
-        file.write_all(MAGIC_V3)?;
+    let cipher = if file.metadata()?.len() == 0 {
+        let (start, cipher) = fresh(root)?;
+        file.write_all(&start)?;
         file.sync_all()?;
         crate::fsio::sync_parent(path)?;
-    }
-    Ok(file)
+        cipher
+    } else {
+        let mut start = Vec::new();
+        Read::by_ref(&mut file)
+            .take(sealed::HEADER as u64)
+            .read_to_end(&mut start)?;
+        sealed::cipher(root, path, FileKind::CommitLog, &start)?
+    };
+    Ok(LogFile { file, cipher })
 }
 
-fn tmp_path(root: &Path) -> PathBuf {
-    root.join("meta").join("commits.bin.tmp")
+fn tmp_path(root: &(impl Root + ?Sized)) -> PathBuf {
+    root.path().join("meta").join("commits.bin.tmp")
 }
 
 /// Drop an interrupted rewrite. The previous `commits.bin` is intact.
-pub fn discard_tmp(root: &Path) {
+pub fn discard_tmp(root: &(impl Root + ?Sized)) {
     let tmp = tmp_path(root);
     if tmp.exists() {
         let _ = fs::remove_file(tmp);
     }
 }
 
-fn fsync_meta_dir(root: &Path) -> io::Result<()> {
-    crate::fsio::sync_dir(&root.join("meta"))
+fn fsync_meta_dir(root: &(impl Root + ?Sized)) -> io::Result<()> {
+    crate::fsio::sync_dir(&root.path().join("meta"))
 }
 
 /// Replace `meta/commits.bin` with `records`. Recovery uses this after
 /// rebuilding a lagging log from session WALs. The rewrite is atomic:
 /// tmp, fsync, rename. The `CommitLog` worker is not open yet.
-pub fn rewrite(root: &Path, records: &[CommitRecord]) -> io::Result<()> {
-    let dir = root.join("meta");
+pub fn rewrite(root: &(impl Root + ?Sized), records: &[CommitRecord]) -> io::Result<()> {
+    let dir = root.path().join("meta");
     crate::fsio::create_dir_all(&dir)?;
     let tmp = tmp_path(root);
-    let bytes = encode_v2(records);
+    let bytes = encode_log(root, records)?;
     {
         let mut file = OpenOptions::new()
             .create(true)
@@ -382,16 +409,23 @@ pub fn rewrite(root: &Path, records: &[CommitRecord]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load(root: &Path) -> io::Result<Vec<CommitRecord>> {
+pub fn load(root: &(impl Root + ?Sized)) -> io::Result<Vec<CommitRecord>> {
     load_with_floor(root, None)
 }
 
-pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<CommitRecord>> {
-    let path = root.join("meta").join("commits.bin");
+pub fn load_with_floor(
+    root: &(impl Root + ?Sized),
+    synced_len: Option<u64>,
+) -> io::Result<Vec<CommitRecord>> {
+    let path = root.path().join("meta").join("commits.bin");
     if !path.exists() {
         // A checkpoint that counted records says there was a file. Going on
         // without it would lose every commit's cut in silence (D-050-67).
-        if synced_len.is_some_and(|len| len > MAGIC_V3.len() as u64) {
+        let start = match root.vault() {
+            Some(_) => sealed::HEADER,
+            None => MAGIC_V3.len(),
+        };
+        if synced_len.is_some_and(|len| len > start as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "commits.bin is missing; restore it, or accept the loss with \
@@ -400,13 +434,28 @@ pub fn load_with_floor(root: &Path, synced_len: Option<u64>) -> io::Result<Vec<C
         }
         return Ok(Vec::new());
     }
-    let stored = read_records(&path, synced_len)?;
+    let stored = read_records(root, synced_len)?;
     Ok(records_to_public(&stored))
+}
+
+/// Write the records of `old` as the log of `new`. Returns whether they read
+/// back the same.
+pub(crate) fn copy(old: &impl Root, new: &impl Root) -> io::Result<bool> {
+    let len = fs::metadata(log_path(old))?.len();
+    let records = read_records(old, Some(len))?;
+    let (mut bytes, cipher) = fresh(new)?;
+    let mut nonces = Nonces::new(records.len());
+    for record in &records {
+        let at = bytes.len() as u64;
+        put_record(&mut bytes, record, cipher.as_ref(), at, &mut nonces)?;
+    }
+    crate::fsio::write_atomic(&log_path(new), &bytes)?;
+    Ok(read_records(new, Some(bytes.len() as u64))? == records)
 }
 
 /// Write back the records that still read and move the checkpoint's floor
 /// to them. Returns how many there are.
-pub(crate) fn repair(root: &Path) -> io::Result<usize> {
+pub(crate) fn repair(root: &(impl Root + ?Sized)) -> io::Result<usize> {
     let checkpoint = crate::checkpoint::load(root)?;
     let records = match load(root) {
         Err(err) if err.kind() == io::ErrorKind::InvalidData => Vec::new(),
@@ -422,8 +471,8 @@ pub(crate) fn repair(root: &Path) -> io::Result<usize> {
 
 /// If `commits.bin` is a v1 or v2 file, rewrite it as v3. Returns true when
 /// a conversion ran, so the caller can ignore a stale checkpoint length.
-pub fn convert_old_if_needed(root: &Path) -> io::Result<bool> {
-    let path = root.join("meta").join("commits.bin");
+pub fn convert_old_if_needed(root: &(impl Root + ?Sized)) -> io::Result<bool> {
+    let path = root.path().join("meta").join("commits.bin");
     if !path.exists() {
         return Ok(false);
     }
@@ -466,13 +515,14 @@ fn stored_from_records(records: &[CommitRecord]) -> Vec<Stored> {
     stored
 }
 
-fn encode_v2(records: &[CommitRecord]) -> Vec<u8> {
-    let mut bytes = Vec::from(MAGIC_V3.as_slice());
-    let stored = stored_from_records(records);
-    for record in &stored {
-        write_record_v2(&mut bytes, record);
+fn encode_log(root: &(impl Root + ?Sized), records: &[CommitRecord]) -> io::Result<Vec<u8>> {
+    let (mut bytes, cipher) = fresh(root)?;
+    let mut nonces = Nonces::new(records.len());
+    for record in &stored_from_records(records) {
+        let at = bytes.len() as u64;
+        put_record(&mut bytes, record, cipher.as_ref(), at, &mut nonces)?;
     }
-    bytes
+    Ok(bytes)
 }
 
 fn find_record(
@@ -560,12 +610,23 @@ fn stored_after(previous: &VersionVector, record: &CommitRecord) -> Stored {
     }
 }
 
-fn append_record(file: &mut File, record: &Stored, sync: bool) -> io::Result<()> {
+fn append_record(log: &mut LogFile, record: &Stored, sync: bool) -> io::Result<()> {
+    let file = &mut log.file;
     let mut bytes = Vec::new();
-    if file.metadata()?.len() == 0 {
+    let mut at = 0;
+    if log.cipher.is_some() {
+        // Appends land at the end of the file, wherever a failed one left it.
+        at = file.metadata()?.len();
+    } else if file.metadata()?.len() == 0 {
         bytes.extend_from_slice(MAGIC_V3);
     }
-    write_record_v2(&mut bytes, record);
+    put_record(
+        &mut bytes,
+        record,
+        log.cipher.as_ref(),
+        at,
+        &mut Nonces::new(1),
+    )?;
     file.write_all(&bytes)?;
     if sync {
         note_commit_fsync();
@@ -578,10 +639,14 @@ fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "commit log thread stopped")
 }
 
-fn read_records(path: &Path, synced_len: Option<u64>) -> io::Result<Vec<Stored>> {
-    let bytes = fs::read(path)?;
+fn read_records(root: &(impl Root + ?Sized), synced_len: Option<u64>) -> io::Result<Vec<Stored>> {
+    let path = log_path(root);
+    let bytes = fs::read(&path)?;
     if bytes.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(cipher) = sealed::cipher(root, &path, FileKind::CommitLog, &bytes)? {
+        return read_records_sealed(&bytes, synced_len, &cipher);
     }
     if bytes.len() >= MAGIC_V3.len() && &bytes[..MAGIC_V3.len()] == MAGIC_V3 {
         return read_records_framed(&bytes, synced_len, true);
@@ -653,6 +718,27 @@ fn read_records_framed(
     finish_commit_load(synced_len, records, bytes.len() as u64)
 }
 
+fn read_records_sealed(
+    bytes: &[u8],
+    synced_len: Option<u64>,
+    cipher: &FileCipher,
+) -> io::Result<Vec<Stored>> {
+    let mut at = sealed::HEADER;
+    let mut records = Vec::new();
+    while at < bytes.len() {
+        let Ok((body, len)) = cipher.open_record(at as u64, &bytes[at..]) else {
+            break;
+        };
+        let mut read = 0;
+        match read_record_body(&body, &mut read, true) {
+            Ok(Some(record)) if read == body.len() => records.push(record),
+            _ => break,
+        }
+        at += len;
+    }
+    finish_commit_load(synced_len, records, at as u64)
+}
+
 fn finish_commit_load(
     synced_len: Option<u64>,
     records: Vec<Stored>,
@@ -669,12 +755,23 @@ fn finish_commit_load(
     Ok(records)
 }
 
-fn write_record_v2(out: &mut Vec<u8>, record: &Stored) {
+/// Append `record` to `out`; a sealed one will stand at byte `at` of the log.
+fn put_record(
+    out: &mut Vec<u8>,
+    record: &Stored,
+    cipher: Option<&FileCipher>,
+    at: u64,
+    nonces: &mut Nonces,
+) -> io::Result<()> {
     let mut body = Vec::new();
     write_record_body(&mut body, record);
+    if let Some(cipher) = cipher {
+        return cipher.seal_record(at, &body, out, nonces);
+    }
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     out.extend_from_slice(&blake3::hash(&body).as_bytes()[..8]);
+    Ok(())
 }
 
 fn write_record_body(out: &mut Vec<u8>, record: &Stored) {
@@ -832,7 +929,7 @@ mod tests {
                 delta,
                 folded: None,
             };
-            write_record_v2(&mut bytes, &stored);
+            put_record(&mut bytes, &stored, None, 0, &mut Nonces::new(1)).unwrap();
             records.push(record(session, u64::from(session), vector));
         }
         fs::write(meta.join("commits.bin"), &bytes).unwrap();
@@ -857,7 +954,7 @@ mod tests {
             folded: Some((2, rev(1))),
         };
         let mut bytes = Vec::from(MAGIC_V2.as_slice());
-        write_record_v2(&mut bytes, &stored);
+        put_record(&mut bytes, &stored, None, 0, &mut Nonces::new(1)).unwrap();
         fs::write(meta.join("commits.bin"), &bytes).unwrap();
         assert!(
             load(dir.path()).unwrap().is_empty(),

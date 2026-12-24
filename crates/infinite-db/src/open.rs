@@ -8,11 +8,13 @@
 //! A corrupt file is quarantined and does not block the rest of open.
 //! Checksums and the committed-length header are the same gates as 0.4.1.
 
+use crate::encryption;
+use crate::sealed::{DbRoot, Root};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hlc::GLOBAL_SESSION;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::block_cache::BlockCache;
@@ -24,7 +26,7 @@ use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
 use crate::error_record_codec::encode_error_record;
-use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V10};
+use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V11};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
@@ -34,7 +36,7 @@ use crate::replication_gate::ReplicationGatePolicy;
 use crate::routing::{self, Router};
 use crate::session::SessionWatermarks;
 use crate::session_wal::{
-    HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids,
+    HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids, wal_path,
 };
 use crate::session_wal_store::SessionWalStore;
 use crate::shard_log::{self, LogFormat, ShardLog, shard_path};
@@ -127,6 +129,16 @@ pub struct OpenOptions {
     /// refuse. Format 10 also compresses new blocks. `Some(false)` never
     /// takes checksums away.
     pub log_checksums: Option<bool>,
+    /// Encrypt the database (D-050-90). With `Some`, a new database is
+    /// encrypted from its first byte and an encrypted one is opened with
+    /// this key; a wrong key is an error that changes nothing. `None` (the
+    /// default) creates a plain database and cannot open an encrypted one.
+    /// Giving a key for an existing plain database is an error, because it
+    /// is not encrypted in place: [`crate::copy::copy_database`] makes an
+    /// encrypted copy of it. Encryption brings its own checks and always
+    /// compresses, so `block_compression` and `log_checksums` say nothing
+    /// here.
+    pub encryption: Option<crate::encryption::Encryption>,
     /// Threads and cache to share with other open databases (D-050-70).
     /// `None` (the default) starts threads for this one alone. With a
     /// runtime, `io_threads` is ignored, `index_partitions` says how the
@@ -134,6 +146,33 @@ pub struct OpenOptions {
     /// runtime's cache budget, if it has one, replaces `block_cache_bytes`
     /// and the cache's share of `memory_budget`. Not stored.
     pub runtime: Option<crate::runtime::EngineRuntime>,
+}
+
+/// Whether tests run on encrypted databases. One that is about the bytes of
+/// a plain database, or an older format, has nothing to check then.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn testing_encrypted() -> bool {
+    std::env::var_os("INFINITE_DB_TEST_ENCRYPTION").is_some()
+}
+
+/// The closed database at `root` with the key the tests run under, if any.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn testing_root(root: &Path) -> DbRoot {
+    encryption::unlock_root(root, default_encryption().as_ref()).unwrap()
+}
+
+/// None. With the test hooks, `INFINITE_DB_TEST_ENCRYPTION=1` in the
+/// environment runs every test that does not choose for itself on encrypted
+/// databases.
+fn default_encryption() -> Option<crate::encryption::Encryption> {
+    #[cfg(feature = "fault-injection")]
+    if testing_encrypted() {
+        let master = crate::encryption::MasterKey::from_bytes([0x5A; 32]);
+        return Some(crate::encryption::Encryption::new(Arc::new(master)));
+    }
+    None
 }
 
 impl Default for OpenOptions {
@@ -153,6 +192,7 @@ impl Default for OpenOptions {
             system_kind_names: None,
             block_compression: None,
             log_checksums: None,
+            encryption: default_encryption(),
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
@@ -162,7 +202,7 @@ impl Default for OpenOptions {
 }
 
 pub(crate) struct Recovered {
-    pub root: PathBuf,
+    pub root: DbRoot,
     /// Which shard holds which ids; `tails[i]` belongs to its `leaves()[i]`.
     pub router: Router,
     pub tails: Vec<Vec<Claim>>,
@@ -188,24 +228,55 @@ pub(crate) fn threads(options: &OpenOptions) -> usize {
     }
 }
 
+/// Check the key of the database at `root`, or make the keys of a new one.
+/// This comes before every other read: recovery cuts a log at its first
+/// unreadable record, and under a wrong key each one is (D-050-90).
+fn unlock(root: &Path, options: &OpenOptions, found: Option<u32>) -> Result<DbRoot, StorageError> {
+    let encrypted = format::is_encrypted(root)?;
+    let Some(encryption) = &options.encryption else {
+        return if encrypted {
+            Err(StorageError::KeyRequired)
+        } else {
+            Ok(DbRoot::new(root, None))
+        };
+    };
+    if !encrypted {
+        if found.is_some() || encryption::has_data(root) {
+            return Err(StorageError::NotEncrypted);
+        }
+        crate::fsio::create_dir_all(root)?;
+        let keyed = encryption::create_vault(root, encryption)?;
+        format::write_v11(&keyed)?;
+        return Ok(keyed);
+    }
+    if found == Some(FORMAT_VERSION_V11) {
+        return encryption::open_vault(root, encryption);
+    }
+    // Keys and no format: the creation stopped between the two, or the
+    // marker was lost.
+    let keyed = encryption::create_vault(root, encryption)?;
+    format::write_v11(&keyed)?;
+    Ok(keyed)
+}
+
 pub(crate) fn recover(
     root: &Path,
     options: OpenOptions,
     cache: &Arc<BlockCache>,
 ) -> Result<Recovered, EngineError> {
-    if root.exists() {
-        if let Some(found) = format::read_format(root)? {
-            if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V10).contains(&found) {
-                return Err(StorageError::UnsupportedFormat {
-                    found,
-                    supported: FORMAT_VERSION_V10,
-                }
-                .into());
+    let found = format::read_format(root)?;
+    if let Some(found) = found {
+        if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V11).contains(&found) {
+            return Err(StorageError::UnsupportedFormat {
+                found,
+                supported: FORMAT_VERSION_V11,
             }
+            .into());
         }
     }
-    crate::fsio::create_dir_all(root)?;
-    let creating = format::read_format(root)?.is_none();
+    let creating = found.is_none();
+    let root = &unlock(root, &options, found)?;
+    crate::fsio::create_dir_all(root.path())?;
     format::ensure_v6(root)?;
     if options.block_compression.unwrap_or(creating) {
         format::ensure_v9(root)?;
@@ -258,20 +329,20 @@ pub(crate) fn recover(
             // durable. Past the checkpoint, the cut logs are the truth:
             // drop the tail there and let replay rebuild it (D-050-52).
             // A log that already got its checksums was cut before that.
-            let keep = synced.unwrap_or(shard_log::MAGIC_LEN);
+            let keep = synced.unwrap_or(shard_log::start_len(root));
             let cut = adding_checks && shard_log::is_checked(&path)?;
             if !cut && fs::metadata(&path).is_ok_and(|meta| meta.len() > keep) {
                 shard_log::truncate(&path, keep)?;
             }
         }
-        let loaded = shard_log::load(&path, id, synced)?;
+        let loaded = shard_log::load(root, id, synced)?;
         let mut tail = loaded.claims;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if loaded.end < file_len {
             shard_log::truncate(&path, loaded.end)?;
         }
-        if loaded.format == Some(LogFormat::Plain) && adding_checks {
-            shard_log::rewrite_checked(&path, &tail)?;
+        if matches!(loaded.format, Some(LogFormat::Plain)) && adding_checks {
+            shard_log::rewrite(root, usize::from(id), &tail)?;
         }
         retain_new(blocks, &mut tail);
         Ok(tail)
@@ -286,7 +357,7 @@ pub(crate) fn recover(
     if adding_checks {
         format::finish_checks(root)?;
     }
-    let store = SessionWalStore::open(root.to_path_buf(), options.replication);
+    let store = SessionWalStore::open(root.clone(), options.replication);
     let watermarks = SessionWatermarks::open(root)?;
     let wal_ids = list_session_wal_ids(root)?;
     if let Some(cut) = &window_cut {
@@ -305,7 +376,7 @@ pub(crate) fn recover(
             Ok(recovered) => {
                 if let Some(torn) = &recovered.torn {
                     // Keep the log as found before recovery truncates it.
-                    let wal = root.join("sessions").join(format!("{}.wal", session.0));
+                    let wal = wal_path(root, session);
                     let kept = wal.with_extension("wal.torn");
                     fs::copy(&wal, &kept)?;
                     crate::fsio::sync_parent(&kept)?;
@@ -344,11 +415,9 @@ pub(crate) fn recover(
 
     // Shards and `commits.bin` become durable before the WAL is truncated.
     // A crash between those steps still has the WAL as the recovery source.
-    let log_format = LogFormat::of_database(root)?;
     for (index, claims) in fresh.iter().enumerate() {
         if !claims.is_empty() {
-            let path = shard_path(root, usize::from(router.shard_id(index)));
-            let mut log = ShardLog::open(&path, log_format)?;
+            let mut log = ShardLog::open(root, usize::from(router.shard_id(index)))?;
             log.append(claims)?;
             log.sync()?;
         }
@@ -413,7 +482,7 @@ pub(crate) fn recover(
     )?;
 
     Ok(Recovered {
-        root: root.to_path_buf(),
+        root: root.clone(),
         router,
         tails,
         blocks,
@@ -432,7 +501,7 @@ struct WalCommit {
 }
 
 fn rebuild_commit_log(
-    root: &Path,
+    root: &(impl Root + ?Sized),
     wal_commits: &[WalCommit],
     commits_floor: Option<u64>,
     highest: &BTreeMap<u32, RevisionId>,
@@ -528,8 +597,8 @@ fn split_frames(frames: Vec<SessionWalFrame>) -> (Vec<(Vec<Claim>, IntentCheckpo
 /// Remove shard files the router does not name: a split's parent after
 /// its commit, or a child left by a split that crashed before it
 /// (D-050-48, D-050-53). Nothing reads them.
-fn remove_unrouted_shards(root: &Path, router: &Router) -> std::io::Result<()> {
-    let dir = root.join("shards");
+fn remove_unrouted_shards(root: &(impl Root + ?Sized), router: &Router) -> std::io::Result<()> {
+    let dir = root.path().join("shards");
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(());
     };
@@ -549,7 +618,7 @@ fn remove_unrouted_shards(root: &Path, router: &Router) -> std::io::Result<()> {
     Ok(())
 }
 
-fn settle_router(root: &Path, base: usize) -> Result<Router, EngineError> {
+fn settle_router(root: &(impl Root + ?Sized), base: usize) -> Result<Router, EngineError> {
     if let Some(router) = routing::read(root)? {
         if router.base() != base {
             return Err(StorageError::ShardCountMismatch {

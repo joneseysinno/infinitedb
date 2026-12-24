@@ -108,6 +108,9 @@ fn index_files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn rebuild_matches_claims_at_a_sealed_cut() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
     db.catalog()
@@ -150,6 +153,9 @@ fn rebuild_matches_claims_at_a_sealed_cut() {
 
 #[test]
 fn tag_values_do_not_change_storage_answers() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     fn seed(tags: Option<(u32, u64)>) -> (tempfile::TempDir, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();

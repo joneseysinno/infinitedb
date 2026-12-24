@@ -167,14 +167,15 @@ fn zero_filled_commits_bin_does_not_invent_records() {
     drop(db);
 
     let path = dir.path().join("meta").join("commits.bin");
-    let before = commit_log::load(dir.path()).unwrap().len();
+    let root = infinite_db::open::testing_root(dir.path());
+    let before = commit_log::load(&root).unwrap().len();
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(&[0u8; 4096]).unwrap();
     file.flush().unwrap();
     drop(file);
 
     let reopened = Database::open(dir.path()).unwrap();
-    let after = commit_log::load(dir.path()).unwrap().len();
+    let after = commit_log::load(&root).unwrap().len();
     assert_eq!(after, before);
     assert_eq!(
         reopened
@@ -187,6 +188,9 @@ fn zero_filled_commits_bin_does_not_invent_records() {
 
 #[test]
 fn v1_commits_bin_converts_to_v2_on_open() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path(), 0);
     let session = db.open_session().unwrap();

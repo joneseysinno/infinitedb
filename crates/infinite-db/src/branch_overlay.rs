@@ -9,12 +9,14 @@
 //! and syncs it, so a commit costs what it writes and is kept whole or not
 //! at all. A last frame that is not whole is left out and reported
 //! (D-050-86). Overlays from before 0.7.0 are read, and rewritten as a log by
-//! the first append.
+//! the first append. In an encrypted database a frame is one sealed record.
 
+use crate::sealed::{self, DbRoot, FileCipher, FileKind, Nonces, Root};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use imbl::{OrdMap, OrdSet};
@@ -49,7 +51,7 @@ const FRAME_CLAIMS: u8 = 0;
 const FRAME_MERGED: u8 = 1;
 
 pub struct BranchStore {
-    root: PathBuf,
+    root: DbRoot,
     inner: Mutex<State>,
 }
 
@@ -67,6 +69,8 @@ struct Stored {
     /// Bytes of whole frames. An append starts here, over whatever a crash
     /// or a failed write left behind. Zero: the log is not written yet.
     end: u64,
+    /// Set for a sealed log that is written.
+    cipher: Option<FileCipher>,
     torn: Option<TornEnd>,
 }
 
@@ -257,22 +261,18 @@ impl BranchSession<'_> {
 }
 
 impl BranchStore {
-    fn database(&self) -> &Path {
-        self.root.parent().expect("branches/ is in the database")
-    }
-
-    pub fn open(root: &Path) -> io::Result<Self> {
-        let dir = root.join("branches");
+    pub fn open(root: &(impl Root + ?Sized)) -> io::Result<Self> {
+        let dir = root.path().join("branches");
         crate::fsio::create_dir_all(&dir)?;
         let registry = read_registry(root)?;
         let mut overlays = BTreeMap::new();
         for branch in registry.iter() {
             if branch.id != BranchId::MAIN {
-                overlays.insert(branch.id, read_overlay(&overlay_path(&dir, branch.id))?);
+                overlays.insert(branch.id, read_overlay(root, branch.id)?);
             }
         }
         Ok(Self {
-            root: dir,
+            root: DbRoot::of(root),
             inner: Mutex::new(State { registry, overlays }),
         })
     }
@@ -295,7 +295,7 @@ impl BranchStore {
                 forked_at,
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
-        write_registry(self.database(), &registry)?;
+        write_registry(&self.root, &registry)?;
         state.registry = registry;
         state.overlays.insert(id, Stored::default());
         Ok(id)
@@ -308,7 +308,7 @@ impl BranchStore {
         registry
             .remove(branch)
             .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err))?;
-        write_registry(self.database(), &registry)?;
+        write_registry(&self.root, &registry)?;
         state.registry = registry;
         state.overlays.remove(&branch);
         let path = overlay_path(&self.root, branch);
@@ -339,8 +339,7 @@ impl BranchStore {
 
     /// Add `claims` as one commit.
     pub fn append(&self, branch: BranchId, claims: Vec<Claim>) -> io::Result<()> {
-        let frame = claims_frame(&claims);
-        self.append_frame(branch, &frame, |overlay| {
+        self.append_frame(branch, &claims_payload(&claims), |overlay| {
             for claim in claims {
                 overlay.admit(claim);
             }
@@ -357,7 +356,7 @@ impl BranchStore {
             payload.extend_from_slice(&from.stamp().pack().to_le_bytes());
             payload.extend_from_slice(&to.stamp().pack().to_le_bytes());
         }
-        self.append_frame(branch, &framed(&payload), |overlay| {
+        self.append_frame(branch, &payload, |overlay| {
             overlay.merged.extend(merged.iter().map(|(a, b)| (*a, *b)));
         })
     }
@@ -367,7 +366,7 @@ impl BranchStore {
     fn append_frame(
         &self,
         branch: BranchId,
-        frame: &[u8],
+        payload: &[u8],
         apply: impl FnOnce(&mut Overlay),
     ) -> io::Result<()> {
         let mut state = unwrap_lock(&self.inner);
@@ -378,22 +377,29 @@ impl BranchStore {
         let path = overlay_path(&self.root, branch);
         if stored.end == 0 {
             // A new log, or an overlay in the old format to carry over.
-            let mut bytes = OVERLAY_MAGIC.to_vec();
+            let (mut bytes, cipher) = match sealed::start(&self.root, &path, FileKind::BranchLog)? {
+                Some((header, cipher)) => (header.to_vec(), Some(cipher)),
+                None => (OVERLAY_MAGIC.to_vec(), None),
+            };
             let old: Vec<Claim> = stored.overlay.claims.values().flatten().cloned().collect();
             if !old.is_empty() {
-                bytes.extend_from_slice(&claims_frame(&old));
+                let at = bytes.len() as u64;
+                put_frame(&claims_payload(&old), cipher.as_ref(), at, &mut bytes)?;
             }
             crate::fsio::write_atomic(&path, &bytes)?;
+            stored.cipher = cipher;
             stored.end = bytes.len() as u64;
         }
         if let Some(torn) = stored.torn.as_mut().filter(|torn| torn.uncopied) {
             crate::shard_log::keep_copy(&path)?;
             torn.uncopied = false;
         }
+        let mut frame = Vec::new();
+        put_frame(payload, stored.cipher.as_ref(), stored.end, &mut frame)?;
         let mut file = File::options().write(true).open(&path)?;
         file.set_len(stored.end)?;
         file.seek(SeekFrom::Start(stored.end))?;
-        file.write_all(frame)?;
+        file.write_all(&frame)?;
         file.sync_all()?;
         stored.end += frame.len() as u64;
         apply(&mut stored.overlay);
@@ -458,15 +464,15 @@ fn merge_rows(
         .collect()
 }
 
-fn overlay_path(root: &Path, id: BranchId) -> PathBuf {
-    root.join(format!("{}.ovl", id.0))
+fn overlay_path(root: &(impl Root + ?Sized), id: BranchId) -> PathBuf {
+    root.path().join("branches").join(format!("{}.ovl", id.0))
 }
 
-fn registry_path(database: &Path) -> PathBuf {
-    database.join("branches").join("registry.bin")
+fn registry_path(database: &(impl Root + ?Sized)) -> PathBuf {
+    database.path().join("branches").join("registry.bin")
 }
 
-fn read_registry(database: &Path) -> io::Result<BranchRegistry> {
+fn read_registry(database: &(impl Root + ?Sized)) -> io::Result<BranchRegistry> {
     let path = registry_path(database);
     if !path.exists() {
         let mut registry = BranchRegistry::new();
@@ -522,7 +528,7 @@ fn read_registry(database: &Path) -> io::Result<BranchRegistry> {
     Ok(registry)
 }
 
-fn write_registry(database: &Path, registry: &BranchRegistry) -> io::Result<()> {
+fn write_registry(database: &(impl Root + ?Sized), registry: &BranchRegistry) -> io::Result<()> {
     let mut bytes = REGISTRY_MAGIC.to_vec();
     let branches: Vec<_> = registry.iter().collect();
     bytes.extend_from_slice(&(branches.len() as u32).to_le_bytes());
@@ -544,25 +550,32 @@ fn write_registry(database: &Path, registry: &BranchRegistry) -> io::Result<()> 
     crate::format::write_state(database, &registry_path(database), &bytes)
 }
 
-fn read_overlay(path: &Path) -> io::Result<Stored> {
+fn read_overlay(root: &(impl Root + ?Sized), id: BranchId) -> io::Result<Stored> {
+    let path = &overlay_path(root, id);
     let mut stored = Stored::default();
     if !path.exists() {
         return Ok(stored);
     }
     let bytes = std::fs::read(path)?;
-    if !bytes.starts_with(OVERLAY_MAGIC) {
+    stored.cipher = sealed::cipher(root, path, FileKind::BranchLog, &bytes)?;
+    let cipher = stored.cipher.clone();
+    let cipher = cipher.as_ref();
+    if cipher.is_none() && !bytes.starts_with(OVERLAY_MAGIC) {
         // Before 0.7.0: bare claims, rewritten whole at each append.
         read_claims(&bytes, &mut stored.overlay)?;
         return Ok(stored);
     }
-    let mut at = OVERLAY_MAGIC.len();
+    let mut at = match cipher {
+        Some(_) => sealed::HEADER,
+        None => OVERLAY_MAGIC.len(),
+    };
     while at < bytes.len() {
-        let payload = match take_frame(&bytes[at..]) {
-            Ok(payload) => payload,
+        let (payload, len) = match take_frame(&bytes, at, cipher) {
+            Ok(frame) => frame,
             // Commits are synced in order, so a commit that never returned
             // is the last thing in the file. The damage can be in the
             // length, so what follows is searched for.
-            Err(why) if (at + 1..bytes.len()).any(|next| is_commit(&bytes[next..])) => {
+            Err(why) if (at + 1..bytes.len()).any(|next| is_commit(&bytes, next, cipher)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -593,27 +606,78 @@ fn read_overlay(path: &Path) -> io::Result<Stored> {
             }
             _ => return Err(corrupt("an unknown frame in a branch log")),
         }
-        at += HEADER_BYTES + payload.len();
+        at += len;
     }
     stored.end = at as u64;
     Ok(stored)
 }
 
-/// The payload of the frame at the start of `bytes`, or why there is none.
-fn take_frame(bytes: &[u8]) -> Result<&[u8], &'static str> {
+/// Write the log of branch `id` of `old` into `new`, frame by frame.
+/// Returns why the end was left out, if it cannot be read.
+pub(crate) fn copy_log(
+    old: &impl Root,
+    new: &impl Root,
+    id: BranchId,
+) -> io::Result<Option<String>> {
+    let stored = read_overlay(old, id)?;
+    let bytes = std::fs::read(overlay_path(old, id))?;
+    let path = overlay_path(new, id);
+    let (mut out, cipher) = match sealed::start(new, &path, FileKind::BranchLog)? {
+        Some((header, cipher)) => (header.to_vec(), Some(cipher)),
+        None => (OVERLAY_MAGIC.to_vec(), None),
+    };
+    let mut put = |payload: &[u8]| {
+        let at = out.len() as u64;
+        put_frame(payload, cipher.as_ref(), at, &mut out)
+    };
+    if stored.cipher.is_none() && !bytes.starts_with(OVERLAY_MAGIC) {
+        if !bytes.is_empty() {
+            put(&[&[FRAME_CLAIMS], bytes.as_slice()].concat())?;
+        }
+    } else {
+        let mut at = match stored.cipher {
+            Some(_) => sealed::HEADER,
+            None => OVERLAY_MAGIC.len(),
+        };
+        while (at as u64) < stored.end {
+            let (payload, len) = take_frame(&bytes, at, stored.cipher.as_ref()).map_err(corrupt)?;
+            put(&payload)?;
+            at += len;
+        }
+    }
+    crate::fsio::write_atomic(&path, &out)?;
+    Ok(stored.torn.map(|torn| torn.what))
+}
+
+/// The payload of the frame at byte `at` of the log `bytes`, and the
+/// frame's length, or why there is none.
+fn take_frame<'a>(
+    bytes: &'a [u8],
+    at: usize,
+    cipher: Option<&FileCipher>,
+) -> Result<(Cow<'a, [u8]>, usize), &'static str> {
     const SHORT: &str = "ends early";
+    let bytes = &bytes[at..];
+    if let Some(cipher) = cipher {
+        let (payload, len) = cipher.open_record(at as u64, bytes)?;
+        return Ok((payload.into(), len));
+    }
     let (header, rest) = bytes.split_at_checked(HEADER_BYTES).ok_or(SHORT)?;
     let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
     let payload = rest.get(..len).ok_or(SHORT)?;
     if blake3::hash(payload).as_bytes()[..SUM_BYTES] != header[4..] {
         return Err("fails its checksum");
     }
-    Ok(payload)
+    Ok((payload.into(), HEADER_BYTES + len))
 }
 
-/// Whether a whole frame starts `bytes`. Asked at every byte after a bad
+/// Whether a whole frame starts at byte `at` of the log. Asked at every byte after a bad
 /// frame, so what the payload must look like is checked before its sum.
-fn is_commit(bytes: &[u8]) -> bool {
+fn is_commit(log: &[u8], at: usize, cipher: Option<&FileCipher>) -> bool {
+    if cipher.is_some() {
+        return take_frame(log, at, cipher).is_ok();
+    }
+    let bytes = &log[at..];
     let Some((header, rest)) = bytes.split_at_checked(HEADER_BYTES) else {
         return false;
     };
@@ -631,7 +695,7 @@ fn is_commit(bytes: &[u8]) -> bool {
         Some((&FRAME_MERGED, pairs)) => pairs.len() % 32 == 0,
         _ => false,
     };
-    shaped && take_frame(bytes).is_ok()
+    shaped && take_frame(log, at, None).is_ok()
 }
 
 fn read_claims(bytes: &[u8], overlay: &mut Overlay) -> io::Result<()> {
@@ -647,22 +711,30 @@ fn read_claims(bytes: &[u8], overlay: &mut Overlay) -> io::Result<()> {
     Ok(())
 }
 
-fn claims_frame(claims: &[Claim]) -> Vec<u8> {
+fn claims_payload(claims: &[Claim]) -> Vec<u8> {
     let mut payload = vec![FRAME_CLAIMS];
     for claim in claims {
         let bytes = encode_claim(claim);
         payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         payload.extend_from_slice(&bytes);
     }
-    framed(&payload)
+    payload
 }
 
-fn framed(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
+/// Append to `out` the frame of `payload` that will stand at byte `at`.
+fn put_frame(
+    payload: &[u8],
+    cipher: Option<&FileCipher>,
+    at: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    if let Some(cipher) = cipher {
+        return cipher.seal_record(at, payload, out, &mut Nonces::new(1));
+    }
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&blake3::hash(payload).as_bytes()[..SUM_BYTES]);
     out.extend_from_slice(payload);
-    out
+    Ok(())
 }
 
 fn corrupt(what: &str) -> io::Error {
@@ -727,6 +799,14 @@ impl Database {
     /// `branches/{id}.ovl.damaged{n}`.
     pub fn torn_branch_logs(&self) -> BTreeMap<BranchId, String> {
         self.branches.torn()
+    }
+
+    /// Every revision written on `branch`, by id and oldest first.
+    pub(crate) fn branch_claims(&self, branch: BranchId) -> Vec<Claim> {
+        let overlay = self.branches.overlay(branch);
+        overlay.map_or_else(Vec::new, |overlay| {
+            overlay.claims.values().flatten().cloned().collect()
+        })
     }
 
     /// Forget `branch` and everything written on it. Main is not touched:

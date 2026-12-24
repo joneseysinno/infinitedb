@@ -189,6 +189,9 @@ fn a_reference_that_arrives_before_its_target_can_be_located() {
 
 #[test]
 fn this_replicas_own_lost_claim_comes_back_as_new() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let (a, b) = (Db::new(), Db::new());
     // A copy of A from before its second claim, as a restored backup is.
     let session = a.open_session().unwrap();

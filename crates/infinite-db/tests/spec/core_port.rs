@@ -908,10 +908,12 @@ fn session_wal_retains_intent_checkpoint_frame() {
     db.commit_session_intent(&session, &durable).unwrap();
     db.checkpoint().unwrap();
     let wal = dir.path().join("sessions").join(format!("{}.wal", sid.0));
-    assert_eq!(
-        std::fs::metadata(&wal).unwrap().len(),
-        infinite_db::session_wal::HEADER_LEN
-    );
+    if !infinite_db::open::testing_encrypted() {
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            infinite_db::session_wal::HEADER_LEN
+        );
+    }
     drop(session);
     drop(db);
     assert_eq!(

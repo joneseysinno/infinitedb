@@ -79,6 +79,9 @@ fn load(root: &Path, compression: Option<bool>, n: u128) {
 
 #[test]
 fn a_new_database_compresses_and_reads_back_after_a_reopen() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     load(dir.path(), None, 3_000);
     assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V10));
@@ -94,6 +97,9 @@ fn a_new_database_compresses_and_reads_back_after_a_reopen() {
 
 #[test]
 fn compressed_blocks_are_smaller() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let packed = tempfile::tempdir().unwrap();
     let plain = tempfile::tempdir().unwrap();
     load(packed.path(), None, 3_000);
@@ -107,6 +113,9 @@ fn compressed_blocks_are_smaller() {
 
 #[test]
 fn an_existing_plain_database_stays_plain_until_asked() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     load(dir.path(), Some(false), 1_000);
     assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V6));
@@ -165,6 +174,9 @@ fn a_damaged_compressed_page_quarantines_its_block() {
 
 #[test]
 fn a_compressed_database_splits() {
+    if infinite_db::open::testing_encrypted() {
+        return; // About the bytes of a plain database.
+    }
     let dir = tempfile::tempdir().unwrap();
     load(dir.path(), None, 2_000);
     Database::split_shard(dir.path(), OpenOptions::default(), 3).unwrap();
