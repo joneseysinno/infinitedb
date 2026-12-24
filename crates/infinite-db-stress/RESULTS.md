@@ -37,7 +37,43 @@ same slow saves came with no noise at all: 100 fresh databases saving at the
 same rate all reached their first checkpoint in the same instant. The bench now
 starts them at different points.
 
-Still open: silent connections that use up a server's slots.
+**Third update: connections, memory and large data** (D-050-82 to D-050-85,
+reader D-R19). The whole stress test was run again. Single runs unless noted.
+
+| Test | Before | After |
+| --- | --- | --- |
+| 200 silent connections, then a new one | kept out | answered at once |
+| 1 million links, peak memory | 3.2 GB | 1.3 GB |
+| 4 million links, memory | 9.6 GB | 4.0 GB |
+| 4 million links, reopen | 36 s | 21 s |
+| 1 million links, 256 MiB budget | 1.7 GB | 1.0 GB |
+| `traverse`, one edge with 20,000 ends | 28 s | 7 ms |
+| Loading a chart of 160,000 places | 13 s | 3.9 s |
+| `center_periphery`, ring of 4,000 | 11.6 s | 0.23 s |
+| `staleness_closure`, bad id order, chain of 6,250 | 60 s | 0.1 s |
+| `strong_components` and the like, 2,000 ends | 0.4 to 1.2 s | 1 ms |
+| `EndScopeSource`, links on links, 4,000 levels | 270 ms | 6 ms |
+| `compose`, 2,000 bindings | 36 ms | 11 ms |
+| Worst workload the reader search found | 83 times calm | 6 times |
+| Steady one-claim commits, slowest 1 in 100 under 100 ms up to | 500/s | 3,000/s |
+
+New errors this run found, now fixed:
+
+- **Closing a database left its shard I/O threads running.** A run that opened
+  and closed some thousands ran out of threads and aborted.
+- **One commit read the whole log of an earlier large load** before deleting
+  it: 0.5 to 0.7 s.
+- **A block could begin just before a checkpoint**, which then waited for it with
+  every commit behind it: 0.3 to 0.9 s. Now the slowest of a million sensor
+  readings takes 15 to 50 ms.
+
+Correctness: 43.8 million answers match the model, 6.6 million of them on the
+final code. 200 kills lose no acked commit. A full disk loses nothing. The new
+reader algorithms gave the old answers on 14,000 random graphs and trees.
+
+Left as they are: `center_periphery` on a ring walks from every node, and
+`clique_expand` writes n² edges because that is what it is asked for. Memory is
+still the ceiling, at about 1 KB a link. An open small ledger costs 2.8 MB.
 
 ## Wrong or lost data
 

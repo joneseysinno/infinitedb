@@ -348,10 +348,7 @@ pub fn project(
         let mut bad = BTreeSet::new();
         for edge in links.edges() {
             for end in &edge.ends {
-                if !matches!(
-                    forest.ancestors_of(end.node),
-                    crate::mono::Resolved::Known(_)
-                ) {
+                if forest.lift(end.node, depth).is_none() {
                     bad.insert(end.node);
                 }
             }
@@ -359,19 +356,7 @@ pub fn project(
         if !bad.is_empty() {
             return Err(bad.into_iter().collect());
         }
-        let lift = |node: NodeId| -> NodeId {
-            match forest.ancestors_of(node) {
-                crate::mono::Resolved::Known(chain) => {
-                    let here = chain.len();
-                    if here <= depth {
-                        node
-                    } else {
-                        chain[here - depth - 1]
-                    }
-                }
-                _ => node,
-            }
-        };
+        let lift = |node| forest.lift(node, depth).unwrap_or(node);
         let lifted = lift_graph(links, lift);
         Ok(drop_loops(&lifted).merge_parallel())
     }))

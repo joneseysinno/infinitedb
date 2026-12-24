@@ -71,17 +71,19 @@ impl Bigraph {
     /// Interior place edges do not change it (INV-BG-BOUNDARY-DAMPING).
     pub fn boundary_summary(&self, node: NodeId) -> u64 {
         let mut rows = self.attachments(node);
-        rows.extend(
-            self.ports()
-                .into_iter()
-                .filter(|port| port.node == node)
-                .map(|port| AttachmentRow {
-                    edge: port.edge,
-                    role: port.role,
-                    node: port.node,
-                    mode: AttachMode::Boundary,
-                }),
-        );
+        for edge in self.links.incident_edges(node) {
+            rows.extend(
+                self.ports_of(*edge)
+                    .into_iter()
+                    .filter(|port| port.node == node)
+                    .map(|port| AttachmentRow {
+                        edge: port.edge,
+                        role: port.role,
+                        node: port.node,
+                        mode: AttachMode::Boundary,
+                    }),
+            );
+        }
         rows.sort();
         rows.dedup();
         let mut bytes = Vec::new();
@@ -95,6 +97,27 @@ impl Bigraph {
             });
         }
         fnv(&bytes)
+    }
+
+    /// The ends of `edge` that sit on its home container.
+    fn ports_of(&self, edge: NodeId) -> Vec<PortRow> {
+        let Some(edge) = self.links.edge(edge) else {
+            return Vec::new();
+        };
+        if edge.claim.kind().as_str() == self.profile.port_kind {
+            return Vec::new();
+        }
+        let Resolved::Known(Some(home)) = self.forest.home_of(edge.id) else {
+            return Vec::new();
+        };
+        let at_home = edge.ends.iter().filter(|end| end.node == home);
+        at_home
+            .map(|end| PortRow {
+                edge: edge.id,
+                role: end.role.clone(),
+                node: end.node,
+            })
+            .collect()
     }
 
     /// Declared ports with no link endpoint of that role on the container.
@@ -151,21 +174,7 @@ impl Ports for Bigraph {
     fn ports(&self) -> Vec<PortRow> {
         let mut rows = Vec::new();
         for edge in self.links.edges() {
-            if edge.claim.kind().as_str() == self.profile.port_kind {
-                continue;
-            }
-            let Resolved::Known(Some(home)) = self.forest.home_of(edge.id) else {
-                continue;
-            };
-            for end in &edge.ends {
-                if end.node == home {
-                    rows.push(PortRow {
-                        edge: edge.id,
-                        role: end.role.clone(),
-                        node: end.node,
-                    });
-                }
-            }
+            rows.extend(self.ports_of(edge.id));
         }
         rows.sort();
         rows.dedup();

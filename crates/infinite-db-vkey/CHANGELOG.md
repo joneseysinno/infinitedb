@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+- A `Trie` cell never keeps more than its budget of keys that differ. Keys
+  that fit none of the cells already split used to stay in the parent, and
+  every query and removal read through them. Answers are the same.
+- `Trie::candidates_in`: the keys whose cell meets a box.
+
 ## 0.6.0
 
 - `CodecError` and `MeasuredError` are `#[non_exhaustive]`.

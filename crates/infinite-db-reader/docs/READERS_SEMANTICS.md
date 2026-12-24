@@ -237,3 +237,19 @@ Rows in `docs/READERS_LEDGER.md` that are not graph readers are retired in
 belong to layers this crate does not own (D-050-7, D-SC5).
 `transfer_resumes_from_injected_copying_phase` is vacuous under D-B12 because
 composition does not write.
+
+## D-R19 — An edge is a stop, not a clique
+
+One edge over n nodes makes each of them a neighbour of every other. Walks that
+list neighbours node by node read that edge n times, n ends each.
+
+1. `Adjacency::by_ends` says that an edge leads from every end that may enter
+   it to every end it may be left through. Then an algorithm reads the edge once.
+   The default is `None`, which is always right: the algorithm asks
+   `out_edges`. A view that overrides `out_edges` in its own way leaves it so.
+2. The answers are those of `out_edges`. Tests run every algorithm both ways.
+3. `center_periphery` is exact. It skips the nodes that bounds from earlier
+   walks rule out, and walks once for nodes on the same edges. On a ring no node
+   is ruled out, so it walks from each.
+4. A place knows an ancestor further up, so depth, lowest common container and
+   home take a logarithmic number of steps in the depth of the tree.

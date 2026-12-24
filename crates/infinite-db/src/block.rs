@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use arc_swap::ArcSwapOption;
 
 use crate::block_cache::BlockCache;
-use crate::claim::Claim;
+use crate::claim::{Claim, Endpoint};
 use crate::ids::{NodeId, RevisionId};
 
 /// Encoded bytes a page aims for. A page ends at the first record past it,
@@ -295,15 +295,14 @@ impl DecodedBlock {
 /// A rough heap size for one decoded claim: the shared body, its endpoint
 /// slice, payload and tag map. The cache budget is in these units.
 pub fn approx_claim_bytes(claim: &Claim) -> u64 {
-    // ClaimBody plus the Arc header, rounded up for the allocator.
-    const BODY: u64 = 192;
-    const ENDPOINT: u64 = 64;
-    const TAG_NODE: u64 = 64;
-    const TAG_ENTRY: u64 = 12;
+    const BODY: u64 = Claim::BODY_BYTES as u64;
+    const ENDPOINT: u64 = std::mem::size_of::<Endpoint>() as u64;
+    const TAG_LIST: u64 = 64;
+    const TAG_ENTRY: u64 = 16;
     let tags = if claim.tags().is_empty() {
         0
     } else {
-        TAG_NODE + TAG_ENTRY * claim.tags().len() as u64
+        TAG_LIST + TAG_ENTRY * claim.tags().len() as u64
     };
     let endpoints = if claim.endpoints().is_empty() {
         0

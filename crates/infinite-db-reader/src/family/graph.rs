@@ -6,7 +6,7 @@
 use infinite_db::claim::Claim;
 use infinite_db::ids::NodeId;
 
-use crate::cap::{Adjacency, Incidence, Nodes, Weights};
+use crate::cap::{Adjacency, Dir, Incidence, Nodes, Weights};
 use crate::claim_graph::{ClaimGraph, End};
 use crate::mono::Sealed;
 use crate::profile::Profile;
@@ -67,4 +67,8 @@ impl Weights for GraphView {
     }
 }
 
-impl Adjacency for GraphView {}
+impl Adjacency for GraphView {
+    fn by_ends(&self, dir: Dir) -> Option<Dir> {
+        Some(dir)
+    }
+}

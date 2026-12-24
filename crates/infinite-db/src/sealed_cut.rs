@@ -136,8 +136,8 @@ impl Database {
                 else {
                     continue;
                 };
-                if !meta.tombstone {
-                    keys.push((*id, meta.revision));
+                if !meta.tombstone() {
+                    keys.push((*id, meta.revision()));
                 }
             }
             claims.extend(crate::shard_view::claims_at(&view, &keys));

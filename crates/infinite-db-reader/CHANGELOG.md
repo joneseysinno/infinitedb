@@ -12,6 +12,13 @@ Requires `infinite-db` 0.7.0, which is breaking, so the reader moves to
   reads a branch. Combining a branch's answer with main's is a
   `CutMismatch`, and `SealCache` keeps them apart (SES feedback R-14).
 
+- Faster on large or lopsided data, with the same answers (D-R19). Edges with
+  very many ends: `bfs`, `dfs`, `dijkstra`, `reachable`, `strong_components`,
+  `topological`, `constellations`. Deep trees: `project`, `home_of`,
+  `lowest_common`, `ports`, `boundary_summary`. Also `center_periphery`,
+  `modularity`, `laminar_zoom`, `compose`, `staleness_closure` and
+  `EndScopeSource` over links on links.
+- `Adjacency::by_ends`, with a default, so a view of your own needs no change.
 - `standing`: rules such as "every calculation on the project is issued",
   kept current from the feed. `StandingRules::advance` moves from cut to cut
   and returns the roots that turned; `verdict` gives the count and the proof.

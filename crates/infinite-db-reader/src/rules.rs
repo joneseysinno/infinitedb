@@ -52,16 +52,18 @@ pub fn staleness_closure(
         }
     }
 
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (consumer, inputs) in &reads {
-            if stale.contains(consumer) {
-                continue;
-            }
-            if inputs.iter().any(|(source, _)| stale.contains(source)) {
-                stale.insert(*consumer);
-                grew = true;
+    let mut readers: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (consumer, inputs) in &reads {
+        for (source, _) in inputs {
+            readers.entry(*source).or_default().push(*consumer);
+        }
+    }
+    // Each stale id passes it on once, so the order of the ids is no matter.
+    let mut spread: Vec<NodeId> = stale.iter().copied().collect();
+    while let Some(source) = spread.pop() {
+        for consumer in readers.remove(&source).unwrap_or_default() {
+            if stale.insert(consumer) {
+                spread.push(consumer);
             }
         }
     }
@@ -165,6 +167,18 @@ mod tests {
         };
         let stale = staleness_closure(&claims, "input", "consumer", "source", pin_of, versions);
         assert_eq!(stale, vec![id(10), id(11)]);
+    }
+
+    /// Each id reads the next one up, so a pass in id order moves one step.
+    #[test]
+    fn staleness_runs_down_a_chain_in_any_id_order() {
+        let count = 100_000;
+        let claims: Vec<Claim> = (1..count)
+            .map(|node| input(1_000_000 + node, node, node + 1, 1))
+            .collect();
+        let versions = |node: NodeId| Some(if node == id(count) { 2 } else { 1 });
+        let stale = staleness_closure(&claims, "input", "consumer", "source", pin_of, versions);
+        assert_eq!(stale.len(), count as usize - 1);
     }
 
     #[test]

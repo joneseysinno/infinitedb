@@ -1867,5 +1867,68 @@ tokens, each connection is one. `Commit`, `SealCut`, `Fork` and `Merge` wait
 for the disk or the indexes, so they leave one thread to other requests. With a
 single executor thread there is none to leave.
 
-This shares threads, not the disk or memory, and a tenant can still take every
-connection slot (`max_connections`).
+This shares threads, not the disk or memory. D-050-82 shares the connections.
+
+### D-050-82 — Connections are shared by client
+
+`max_connections` was first come, first served, so one client that opened that
+many connections and said nothing kept everyone else out.
+
+1. A client is the token a connection gave in `Hello`. Before that, and on a
+   server without tokens, it is the address (an IPv6 /64 is one address).
+2. One client may use every slot while nobody else wants one. When a new
+   connection finds none free, the client that holds the most gives up the
+   connection that has been idle longest. A request that runs is never cut.
+3. On a server with tokens, connections that have not given one hold at most
+   an eighth of the slots against those that have.
+
+A connection closed this way sees the end of the stream and can connect again.
+
+### D-050-83 — What a claim costs in memory
+
+A link took about 2.3 KB of memory for some 200 bytes of content. Most of it
+was the same facts kept again by each index, in maps made for far larger
+values. Every number, id and answer is as before; only the layout changed.
+
+1. `Kind` and `Role` are one pointer to a shared text. `TagSet` is a small
+   sorted list until it has more than 32 tags.
+2. A revision row is 56 bytes. A list of rows is empty, one short block, or a
+   tree, by its length.
+3. The maps are ordered trees. The hash tries they replace kept most of their
+   nodes nearly empty.
+4. The incidence index keeps one row per end. The revisions of a claim are kept
+   apart only when there is more than one.
+5. A shard keeps the ids that left a scope, not a second list of those in it.
+
+`memory_budget` bounds the decoded blocks and the indexes that can go to disk.
+The revision rows stay in memory, so it is still not a cap on the total.
+
+### D-050-84 — An edge, a cell and a history are each read once
+
+Three costs grew with the square of the data.
+
+1. **`traverse` and `is_acyclic`** read an edge again from each of its ends, so
+   an edge over n nodes cost n². Each side of an edge is now read once.
+2. **The chart's trie** split a cell only where all its keys differed at one
+   depth, and shorter keys piled up in the parent. A cell now splits at the
+   first bit its keys differ in, into those too short to have it, those with 0
+   and those with 1. Order of arrival does not matter.
+3. **Histories that arrive out of order**, as they do when a ledger is opened,
+   were inserted in the middle of a long list. They go to a tree beside it.
+
+### D-050-85 — What a commit does not wait for
+
+Three costs that some commit, or the whole process, paid for others.
+
+1. **A finished log is read in parts.** After a checkpoint, each commit deletes
+   a few covered session logs. It first reads each to the end, to keep one that
+   cannot be read or that has claims after its last commit. The log of a large
+   load took half a second. A commit now reads 64 KB and twice what it wrote
+   itself, and the next one reads on.
+2. **Seals pause before a checkpoint looks for one.** A seal could start between
+   the look and the checkpoint, which then waited for the block with all
+   commits behind it. A shard also says that it seals before it looks at the
+   pause, so one of the two sees the other. Of several commits that reach the
+   count at once, one runs the checkpoint.
+3. **Closing a database ends its shard I/O threads.** Each held the pool that was
+   to end it, so none ended.

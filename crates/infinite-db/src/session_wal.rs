@@ -25,7 +25,7 @@
 //! one `sync_all` instead.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -410,17 +410,24 @@ impl SessionWalReader {
     /// The frames up to the first torn one, and where it was (H4). A bad
     /// magic or an I/O error is still an error.
     pub fn read_recoverable_frames(&self) -> io::Result<RecoveredFrames> {
+        match self.cursor()? {
+            Some(cursor) => read_frames(cursor),
+            None => Ok(RecoveredFrames::default()),
+        }
+    }
+
+    fn cursor(&self) -> io::Result<Option<FrameCursor>> {
         if !self.path.exists() {
-            return Ok(RecoveredFrames::default());
+            return Ok(None);
         }
         let mut file = File::open(&self.path)?;
         if file.metadata()?.len() < HEADER_LEN {
             // Created and never synced (see `open_at_path`): no frame of it
             // was ever reported durable.
-            return Ok(RecoveredFrames::default());
+            return Ok(None);
         }
         let durable_len = read_header(&mut file, &self.path)?;
-        read_frames_up_to(&mut file, durable_len)
+        FrameCursor::new(file, durable_len).map(Some)
     }
 }
 
@@ -506,50 +513,120 @@ pub struct TornFrame {
 
 const FRAME_OVERHEAD: u64 = 8 + 32;
 
-fn torn_at(offset: u64, reason: &str) -> Option<TornFrame> {
-    Some(TornFrame {
-        offset,
-        reason: reason.to_string(),
-    })
+/// Reads the committed part of a session log a frame at a time.
+struct FrameCursor {
+    file: BufReader<File>,
+    /// Where the committed part ends.
+    end: u64,
+    /// The file may be shorter than that.
+    file_len: u64,
+    pos: u64,
 }
 
-fn read_frames_up_to(file: &mut File, end_offset: u64) -> io::Result<RecoveredFrames> {
-    let end = end_offset.min(file.metadata()?.len());
-    file.seek(SeekFrom::Start(HEADER_LEN))?;
-    let mut out = Vec::new();
-    let mut pos = HEADER_LEN;
-    let mut stop = None;
-    while pos < end_offset {
-        if pos + FRAME_OVERHEAD > end {
-            stop = torn_at(pos, "session wal frame is incomplete");
-            break;
+impl FrameCursor {
+    fn new(mut file: File, end: u64) -> io::Result<Self> {
+        let file_len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(HEADER_LEN))?;
+        Ok(Self {
+            file: BufReader::new(file),
+            end,
+            file_len,
+            pos: HEADER_LEN,
+        })
+    }
+
+    /// The next frame, `None` at the end, or where the log is torn.
+    fn next(&mut self) -> io::Result<Result<Option<SessionWalFrame>, TornFrame>> {
+        if self.pos >= self.end {
+            return Ok(Ok(None));
+        }
+        let end = self.end.min(self.file_len);
+        if self.pos + FRAME_OVERHEAD > end {
+            return Ok(Err(self.torn("session wal frame is incomplete")));
         }
         let mut len_buf = [0u8; 8];
-        file.read_exact(&mut len_buf)?;
+        self.file.read_exact(&mut len_buf)?;
         let len = u64::from_le_bytes(len_buf);
         // Bound the length by the bytes left before allocating for it: a
         // torn header can hold any value.
-        if len > end - pos - FRAME_OVERHEAD {
-            stop = torn_at(pos, "session wal frame runs past the committed length");
-            break;
+        if len > end - self.pos - FRAME_OVERHEAD {
+            return Ok(Err(
+                self.torn("session wal frame runs past the committed length")
+            ));
         }
         let mut payload = vec![0u8; len as usize];
         let mut checksum = [0u8; 32];
-        file.read_exact(&mut payload)?;
-        file.read_exact(&mut checksum)?;
+        self.file.read_exact(&mut payload)?;
+        self.file.read_exact(&mut checksum)?;
         if blake3::hash(&payload).as_bytes() != &checksum {
-            stop = torn_at(pos, "session wal frame checksum mismatch");
-            break;
+            return Ok(Err(self.torn("session wal frame checksum mismatch")));
         }
         // A frame whose checksum holds but does not decode is not torn:
         // it is data this version cannot read.
-        out.push(decode_payload(&payload)?);
-        pos += FRAME_OVERHEAD + len;
+        let frame = decode_payload(&payload)?;
+        self.pos += FRAME_OVERHEAD + len;
+        Ok(Ok(Some(frame)))
     }
-    Ok(RecoveredFrames {
-        frames: out,
-        torn: stop,
-    })
+
+    fn torn(&self, reason: &str) -> TornFrame {
+        TornFrame {
+            offset: self.pos,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+fn read_frames(mut cursor: FrameCursor) -> io::Result<RecoveredFrames> {
+    let mut out = RecoveredFrames::default();
+    loop {
+        match cursor.next()? {
+            Ok(Some(frame)) => out.frames.push(frame),
+            Ok(None) => return Ok(out),
+            Err(torn) => {
+                out.torn = Some(torn);
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// Reads a finished log to its end, some of it at a time, to learn whether
+/// it can be deleted.
+pub(crate) struct LogCheck {
+    /// `None` when there is no log, or one without a frame.
+    cursor: Option<FrameCursor>,
+    committed: bool,
+}
+
+impl LogCheck {
+    pub(crate) fn open(root: &Path, session: SessionId) -> io::Result<Self> {
+        let reader = SessionWalReader::open(root, session)?;
+        Ok(Self {
+            cursor: reader.cursor()?,
+            committed: true,
+        })
+    }
+
+    /// Read on, and take what was read off `budget`. At the end, whether
+    /// every claim in the log is followed by a commit. `None` when the budget
+    /// ran out first. A log that cannot be read is an error.
+    pub(crate) fn read(&mut self, budget: &mut u64) -> io::Result<Option<bool>> {
+        let Some(cursor) = &mut self.cursor else {
+            return Ok(Some(true));
+        };
+        while *budget > 0 {
+            let start = cursor.pos;
+            match cursor.next()? {
+                Ok(Some(frame)) => {
+                    self.committed = matches!(frame, SessionWalFrame::Intent(_));
+                }
+                Ok(None) => return Ok(Some(self.committed)),
+                Err(torn) => return Err(io::Error::new(io::ErrorKind::InvalidData, torn.reason)),
+            }
+            *budget = budget.saturating_sub(cursor.pos - start);
+        }
+        Ok(None)
+    }
 }
 
 fn encode_intent(checkpoint: &IntentCheckpoint) -> Vec<u8> {
@@ -703,6 +780,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Reads a log a few bytes at a time: how it ends, and in how many parts.
+    fn check_in_parts(root: &Path, session: SessionId) -> io::Result<(bool, usize)> {
+        let mut check = LogCheck::open(root, session)?;
+        let mut parts = 1;
+        loop {
+            if let Some(committed) = check.read(&mut 200)? {
+                return Ok((committed, parts));
+            }
+            parts += 1;
+        }
+    }
+
+    #[test]
+    fn a_log_read_in_parts_says_how_it_ends_and_if_it_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = SessionId(7);
+        assert_eq!(check_in_parts(dir.path(), sid).unwrap(), (true, 1));
+        let mut wal = SessionWalWriter::open(dir.path(), sid).unwrap();
+        for seq in 1..=50 {
+            wal.append_claim(&sample(7, seq)).unwrap();
+        }
+        let intent = IntentCheckpoint::new(
+            RevisionId::legacy(1),
+            RevisionId::legacy(50),
+            IntentOperationKind::Insert,
+        );
+        wal.append_intent(&intent).unwrap();
+        wal.sync_group().unwrap();
+        let (committed, parts) = check_in_parts(dir.path(), sid).unwrap();
+        assert!(committed && parts > 10, "{committed} in {parts}");
+
+        wal.append_claim(&sample(7, 51)).unwrap();
+        wal.sync_group().unwrap();
+        assert!(!check_in_parts(dir.path(), sid).unwrap().0);
+
+        let path = wal.path().to_path_buf();
+        drop(wal);
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(check_in_parts(dir.path(), sid).is_err());
     }
 
     #[test]

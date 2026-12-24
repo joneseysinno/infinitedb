@@ -7,6 +7,7 @@
 //! a cut that would need one of those revisions returns BehindRetention.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::shared_vec::SharedVec;
 use imbl::{OrdMap, OrdSet};
@@ -34,23 +35,35 @@ pub struct ChartHit {
     pub key: VectorKey,
 }
 
+/// A place's key as bytes. Shared: a map copies its nodes when a snapshot
+/// has them, and every key in them.
+type Encoded = Arc<[u8]>;
+
+fn encoded(key: &VectorKey) -> Encoded {
+    Arc::from(codec::encode(key))
+}
+
+/// Where one revision put a place, `None` when it took it away.
+type Placed = (RevisionId, SessionId, Option<Arc<ChartHit>>);
+
 #[derive(Clone, Debug)]
 struct ContainerChart {
     /// Live keys only. A re-place or tombstone drops a key once nothing
     /// current still uses it.
     trie: Trie,
-    latest: OrdMap<NodeId, ChartHit>,
-    by_key: OrdMap<Vec<u8>, IdSet>,
-    known: OrdSet<Vec<u8>>,
+    latest: OrdMap<NodeId, Arc<ChartHit>>,
+    by_key: OrdMap<Encoded, IdSet>,
     /// Keys retained above the floor. Old cuts answer from this.
     history_trie: Trie,
-    ever_by_key: OrdMap<Vec<u8>, IdSet>,
-    /// Revisions oldest-first. `None` is a tombstone.
-    history: OrdMap<NodeId, SharedVec<(RevisionId, SessionId, Option<ChartHit>)>>,
+    ever_by_key: OrdMap<Encoded, IdSet>,
+    /// Revisions oldest-first. `None` is a tombstone. The newest shares its
+    /// hit with `latest`.
+    history: OrdMap<NodeId, SharedVec<Placed>>,
     /// Claims that lost at least one revision to the floor.
     truncated: OrdSet<NodeId>,
     /// Newest revision admitted in this container, per session.
-    frontier: BTreeMap<u32, RevisionId>,
+    /// Shared like the maps above: one session per commit is common.
+    frontier: OrdMap<u32, RevisionId>,
 }
 
 impl ContainerChart {
@@ -59,26 +72,18 @@ impl ContainerChart {
             trie: Trie::new(64),
             latest: OrdMap::new(),
             by_key: OrdMap::new(),
-            known: OrdSet::new(),
             history_trie: Trie::new(64),
             ever_by_key: OrdMap::new(),
             history: OrdMap::new(),
             truncated: OrdSet::new(),
-            frontier: BTreeMap::new(),
+            frontier: OrdMap::new(),
         }
     }
 }
 
 fn note_frontier(bucket: &mut ContainerChart, session: SessionId, revision: RevisionId) {
-    bucket
-        .frontier
-        .entry(session.0)
-        .and_modify(|current| {
-            if revision > *current {
-                *current = revision;
-            }
-        })
-        .or_insert(revision);
+    let newest = bucket.frontier.entry(session.0).or_insert(revision);
+    *newest = revision.max(*newest);
 }
 
 fn is_tip(bucket: &ContainerChart, admits: &impl Fn(SessionId, RevisionId) -> bool) -> bool {
@@ -90,11 +95,11 @@ fn is_tip(bucket: &ContainerChart, admits: &impl Fn(SessionId, RevisionId) -> bo
     bucket
         .frontier
         .iter()
-        .all(|(&session, revision)| admits(SessionId(session), *revision))
+        .all(|(session, revision)| admits(SessionId(*session), *revision))
 }
 
 fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
-    let encoded = codec::encode(key);
+    let encoded = encoded(key);
     let empty = bucket
         .by_key
         .get_mut(&encoded)
@@ -105,7 +110,6 @@ fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
         .unwrap_or(false);
     if empty {
         bucket.by_key.remove(&encoded);
-        bucket.known.remove(&encoded);
         bucket.trie.remove(key);
     }
 }
@@ -224,15 +228,15 @@ impl ChartIndex {
             .find(|endpoint| endpoint.polarity() == crate::kind::Polarity::Head)
             .map(|endpoint| endpoint.node())
             .unwrap_or(container);
-        let hit = ChartHit {
+        let hit = Arc::new(ChartHit {
             claim: claim.id(),
             container,
             subject,
             revision: claim.revision(),
             session: claim.session(),
             key,
-        };
-        let encoded = codec::encode(&hit.key);
+        });
+        let encoded = encoded(&hit.key);
         if !bucket.ever_by_key.contains_key(&encoded) {
             let _ = bucket.history_trie.insert(hit.key.clone());
         }
@@ -242,10 +246,11 @@ impl ChartIndex {
             .or_default()
             .insert(hit.claim);
         if newest && !keep_live_key {
-            if bucket.known.insert(encoded.clone()).is_none() {
+            let ids = bucket.by_key.entry(encoded).or_default();
+            if ids.is_empty() {
                 let _ = bucket.trie.insert(hit.key.clone());
             }
-            bucket.by_key.entry(encoded).or_default().insert(hit.claim);
+            ids.insert(hit.claim);
         }
         bucket
             .history
@@ -302,7 +307,7 @@ impl ChartIndex {
                 for (revision, session, hit) in &retained {
                     note_frontier(&mut rebuilt, *session, *revision);
                     if let Some(hit) = hit {
-                        let encoded = codec::encode(&hit.key);
+                        let encoded = encoded(&hit.key);
                         if !rebuilt.ever_by_key.contains_key(&encoded) {
                             let _ = rebuilt.history_trie.insert(hit.key.clone());
                         }
@@ -315,11 +320,12 @@ impl ChartIndex {
                 }
                 // A tombstone in last place means there is no live key.
                 if let Some((_, _, Some(hit))) = retained.last() {
-                    let encoded = codec::encode(&hit.key);
-                    if rebuilt.known.insert(encoded.clone()).is_none() {
+                    let encoded = encoded(&hit.key);
+                    let ids = rebuilt.by_key.entry(encoded).or_default();
+                    if ids.is_empty() {
                         let _ = rebuilt.trie.insert(hit.key.clone());
                     }
-                    rebuilt.by_key.entry(encoded).or_default().insert(claim_id);
+                    ids.insert(claim_id);
                     rebuilt.latest.insert(claim_id, hit.clone());
                 }
                 rebuilt
@@ -338,7 +344,8 @@ impl ChartIndex {
     pub fn hits(&self) -> Vec<ChartHit> {
         self.by_container
             .values()
-            .flat_map(|bucket| bucket.latest.values().cloned())
+            .flat_map(|bucket| bucket.latest.values())
+            .map(|hit| ChartHit::clone(hit))
             .collect()
     }
 
@@ -394,7 +401,7 @@ impl ChartIndex {
         self.ensure_cut_retained(bucket, &admits)?;
         let mut ids = Vec::new();
         for key in bucket.history_trie.candidates(cell) {
-            if let Some(claims) = bucket.ever_by_key.get(&codec::encode(&key)) {
+            if let Some(claims) = bucket.ever_by_key.get(&encoded(&key)) {
                 ids.extend(claims.iter().copied());
             }
         }
@@ -412,9 +419,9 @@ impl ChartIndex {
             else {
                 continue;
             };
-            if let Some(hit) = hit.clone() {
+            if let Some(hit) = hit {
                 if hit.revision == *revision && prefix_overlap(cell, &hit.key) {
-                    out.push(hit);
+                    out.push(ChartHit::clone(hit));
                 }
             }
         }
@@ -431,7 +438,7 @@ impl ChartIndex {
         let found = bucket.trie.candidates(cell);
         let mut out = Vec::new();
         for key in found {
-            let Some(ids) = bucket.by_key.get(&codec::encode(&key)) else {
+            let Some(ids) = bucket.by_key.get(&encoded(&key)) else {
                 continue;
             };
             for id in ids {
@@ -439,7 +446,7 @@ impl ChartIndex {
                     continue;
                 };
                 if keep(hit) && prefix_overlap(cell, &hit.key) {
-                    out.push(hit.clone());
+                    out.push(ChartHit::clone(hit));
                 }
             }
         }
@@ -449,14 +456,24 @@ impl ChartIndex {
     }
 
     pub fn box_candidates(&self, container: NodeId, region: &BoxQuery) -> Vec<ChartHit> {
-        let mut out: Vec<ChartHit> = self
-            .by_container
-            .get(&container)
-            .into_iter()
-            .flat_map(|bucket| bucket.latest.values())
-            .filter(|hit| intersects_box(&hit.key, region))
-            .cloned()
-            .collect();
+        let Some(bucket) = self.by_container.get(&container) else {
+            return Vec::new();
+        };
+        let mut out: Vec<ChartHit> = match few_in(&bucket.trie, region, bucket.latest.len()) {
+            Some(keys) => keys
+                .iter()
+                .filter_map(|key| bucket.by_key.get(&encoded(key)))
+                .flat_map(|ids| ids.iter())
+                .filter_map(|id| bucket.latest.get(id))
+                .map(|hit| ChartHit::clone(hit))
+                .collect(),
+            None => bucket
+                .latest
+                .values()
+                .filter(|hit| intersects_box(&hit.key, region))
+                .map(|hit| ChartHit::clone(hit))
+                .collect(),
+        };
         out.sort_by_key(|hit| hit.claim);
         out
     }
@@ -475,8 +492,22 @@ impl ChartIndex {
             return Ok(self.box_candidates(container, region));
         }
         self.ensure_cut_retained(bucket, &admits)?;
+        let ids = few_in(&bucket.history_trie, region, bucket.history.len()).map(|keys| {
+            let mut ids: Vec<NodeId> = keys
+                .iter()
+                .filter_map(|key| bucket.ever_by_key.get(&encoded(key)))
+                .flat_map(|ids| ids.iter().copied())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+        let histories: Vec<_> = match &ids {
+            Some(ids) => ids.iter().filter_map(|id| bucket.history.get(id)).collect(),
+            None => bucket.history.values().collect(),
+        };
         let mut out = Vec::new();
-        for revisions in bucket.history.values() {
+        for revisions in histories {
             let Some((_, _, hit)) = revisions
                 .iter()
                 .rev()
@@ -484,9 +515,9 @@ impl ChartIndex {
             else {
                 continue;
             };
-            if let Some(hit) = hit.clone() {
+            if let Some(hit) = hit {
                 if intersects_box(&hit.key, region) {
-                    out.push(hit);
+                    out.push(ChartHit::clone(hit));
                 }
             }
         }
@@ -539,6 +570,12 @@ impl ChartIndex {
         }
         Ok(())
     }
+}
+
+/// The keys of `trie` that meet the box, when it is worth looking up each:
+/// for a large part of `places`, reading all of them is faster.
+fn few_in(trie: &Trie, region: &BoxQuery, places: usize) -> Option<Vec<VectorKey>> {
+    trie.candidates_in(region, places / 8)
 }
 
 /// A place payload is `1u8`, the lane count, then the vector-key encoding.
@@ -606,7 +643,7 @@ mod tests {
         let mut index = ChartIndex::from_claims(&[first]);
         index.admit_one(&second);
         let bucket = index.by_container.values().next().unwrap();
-        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 1);
+        assert_eq!(bucket.ever_by_key[&encoded(&key)].len(), 1);
     }
 
     #[test]
@@ -614,7 +651,7 @@ mod tests {
         let key = point(1, 2, 3);
         let index = ChartIndex::from_claims(&[place(1, &key), place(2, &key)]);
         let bucket = index.by_container.values().next().unwrap();
-        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 2);
+        assert_eq!(bucket.ever_by_key[&encoded(&key)].len(), 2);
     }
 
     #[test]
@@ -627,7 +664,7 @@ mod tests {
         floor.insert(second.session(), RevisionId::ZERO);
         index.set_floor(&floor);
         let bucket = index.by_container.values().next().unwrap();
-        assert_eq!(bucket.ever_by_key[&codec::encode(&key)].len(), 1);
+        assert_eq!(bucket.ever_by_key[&encoded(&key)].len(), 1);
     }
 
     #[test]

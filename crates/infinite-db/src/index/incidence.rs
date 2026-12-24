@@ -1,15 +1,18 @@
 //! `NodeId → (claim id, polarity)` for the latest live revision of each claim.
-//! A second map keys the same rows by `(node, kind)` so a kind-filtered
-//! lookup does not walk every edge on a hub (D-050-24).
+//! The rows are keyed by `(node, kind)`, so a kind-filtered lookup does not
+//! walk every edge on a hub (D-050-24), and one of every kind ranges over the
+//! node's keys (D-050-83).
 
 use std::collections::BTreeMap;
 
+use super::runs::{polarity_byte, polarity_of};
 use super::shared_vec::SharedVec;
 use imbl::OrdMap;
 
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
+use crate::packed_revision::{PackedId, PackedRevision};
 use crate::presence::Standing;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +35,51 @@ pub(crate) struct Revision {
     pub tombstone: bool,
 }
 
+/// A row as it is held in memory: what its key does not say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    claim: PackedId,
+    /// `extra` is the polarity.
+    revision: PackedRevision,
+    space: SpaceId,
+}
+
+const _: () = assert!(std::mem::size_of::<Row>() == 48);
+
+impl Row {
+    fn new(claim: &Claim, polarity: Polarity) -> Self {
+        let mut revision = PackedRevision::new(claim.revision(), claim.session(), false);
+        revision.extra = polarity_byte(polarity);
+        Self {
+            claim: claim.id().into(),
+            revision,
+            space: claim.scope(),
+        }
+    }
+
+    fn full(&self, node: NodeId, kind: &Kind) -> IncidenceRow {
+        IncidenceRow {
+            node,
+            claim: self.claim.into(),
+            polarity: polarity_of(self.revision.extra),
+            space: self.space,
+            revision: self.revision.revision(),
+            session: self.revision.session(),
+            kind: kind.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
-    by_node: OrdMap<NodeId, SharedVec<IncidenceRow>>,
-    by_node_kind: OrdMap<(NodeId, Kind), SharedVec<IncidenceRow>>,
-    /// Every admitted revision, oldest first. Live queries keep the latest.
-    revisions: OrdMap<NodeId, SharedVec<(RevisionId, crate::hlc::SessionId, bool)>>,
+    rows: OrdMap<(NodeId, Kind), SharedVec<Row>>,
+    /// Every admitted revision of a claim, oldest first. Live queries keep
+    /// the latest. A claim that is not here has one revision, the one its
+    /// rows name: most claims are never revised (D-050-83).
+    revisions: OrdMap<NodeId, SharedVec<PackedRevision>>,
     /// Older rows, spilled to sorted run files (D-050-58).
     runs: super::runs::Runs,
-    /// Rows held in `by_node` now.
+    /// Rows held in `rows` now.
     memory_rows: usize,
 }
 
@@ -53,18 +92,6 @@ impl IncidenceIndex {
             index.admit_one(claim);
         }
         index
-    }
-
-    pub fn record(&mut self, row: IncidenceRow) {
-        self.memory_rows += 1;
-        self.by_node
-            .entry(row.node)
-            .or_default()
-            .push_back(row.clone());
-        self.by_node_kind
-            .entry((row.node, row.kind.clone()))
-            .or_default()
-            .push_back(row);
     }
 
     /// [`Self::from_claims`] under a reverse-index policy, keeping only the
@@ -89,8 +116,15 @@ impl IncidenceIndex {
         index.runs.spill = spill;
         let mut ordered: Vec<&Claim> = claims.iter().collect();
         ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
-        for claim in ordered {
-            index.admit_one_with(claim, policy, &keep);
+        for revisions in ordered.chunk_by(|a, b| a.id() == b.id()) {
+            match revisions {
+                [claim] => index.admit_sole(claim, policy, &keep),
+                all => {
+                    for claim in all {
+                        index.admit_one_with(claim, policy, &keep);
+                    }
+                }
+            }
             index.maybe_spill();
         }
         index
@@ -118,18 +152,13 @@ impl IncidenceIndex {
         if self.memory_rows < spill.rows {
             return;
         }
-        let mut rows: Vec<IncidenceRow> = self
-            .by_node
-            .values()
-            .flat_map(|rows| rows.iter().cloned())
-            .collect();
+        let mut rows: Vec<IncidenceRow> = self.iter().collect();
         super::runs::sort_rows(&mut rows);
         let mut next = self.runs.clone();
         match super::runs::Run::write(&spill, &rows).and_then(|run| next.push(run)) {
             Ok(()) => {
                 self.runs = next;
-                self.by_node = OrdMap::new();
-                self.by_node_kind = OrdMap::new();
+                self.rows = OrdMap::new();
                 self.memory_rows = 0;
             }
             Err(_) => {
@@ -163,6 +192,20 @@ impl IncidenceIndex {
         }
     }
 
+    /// Admit a claim no other revision of which is known. Only its rows are
+    /// kept. The caller must [`Self::note`] this revision if another one
+    /// turns up.
+    pub(crate) fn admit_sole(
+        &mut self,
+        claim: &Claim,
+        policy: &crate::options::ReverseIndex,
+        keep: impl Fn(NodeId) -> bool,
+    ) {
+        if policy.indexes(claim.kind().as_str()) && !claim.tombstone() {
+            self.insert_claim_where(claim, keep);
+        }
+    }
+
     /// Record `claim`'s revision by its stamp. Commits can arrive in another
     /// order, and the newest stamp is the latest (D-050-33, D-050-73).
     fn note_revision(&mut self, claim: &Claim) {
@@ -176,12 +219,11 @@ impl IncidenceIndex {
 
     /// Record a revision without its rows. Noting one twice is harmless.
     pub(crate) fn note(&mut self, noted: Revision) {
+        let row = PackedRevision::new(noted.revision, noted.session, noted.tombstone);
         self.revisions
             .entry(noted.id)
             .or_default()
-            .insert_once((noted.revision, noted.session, noted.tombstone), |row| {
-                row.0
-            });
+            .insert_once(row, |row| row.revision());
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
@@ -206,7 +248,7 @@ impl IncidenceIndex {
             if chosen.contains_key(&row.claim) {
                 continue;
             }
-            let Some(visible) = self.latest_admitted(row.claim, &admits).live() else {
+            let Some(visible) = self.latest_admitted(row, &admits).live() else {
                 continue;
             };
             chosen.insert(row.claim, visible);
@@ -219,8 +261,10 @@ impl IncidenceIndex {
     }
 
     /// Rows held in memory; rows spilled to runs are not visited.
-    pub fn iter(&self) -> impl Iterator<Item = &IncidenceRow> {
-        self.by_node.values().flat_map(|rows| rows.iter())
+    pub fn iter(&self) -> impl Iterator<Item = IncidenceRow> + '_ {
+        self.rows
+            .iter()
+            .flat_map(|((node, kind), rows)| rows.iter().map(|row| row.full(*node, kind)))
     }
 
     pub fn incident(
@@ -231,7 +275,7 @@ impl IncidenceIndex {
     ) -> Vec<IncidenceRow> {
         self.rows_for(node, kind)
             .into_iter()
-            .filter(|row| self.latest_live(row.claim).live() == Some(row.revision))
+            .filter(|row| self.latest_live(row).live() == Some(row.revision))
             .filter(|row| polarity.is_none_or(|want| row.polarity == want))
             .filter(|row| kind.is_none_or(|want| &row.kind == want))
             .collect()
@@ -249,17 +293,17 @@ impl IncidenceIndex {
             rows.extend(run.rows_for(node, kind));
         }
         match kind {
-            Some(kind) => rows.extend(
-                self.by_node_kind
-                    .get(&(node, kind.clone()))
-                    .into_iter()
-                    .flat_map(|rows| rows.iter().cloned()),
-            ),
+            Some(kind) => {
+                if let Some(held) = self.rows.get(&(node, kind.clone())) {
+                    rows.extend(held.iter().map(|row| row.full(node, kind)));
+                }
+            }
+            // No kind sorts before the empty one.
             None => rows.extend(
-                self.by_node
-                    .get(&node)
-                    .into_iter()
-                    .flat_map(|rows| rows.iter().cloned()),
+                self.rows
+                    .range((node, Kind::new(""))..)
+                    .take_while(|((at, _), _)| *at == node)
+                    .flat_map(|((_, kind), held)| held.iter().map(|row| row.full(node, kind))),
             ),
         }
         rows
@@ -275,49 +319,33 @@ impl IncidenceIndex {
             if !keep(node) {
                 continue;
             }
-            let row = IncidenceRow {
-                node,
-                claim: claim.id(),
-                polarity: endpoint.polarity(),
-                space: claim.scope(),
-                revision: claim.revision(),
-                session: claim.session(),
-                kind: claim.kind().clone(),
-            };
-            self.by_node.entry(node).or_default().push_back(row.clone());
-            self.memory_rows += 1;
-            self.by_node_kind
-                .entry((node, row.kind.clone()))
+            self.rows
+                .entry((node, claim.kind().clone()))
                 .or_default()
-                .push_back(row);
+                .push_back(Row::new(claim, endpoint.polarity()));
+            self.memory_rows += 1;
         }
     }
 
-    fn latest_live(&self, id: NodeId) -> Standing {
-        Standing::of(
-            self.revisions
-                .get(&id)
-                .and_then(|revisions| revisions.last())
-                .map(|(revision, _session, tombstone)| (*revision, *tombstone)),
-        )
+    /// The latest revision of the claim `row` came from.
+    fn latest_live(&self, row: &IncidenceRow) -> Standing {
+        self.latest_admitted(row, &|_, _| true)
     }
 
     fn latest_admitted(
         &self,
-        id: NodeId,
+        row: &IncidenceRow,
         admits: &impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
     ) -> Standing {
-        Standing::of(
-            self.revisions
-                .get(&id)
-                .and_then(|revisions| {
-                    revisions
-                        .iter()
-                        .rev()
-                        .find(|(revision, session, _)| admits(*session, *revision))
-                })
-                .map(|(revision, _session, tombstone)| (*revision, *tombstone)),
-        )
+        let latest = match self.revisions.get(&row.claim) {
+            None => admits(row.session, row.revision).then_some((row.revision, false)),
+            Some(revisions) => revisions
+                .iter()
+                .rev()
+                .find(|revision| admits(revision.session(), revision.revision()))
+                .map(|revision| (revision.revision(), revision.tombstone)),
+        };
+        Standing::of(latest)
     }
 }
 

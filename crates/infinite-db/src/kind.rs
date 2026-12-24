@@ -4,44 +4,93 @@
 //! distinguishes "declared undirected, but a tail was attached" from a directed
 //! edge. It is not a reader tag: it changes which shapes storage accepts.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+
+/// A label, one word wide. Claims repeat few labels very often, and each used
+/// to hold its own copy of the text, so a thread hands out the one it already
+/// has for the labels it saw lately (D-050-83).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Label(Arc<Box<str>>);
+
+/// Labels a thread remembers. A database with more kinds than this shares
+/// fewer of them, and is otherwise the same.
+const REMEMBERED: usize = 1024;
+
+thread_local! {
+    static LABELS: RefCell<HashSet<Label>> = RefCell::new(HashSet::new());
+}
+
+impl std::borrow::Borrow<str> for Label {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Label {
+    fn new(text: &str) -> Self {
+        let fresh = || Self(Arc::new(text.into()));
+        LABELS
+            .try_with(|labels| {
+                let mut labels = labels.borrow_mut();
+                if let Some(known) = labels.get(text) {
+                    return known.clone();
+                }
+                if labels.len() >= REMEMBERED {
+                    labels.clear();
+                }
+                let label = fresh();
+                labels.insert(label.clone());
+                label
+            })
+            // The thread is ending and its labels are gone.
+            .unwrap_or_else(|_| fresh())
+    }
+}
+
+impl fmt::Debug for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Open relationship or record kind. Storage interprets only the reserved ones.
 ///
 /// Shared: every claim, index row, and snapshot that names a kind holds a
 /// reference, so a clone is a refcount bump and not a string copy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Kind(Arc<str>);
+pub struct Kind(Label);
 
 impl Kind {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(Arc::from(value.into()))
+    pub fn new(value: impl AsRef<str>) -> Self {
+        Self(Label::new(value.as_ref()))
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.0.0
     }
 }
 
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 /// Open endpoint role. A reader may treat it as a port name. Shared like
 /// [`Kind`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Role(Arc<str>);
+pub struct Role(Label);
 
 impl Role {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(Arc::from(value.into()))
+    pub fn new(value: impl AsRef<str>) -> Self {
+        Self(Label::new(value.as_ref()))
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.0.0
     }
 }
 

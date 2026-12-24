@@ -160,11 +160,25 @@ impl Higraph {
         &self,
         blobs: &[NodeId],
     ) -> Result<crate::claim_graph::ClaimGraph, Vec<NodeId>> {
+        // What a second blob encloses is shared, and so is all below it, so a
+        // walk stops where two blobs have been: each node is left twice at most.
         let mut overlap = BTreeSet::new();
-        for i in 0..blobs.len() {
-            for j in (i + 1)..blobs.len() {
-                for node in self.intersection(blobs[i], blobs[j]) {
-                    overlap.insert(node);
+        let mut enclosed_by: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for (blob, start) in blobs.iter().enumerate() {
+            let mut stack = vec![*start];
+            while let Some(node) = stack.pop() {
+                for child in self.out.get(&node).into_iter().flatten() {
+                    if overlap.contains(child) {
+                        continue;
+                    }
+                    match enclosed_by.insert(*child, blob) {
+                        Some(last) if last == blob => {}
+                        Some(_) => {
+                            overlap.insert(*child);
+                            stack.push(*child);
+                        }
+                        None => stack.push(*child),
+                    }
                 }
             }
         }

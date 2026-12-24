@@ -71,6 +71,8 @@ pub struct Database {
     pub(crate) commits: CommitLog,
     next_commit_seq: AtomicU64,
     since_checkpoint: AtomicU64,
+    /// A checkpoint that a commit count triggered is waiting or running.
+    checkpointing: AtomicBool,
     /// The newest stamp any commit in this process has published, packed.
     /// A session opened later starts its clock past it (D-050-50).
     /// Last commit per scope. Readers load it without a lock.
@@ -287,6 +289,7 @@ impl Database {
             commits,
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
+            checkpointing: AtomicBool::new(false),
             scope_commits: arc_swap::ArcSwap::from_pointee(ScopeCommits::new()),
             commit_order: Mutex::new(()),
             window,
@@ -813,8 +816,8 @@ impl Database {
                 out.extend(
                     rows.iter()
                         .map(|meta| crate::commit_backfill::UnrecordedClaim {
-                            session: meta.session,
-                            revision: meta.revision,
+                            session: meta.session(),
+                            revision: meta.revision(),
                             id: *id,
                         }),
                 );
@@ -1002,6 +1005,7 @@ impl Database {
         let checkpoint = checkpoint.with_commit_seq(seq);
         let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
+        let logged = session.wal_mark().pending_bytes;
         if let Err(err) = self.sync_or_defer(session) {
             session.wal_rollback_to(mark);
             return Err(err.into());
@@ -1015,7 +1019,7 @@ impl Database {
         drop(hold);
         drop(gate);
         if self.embedded() {
-            self.maybe_checkpoint();
+            self.maybe_checkpoint(logged);
         }
         if outcome.is_ok() {
             self.after_commit()?;
@@ -1039,6 +1043,7 @@ impl Database {
         let checkpoint = checkpoint.with_commit_seq(seq);
         let mark = session.wal_mark();
         session.append_intent(&checkpoint)?;
+        let logged = session.wal_mark().pending_bytes;
         if let Err(err) = self.sync_or_defer(session) {
             session.wal_rollback_to(mark);
             return Err(err.into());
@@ -1054,7 +1059,7 @@ impl Database {
         drop(hold);
         drop(gate);
         if self.embedded() {
-            self.maybe_checkpoint();
+            self.maybe_checkpoint(logged);
         }
         if outcome.is_ok() {
             self.after_commit()?;
@@ -1103,7 +1108,7 @@ impl Database {
                 .cloned()
                 .unwrap_or_default();
             // History is in revision order: the last row is the newest.
-            if history.last().map(|meta| meta.revision) > newest.get(&id).copied() {
+            if history.last().map(|meta| meta.revision()) > newest.get(&id).copied() {
                 superseded.push(id);
             }
             history
@@ -1144,18 +1149,29 @@ impl Database {
         })
     }
 
-    fn maybe_checkpoint(&self) {
+    /// After a commit that logged `logged` bytes.
+    fn maybe_checkpoint(&self, logged: u64) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
         if self.checkpoint_commits > 0
             && n >= self.checkpoint_commits
             && self.checkpoint_due(n)
-            && (self.seals_settled() || n >= self.checkpoint_ceiling())
+            // One is enough: the others that reach the count meanwhile would
+            // each run another right after it.
+            && !self.checkpointing.swap(true, Ordering::SeqCst)
         {
-            if let Err(err) = self.timed_checkpoint() {
-                self.note_checkpoint_error(err);
+            if self.seals_settled() || n >= self.checkpoint_ceiling() {
+                if let Err(err) = self.timed_checkpoint() {
+                    self.note_checkpoint_error(err);
+                }
+                self.pause_seals(false);
             }
+            self.checkpointing.store(false, Ordering::SeqCst);
         }
-        if let Err(err) = self.store.drop_covered_logs(COVERED_LOGS_PER_COMMIT) {
+        let budget = COVERED_BYTES_PER_COMMIT.saturating_add(logged.saturating_mul(2));
+        if let Err(err) = self
+            .store
+            .drop_covered_logs(COVERED_LOGS_PER_COMMIT, budget)
+        {
             self.note_checkpoint_error(err);
         }
     }
@@ -1212,7 +1228,7 @@ impl Database {
     pub fn checkpoint(&self) -> Result<(), EngineError> {
         self.timed_checkpoint()?;
         self.store
-            .drop_covered_logs(usize::MAX)
+            .drop_covered_logs(usize::MAX, u64::MAX)
             .inspect_err(|err| self.note_checkpoint_error(err))?;
         Ok(())
     }
@@ -1221,12 +1237,15 @@ impl Database {
     /// under way, with every commit waiting behind it, so one that can be
     /// put off is, and no new seal starts before it has run (D-050-80).
     fn seals_settled(&self) -> bool {
+        self.pause_seals(true);
         let layout = self.layout();
-        let settled = !layout.shards.iter().any(|shard| shard.is_sealing());
-        for shard in &layout.shards {
-            shard.pause_seals(!settled);
+        !layout.shards.iter().any(|shard| shard.is_sealing())
+    }
+
+    fn pause_seals(&self, pause: bool) {
+        for shard in &self.layout().shards {
+            shard.pause_seals(pause);
         }
-        settled
     }
 
     /// A checkpoint without deleting the session logs it covers.
@@ -1713,7 +1732,7 @@ impl Database {
             let view = layout.shards[layout.router.route(claim.id())].view();
             if let Some(rows) = view.revisions.get(&claim.id()) {
                 for meta in rows.iter().rev() {
-                    if !row(meta.revision, meta.scope) {
+                    if !row(meta.revision(), meta.scope) {
                         break;
                     }
                 }
@@ -1895,13 +1914,13 @@ impl Database {
                 };
                 let admitted: Vec<_> = history
                     .iter()
-                    .filter(|meta| cut.admits_revision(meta.session, meta.revision))
+                    .filter(|meta| cut.admits_revision(meta.session(), meta.revision()))
                     .collect();
                 if since_tombstone {
                     admitted
                         .iter()
                         .rev()
-                        .take_while(|meta| !meta.tombstone)
+                        .take_while(|meta| !meta.tombstone())
                         .count() as u64
                 } else {
                     admitted.len() as u64
@@ -1939,7 +1958,7 @@ impl Database {
                         }) else {
                             continue;
                         };
-                        if !meta.tombstone
+                        if !meta.tombstone()
                             && meta.scope == scope
                             && kind.is_none_or(|wanted| &meta.kind == wanted)
                         {
@@ -1985,17 +2004,14 @@ impl Database {
                         }) else {
                             continue;
                         };
-                        if meta.tombstone
+                        if meta.tombstone()
                             || meta.scope != scope
                             || kind.is_some_and(|wanted| &meta.kind != wanted)
                         {
                             continue;
                         }
                         // The row carries the tags: no claim body is read.
-                        let tagged = meta
-                            .tags
-                            .as_deref()
-                            .is_some_and(|tags| tags.contains(&(tag, value)));
+                        let tagged = meta.tags.get(tag) == Some(value);
                         if tagged {
                             ids.push(*id);
                         }
@@ -2089,16 +2105,14 @@ impl Database {
             .flat_map(|rows| rows.iter().rev())
             .filter(|meta| match view {
                 ReadView::Live => true,
-                ReadView::Sealed(cut) => cut.admits_revision(meta.session, meta.revision),
-                ReadView::Branch(branch) => {
-                    branch.base().admits_revision(meta.session, meta.revision)
-                }
+                ReadView::Sealed(cut) => cut.admits_revision(meta.session(), meta.revision()),
+                ReadView::Branch(branch) => branch
+                    .base()
+                    .admits_revision(meta.session(), meta.revision()),
             })
-            .take_while(|meta| !meta.tombstone)
-            .filter(|meta| {
-                tagged.is_none_or(|tag| meta.tags.as_ref().is_some_and(|tags| tags.contains(&tag)))
-            })
-            .map(|meta| meta.revision)
+            .take_while(|meta| !meta.tombstone())
+            .filter(|meta| tagged.is_none_or(|tag| meta.tags.get(tag.0) == Some(tag.1)))
+            .map(|meta| meta.revision())
             .collect();
         own.into_iter().chain(
             revisions
@@ -2122,10 +2136,10 @@ impl Database {
                 let Some(meta) = latest_admitted_meta(&loaded, *id, &admit) else {
                     continue;
                 };
-                if meta.tombstone || meta.scope != scope {
+                if meta.tombstone() || meta.scope != scope {
                     continue;
                 }
-                keys.push((*id, meta.revision));
+                keys.push((*id, meta.revision()));
             }
             // One decode per page touched, not one per id (D-050-51).
             out.extend(claims_at(&loaded, &keys));
@@ -2151,7 +2165,7 @@ impl Database {
                 let meta = latest_admitted_meta(&loaded, id, |session, revision| {
                     cut.admits_revision(session, revision)
                 })?;
-                claim_at(&loaded, id, meta.revision)
+                claim_at(&loaded, id, meta.revision())
             }
             ReadView::Branch(_) => unreachable!("read at its base above"),
         }
@@ -2438,7 +2452,7 @@ impl FeedResolver {
             };
             rows.iter()
                 .rev()
-                .skip_while(|meta| meta.revision > key.revision)
+                .skip_while(|meta| meta.revision() > key.revision)
                 .take(2)
                 .any(|meta| filter.passes(meta.scope, &meta.kind))
         });
@@ -2485,7 +2499,7 @@ impl LiveView {
     /// [`Self::presence`] to tell them apart.
     pub fn fetch_latest(&self, id: NodeId) -> Option<Claim> {
         let shard = self.shard(id);
-        if shard.latest_meta(id)?.tombstone {
+        if shard.latest_meta(id)?.tombstone() {
             return None;
         }
         latest_claim(shard, id)
@@ -2551,13 +2565,10 @@ impl LiveView {
                     let Some(meta) = loaded.latest_meta(*id) else {
                         continue;
                     };
-                    if !meta.tombstone
+                    if !meta.tombstone()
                         && meta.scope == scope
                         && kind.is_none_or(|wanted| &meta.kind == wanted)
-                        && meta
-                            .tags
-                            .as_deref()
-                            .is_some_and(|tags| tags.contains(&(tag, value)))
+                        && meta.tags.get(tag) == Some(value)
                     {
                         ids.push(*id);
                     }
@@ -2588,7 +2599,7 @@ impl LiveView {
                 .iter()
                 .filter_map(|id| {
                     let meta = loaded.latest_meta(*id)?;
-                    (!meta.tombstone).then_some((*id, meta.revision))
+                    (!meta.tombstone()).then_some((*id, meta.revision()))
                 })
                 .collect();
             // One decode per page touched, not one per id (D-050-51).
@@ -2603,6 +2614,10 @@ impl LiveView {
 /// Session logs a commit deletes once a checkpoint covers them (D-050-77).
 /// A commit leaves at most one behind, so the queue shrinks.
 const COVERED_LOGS_PER_COMMIT: usize = 2;
+
+/// Bytes of finished session logs a commit reads before they can be deleted,
+/// besides twice what it wrote itself. That is more than commits add.
+const COVERED_BYTES_PER_COMMIT: u64 = 64 * 1024;
 
 impl Drop for Database {
     fn drop(&mut self) {

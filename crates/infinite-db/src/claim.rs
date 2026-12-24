@@ -18,7 +18,8 @@ pub struct Endpoint {
     tags: TagSet,
     /// The revision of `node` this endpoint means, when it means one
     /// version and not whatever the node says now (CF10). Codec v3.
-    pin: Option<RevisionId>,
+    /// Boxed: few endpoints have one, and every claim has endpoints.
+    pin: Option<Box<RevisionId>>,
 }
 
 impl Endpoint {
@@ -35,12 +36,12 @@ impl Endpoint {
     /// Point at one revision of the node: "approval of drawing rev 7", not
     /// whatever the drawing says now.
     pub fn with_pin(mut self, pin: Option<RevisionId>) -> Self {
-        self.pin = pin;
+        self.pin = pin.map(Box::new);
         self
     }
 
     pub fn pin(&self) -> Option<RevisionId> {
-        self.pin
+        self.pin.as_deref().copied()
     }
 
     pub fn with_polarity(mut self, polarity: Polarity) -> Self {
@@ -280,8 +281,10 @@ struct ClaimBody {
     endpoints: Arc<[Endpoint]>,
     tags: TagSet,
     payload: Arc<[u8]>,
-    provenance: Provenance,
-    valid_to: Option<RevisionId>,
+    /// `None` when nothing is stated. Boxed, like the end below: most
+    /// claims have neither (D-050-83).
+    provenance: Option<Box<Provenance>>,
+    valid_to: Option<Box<RevisionId>>,
     tombstone: bool,
     /// Boxed and `None` when every absence field is at its default, so a
     /// plain claim stays the size it was.
@@ -310,6 +313,10 @@ impl AbsenceFields {
     }
 }
 
+fn stated(provenance: Provenance) -> Option<Box<Provenance>> {
+    (provenance != Provenance::default()).then(|| Box::new(provenance))
+}
+
 /// What a revision held by a claim is there for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevisionUse {
@@ -323,6 +330,9 @@ pub(crate) enum RevisionUse {
 }
 
 impl Claim {
+    /// Heap bytes of a claim before its endpoints, payload and tags.
+    pub(crate) const BODY_BYTES: usize = std::mem::size_of::<ClaimBody>() + 16;
+
     pub fn new(id: NodeId, revision: RevisionId, scope: SpaceId, kind: Kind) -> Self {
         Self(Arc::new(ClaimBody {
             id,
@@ -334,7 +344,7 @@ impl Claim {
             endpoints: Arc::from([]),
             tags: TagSet::new(),
             payload: Arc::from([]),
-            provenance: Provenance::default(),
+            provenance: None,
             valid_to: None,
             tombstone: false,
             absence: None,
@@ -373,12 +383,12 @@ impl Claim {
     }
 
     pub fn with_provenance(mut self, provenance: Provenance) -> Self {
-        self.body().provenance = provenance;
+        self.body().provenance = stated(provenance);
         self
     }
 
     pub fn with_valid_to(mut self, valid_to: Option<RevisionId>) -> Self {
-        self.body().valid_to = valid_to;
+        self.body().valid_to = valid_to.map(Box::new);
         self
     }
 
@@ -506,10 +516,14 @@ impl Claim {
         &self.0.payload
     }
     pub fn provenance(&self) -> &Provenance {
-        &self.0.provenance
+        const NONE: &Provenance = &Provenance {
+            authoring: None,
+            computation: None,
+        };
+        self.0.provenance.as_deref().unwrap_or(NONE)
     }
     pub fn valid_to(&self) -> Option<RevisionId> {
-        self.0.valid_to
+        self.0.valid_to.as_deref().copied()
     }
     pub fn tombstone(&self) -> bool {
         self.0.tombstone
@@ -611,11 +625,10 @@ impl Claim {
         let id = self.id();
         let revision = map(RevisionUse::Own, self.0.revision)?;
         let valid_to = self
-            .0
-            .valid_to
+            .valid_to()
             .map(|revision| map(RevisionUse::Bound, revision))
             .transpose()?;
-        let mut provenance = self.0.provenance.clone();
+        let mut provenance = self.provenance().clone();
         if let Some(authoring) = &mut provenance.authoring {
             authoring.as_of = map(RevisionUse::Bound, authoring.as_of)?;
         }
@@ -628,8 +641,8 @@ impl Claim {
         for endpoint in &mut endpoints {
             let node = endpoint.node();
             endpoint.pin = endpoint
-                .pin
-                .map(|pin| map(RevisionUse::Of(node), pin))
+                .pin()
+                .map(|pin| map(RevisionUse::Of(node), pin).map(Box::new))
                 .transpose()?;
         }
         let headstone = match self.headstone().cloned() {
@@ -655,8 +668,8 @@ impl Claim {
             if !revision.is_global_legacy() {
                 body.session = SessionId(revision.session());
             }
-            body.valid_to = valid_to;
-            body.provenance = provenance;
+            body.valid_to = valid_to.map(Box::new);
+            body.provenance = stated(provenance);
         }
         Ok(self
             .with_endpoints(endpoints)

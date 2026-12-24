@@ -77,7 +77,7 @@ struct InFlight {
 /// A frozen tail that is a durable block now.
 struct SealedTail {
     block: SealedBlock,
-    revisions: imbl::HashMap<NodeId, RevisionList>,
+    revisions: imbl::OrdMap<NodeId, RevisionList>,
 }
 
 /// A tail this many times past its limits makes commits wait for the seal
@@ -233,7 +233,17 @@ impl ShardState {
     pub(crate) fn maybe_seal(&mut self, log: &mut ShardLog) -> io::Result<()> {
         if self.should_seal() {
             match self.sealer.clone() {
-                Some(sealer) => self.start_seal(&sealer),
+                Some(sealer) => {
+                    // Say so before looking at `pause` again: a checkpoint
+                    // pauses and then looks for seals, so one of the two
+                    // sees the other.
+                    self.sealing.store(true, Ordering::SeqCst);
+                    if self.should_seal() {
+                        self.start_seal(&sealer);
+                    } else {
+                        self.sealing.store(false, Ordering::SeqCst);
+                    }
+                }
                 None => self.seal(log)?,
             }
         }

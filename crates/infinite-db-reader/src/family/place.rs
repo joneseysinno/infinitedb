@@ -48,9 +48,20 @@ pub struct PlaceForest {
     place_claims: Vec<Claim>,
     /// Child, container, raw place payload. Decoded by the chart feature.
     placed: BTreeMap<NodeId, Vec<(NodeId, Vec<u8>)>>,
-    /// Depth of every node whose chain to a root is single-parent and off
-    /// every cycle, built once so `depth_of` is O(log n), not O(depth) (M1).
-    depths: BTreeMap<NodeId, usize>,
+    /// Every node whose chain to a root is single-parent and off every cycle,
+    /// built once so `depth_of` is O(log n), not O(depth) (M1).
+    known: BTreeMap<NodeId, Above>,
+}
+
+/// Where a node with a known chain sits on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Above {
+    depth: usize,
+    /// The parent. A root is its own.
+    parent: NodeId,
+    /// An ancestor further up, placed so that any ancestor is a logarithmic
+    /// number of steps away (Myers, "An applicative random-access stack").
+    jump: NodeId,
 }
 
 impl PlaceForest {
@@ -150,7 +161,7 @@ impl PlaceForest {
             unresolved,
             cycles,
         };
-        let depths = known_depths(&parents, &nodes, &cycle_nodes);
+        let known = known_chains(&parents, &nodes, &cycle_nodes);
         Self {
             parents,
             children,
@@ -160,8 +171,58 @@ impl PlaceForest {
             links: ClaimGraph::from_claims(claims, profile),
             place_claims,
             placed,
-            depths,
+            known,
         }
+    }
+
+    /// Where `node` sits, when its chain is known. A node the forest does not
+    /// have stands alone, as a root does.
+    fn above(&self, node: NodeId) -> Option<Above> {
+        match self.known.get(&node) {
+            Some(above) => Some(*above),
+            None if self.nodes.contains(&node) => None,
+            None => Some(Above {
+                depth: 0,
+                parent: node,
+                jump: node,
+            }),
+        }
+    }
+
+    /// The ancestor of `node` at `depth`, or `node` itself when it is no
+    /// deeper. `None` when the chain is not known.
+    pub(crate) fn lift(&self, node: NodeId, depth: usize) -> Option<NodeId> {
+        let mut here = node;
+        let mut above = self.above(node)?;
+        while above.depth > depth {
+            let jump = self.known[&above.jump];
+            (here, above) = if jump.depth >= depth {
+                (above.jump, jump)
+            } else {
+                (above.parent, self.known[&above.parent])
+            };
+        }
+        Some(here)
+    }
+
+    /// The lowest node at or above both. Both chains are known.
+    fn meet(&self, left: NodeId, right: NodeId) -> Option<NodeId> {
+        let depth = self.above(left)?.depth.min(self.above(right)?.depth);
+        let mut left = self.lift(left, depth)?;
+        let mut right = self.lift(right, depth)?;
+        while left != right {
+            // Equal depths have jumps of equal length.
+            let (a, b) = (self.above(left)?, self.above(right)?);
+            if a.depth == 0 {
+                return None;
+            }
+            (left, right) = if a.jump == b.jump {
+                (a.parent, b.parent)
+            } else {
+                (a.jump, b.jump)
+            };
+        }
+        Some(left)
     }
 
     fn chain(&self, node: NodeId) -> Resolved<Vec<NodeId>> {
@@ -212,6 +273,9 @@ impl PlaceForest {
 
 impl Containment for PlaceForest {
     fn parent_of(&self, node: NodeId) -> Resolved<Option<NodeId>> {
+        if let Some(above) = self.above(node) {
+            return Resolved::Known((above.depth > 0).then_some(above.parent));
+        }
         match self.chain(node) {
             Resolved::Known(chain) => Resolved::Known(chain.first().copied()),
             Resolved::Unresolved { node, candidates } => Resolved::Unresolved { node, candidates },
@@ -228,8 +292,8 @@ impl Containment for PlaceForest {
     }
 
     fn depth_of(&self, node: NodeId) -> Resolved<usize> {
-        if let Some(depth) = self.depths.get(&node) {
-            return Resolved::Known(*depth);
+        if let Some(above) = self.above(node) {
+            return Resolved::Known(above.depth);
         }
         match self.chain(node) {
             Resolved::Known(chain) => Resolved::Known(chain.len()),
@@ -239,34 +303,21 @@ impl Containment for PlaceForest {
     }
 
     fn lowest_common(&self, nodes: &[NodeId]) -> Resolved<Option<NodeId>> {
-        if nodes.is_empty() {
-            return Resolved::Known(None);
-        }
-        let mut sets = Vec::new();
         for node in nodes {
+            if self.above(*node).is_some() {
+                continue;
+            }
             match self.chain(*node) {
-                Resolved::Known(chain) => {
-                    let mut set: BTreeSet<NodeId> = chain.into_iter().collect();
-                    set.insert(*node);
-                    sets.push(set);
-                }
+                Resolved::Known(_) => {}
                 Resolved::Unresolved { node, candidates } => {
                     return Resolved::Unresolved { node, candidates };
                 }
                 Resolved::Cycle { nodes } => return Resolved::Cycle { nodes },
             }
         }
-        let mut common = sets[0].clone();
-        for set in &sets[1..] {
-            common = common.intersection(set).copied().collect();
-        }
-        let best = common
-            .into_iter()
-            .max_by_key(|node| match self.depth_of(*node) {
-                Resolved::Known(depth) => depth,
-                _ => 0,
-            });
-        Resolved::Known(best)
+        let mut nodes = nodes.iter().copied();
+        let first = nodes.next();
+        Resolved::Known(nodes.fold(first, |met, node| self.meet(met?, node)))
     }
 
     fn home_of(&self, edge: NodeId) -> Resolved<Option<NodeId>> {
@@ -287,49 +338,70 @@ fn endpoint(claim: &Claim, polarity: Polarity, profile: &Profile) -> Option<Node
         .map(|end| end.node())
 }
 
-/// Depths of the nodes whose path to a root is known: one parent at every
-/// step and no cycle node on the way. Each node is walked once.
-fn known_depths(
+/// The nodes whose path to a root is known: one parent at every step and no
+/// cycle node on the way. Each node is walked once.
+fn known_chains(
     parents: &BTreeMap<NodeId, Vec<NodeId>>,
     nodes: &BTreeSet<NodeId>,
     cycle_nodes: &BTreeSet<NodeId>,
-) -> BTreeMap<NodeId, usize> {
-    let mut depths: BTreeMap<NodeId, usize> = BTreeMap::new();
+) -> BTreeMap<NodeId, Above> {
+    let mut known: BTreeMap<NodeId, Above> = BTreeMap::new();
     let mut unknown: BTreeSet<NodeId> = BTreeSet::new();
     let mut path = Vec::new();
     for start in nodes {
         let mut cursor = *start;
         // Walk up until a node whose answer is already known.
-        let base = loop {
-            if let Some(depth) = depths.get(&cursor) {
-                break Some(*depth);
+        let reaches_root = loop {
+            if known.contains_key(&cursor) {
+                break true;
             }
             if unknown.contains(&cursor) || cycle_nodes.contains(&cursor) {
-                break None;
+                break false;
             }
-            path.push(cursor);
             match parents.get(&cursor).map(Vec::as_slice) {
-                None | Some([]) => break Some(usize::MAX),
-                Some([parent]) => cursor = *parent,
-                Some(_) => break None,
+                None | Some([]) => {
+                    known.insert(
+                        cursor,
+                        Above {
+                            depth: 0,
+                            parent: cursor,
+                            jump: cursor,
+                        },
+                    );
+                    break true;
+                }
+                Some([parent]) => {
+                    path.push(cursor);
+                    cursor = *parent;
+                }
+                Some(_) => {
+                    path.push(cursor);
+                    break false;
+                }
             }
         };
-        match base {
-            // `path` ends at the root, which has depth 0.
-            Some(usize::MAX) => {
-                for (from_root, node) in path.drain(..).rev().enumerate() {
-                    depths.insert(node, from_root);
-                }
-            }
-            Some(depth) => {
-                for (step, node) in path.drain(..).rev().enumerate() {
-                    depths.insert(node, depth + step + 1);
-                }
-            }
-            None => unknown.extend(path.drain(..)),
+        if !reaches_root {
+            unknown.extend(path.drain(..));
+            continue;
+        }
+        let mut parent = cursor;
+        for node in path.drain(..).rev() {
+            let above = known[&parent];
+            let jump = known[&above.jump];
+            // Two equal jumps in a row join into one twice as long.
+            let joins = above.depth - jump.depth == jump.depth - known[&jump.jump].depth;
+            known.insert(
+                node,
+                Above {
+                    depth: above.depth + 1,
+                    parent,
+                    jump: if joins { jump.jump } else { parent },
+                },
+            );
+            parent = node;
         }
     }
-    depths
+    known
 }
 
 fn find_cycles(

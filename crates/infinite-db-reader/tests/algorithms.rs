@@ -10,7 +10,7 @@ use infinite_db::kind::{Directionality, KIND_CHART, KIND_PLACE, Kind, Polarity, 
 use infinite_db::tags::TagSet;
 use infinite_db::traversal::{TraversalDirection, TraversalMode, TraversalSpec, traverse};
 use infinite_db_reader::admit;
-use infinite_db_reader::algo::analytics::{center_periphery, constellations};
+use infinite_db_reader::algo::analytics::{center_periphery, constellations, modularity};
 use infinite_db_reader::algo::components::{
     cycle_nodes, strong_components, topological, weak_components,
 };
@@ -18,11 +18,13 @@ use infinite_db_reader::algo::faces::faces;
 use infinite_db_reader::algo::flow::{
     DirectionBox, flow_vectors, group_by_direction, outside_box, quantize_axis,
 };
-use infinite_db_reader::algo::traverse::{bfs, dfs, dijkstra};
-use infinite_db_reader::claim_graph::ClaimGraph;
+use infinite_db_reader::algo::traverse::{bfs, bfs_dir, dfs, dijkstra};
+use infinite_db_reader::cap::{Adjacency, Containment, Dir, Incidence, Nodes, Weights};
+use infinite_db_reader::claim_graph::{ClaimGraph, End};
 use infinite_db_reader::family::chart::ChartView;
 use infinite_db_reader::family::graph::simple_graph;
 use infinite_db_reader::family::place::PlaceForest;
+use infinite_db_reader::mono::Resolved;
 use infinite_db_reader::profile::Profile;
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
@@ -371,4 +373,172 @@ fn deep_chains_do_not_overflow_the_stack() {
     let strong = strong_components(&ring).into_parts().0;
     assert_eq!(strong.len(), 1);
     assert_eq!(strong[0].len(), hops as usize + 1);
+}
+
+/// A graph that does not say its adjacency goes by ends, so every algorithm
+/// asks it for neighbours node by node.
+struct NodeByNode(ClaimGraph);
+
+impl Nodes for NodeByNode {
+    fn nodes(&self) -> Vec<NodeId> {
+        self.0.nodes()
+    }
+    fn has_node(&self, id: NodeId) -> bool {
+        self.0.has_node(id)
+    }
+}
+
+impl Incidence for NodeByNode {
+    fn incident_edges(&self, node: NodeId) -> &[NodeId] {
+        self.0.incident_edges(node)
+    }
+    fn endpoints_of(&self, edge: NodeId) -> &[End] {
+        self.0.endpoints_of(edge)
+    }
+}
+
+impl Weights for NodeByNode {
+    fn weight_of(&self, edge: NodeId) -> u64 {
+        self.0.weight_of(edge)
+    }
+}
+
+impl Adjacency for NodeByNode {}
+
+/// Links of 2 to 25 ends with mixed polarities. Some name other links.
+fn mixed_links(seed: u64) -> Vec<Claim> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % limit
+    };
+    let nodes = 2 + below(40);
+    let links = below(20);
+    let mut claims = Vec::new();
+    for link in 0..links {
+        let arity = if below(3) == 0 { 3 + below(23) } else { 2 };
+        let ends = (0..arity).map(|_| {
+            let node = match below(12) {
+                0 => 1000 + below(links),
+                _ => 1 + below(nodes),
+            };
+            let polarity = match below(3) {
+                0 => Polarity::Tail,
+                1 => Polarity::Head,
+                _ => Polarity::Neutral,
+            };
+            Endpoint::new(Role::new("n"), id(u128::from(node))).with_polarity(polarity)
+        });
+        let ends = ends.collect();
+        let mut tags = TagSet::new();
+        tags.insert(Profile::graph().weight_tag, below(4));
+        claims.push(
+            undirected(1000 + u128::from(link), &[])
+                .with_endpoints(ends)
+                .with_tags(tags),
+        );
+    }
+    claims
+}
+
+#[test]
+fn reading_each_edge_once_answers_as_reading_it_from_every_end() {
+    for seed in 1..400 {
+        let admitted = admit(&mixed_links(seed), &cut());
+        let once = ClaimGraph::from_admitted(&admitted, &Profile::hypergraph());
+        let every = once.map_ref(|graph| NodeByNode(graph.clone()));
+        let (a, b) = (once.value(), every.value());
+        assert_eq!(strong_components(&once), strong_components(&every));
+        assert_eq!(topological(&once), topological(&every), "seed {seed}");
+        assert_eq!(center_periphery(&once), center_periphery(&every));
+        let groups = constellations(&once);
+        assert_eq!(groups, constellations(&every), "seed {seed}");
+        assert_eq!(modularity(a, groups.value()), modularity(b, groups.value()));
+        for start in [1, 2, 1000, 77_777].map(id) {
+            for dir in [Dir::Out, Dir::In, Dir::Both] {
+                assert_eq!(bfs_dir(a, start, dir), bfs_dir(b, start, dir));
+            }
+            assert_eq!(dfs(a, start), dfs(b, start), "seed {seed}");
+            assert_eq!(dijkstra(a, start), dijkstra(b, start), "seed {seed}");
+        }
+    }
+}
+
+/// At the square of its size, this would not end.
+#[test]
+fn one_edge_over_every_node_is_read_once() {
+    let count = 200_000;
+    let nodes: Vec<u128> = (1..=count).collect();
+    let admitted = admit(&[undirected(1 << 40, &nodes)], &cut());
+    let graph = ClaimGraph::from_admitted(&admitted, &Profile::hypergraph());
+    let all: Vec<NodeId> = nodes.iter().copied().map(id).collect();
+    assert_eq!(bfs(graph.value(), id(5)).len(), all.len());
+    assert_eq!(dijkstra(graph.value(), id(5)).len(), all.len());
+    assert_eq!(dfs(graph.value(), id(1)), all);
+    assert_eq!(strong_components(&graph).value(), &vec![all.clone()]);
+    assert_eq!(constellations(&graph).value(), &vec![all.clone()]);
+    assert_eq!(center_periphery(&graph).value()[0].center, all);
+}
+
+#[test]
+fn a_node_without_links_keeps_its_own_community() {
+    let claims = [undirected(10, &[1, 2])];
+    let graph = ClaimGraph::from_admitted(&admit(&claims, &cut()), &Profile::hypergraph());
+    let alone = graph.map_ref(|graph| {
+        let edges = graph.edges().into_iter().cloned();
+        let edges = edges.map(|edge| (edge.id, edge)).collect();
+        ClaimGraph::from_parts("alone", [1, 2, 3].map(id).into(), edges)
+    });
+    assert_eq!(
+        constellations(&alone).value(),
+        &vec![vec![id(1), id(2)], vec![id(3)]]
+    );
+}
+
+/// Parents, depths and meeting points of a deep, forked tree against walking up.
+#[test]
+fn places_meet_where_their_chains_do() {
+    let parent = |node: u128| match node {
+        1 => None,
+        // A long chain with a fork every seven places.
+        node if node % 7 == 0 => Some(node / 2),
+        node => Some(node - 1),
+    };
+    let count = 700;
+    let mut claims: Vec<Claim> = (2..=count)
+        .map(|node| {
+            let up = parent(node).expect("not the root");
+            place_payload(10_000 + node, up, node, Vec::new())
+        })
+        .collect();
+    claims.push(place_payload(20_000, 5_000, 5_001, Vec::new()));
+    let forest = PlaceForest::from_claims(&admit(&claims, &cut()), &Profile::place_forest());
+    let forest = forest.value();
+    let chain = |node: u128| -> Vec<u128> {
+        std::iter::successors(Some(node), |node| parent(*node)).collect()
+    };
+    for left in (1..=count).step_by(13) {
+        assert_eq!(
+            forest.depth_of(id(left)),
+            Resolved::Known(chain(left).len() - 1)
+        );
+        assert_eq!(
+            forest.parent_of(id(left)),
+            Resolved::Known(parent(left).map(id))
+        );
+        for right in (1..=count).step_by(17) {
+            let above = chain(right);
+            let meet = chain(left).into_iter().find(|node| above.contains(node));
+            assert_eq!(
+                forest.lowest_common(&[id(left), id(right)]),
+                Resolved::Known(meet.map(id))
+            );
+        }
+        assert_eq!(
+            forest.lowest_common(&[id(left), id(5_001)]),
+            Resolved::Known(None)
+        );
+    }
 }
