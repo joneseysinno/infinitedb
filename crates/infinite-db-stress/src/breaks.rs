@@ -83,7 +83,7 @@ pub fn writer(dir: &str, next: u64, seed: u64) {
                 }
             }
         });
-        for group in next.. {
+        for group in next..=u64::MAX {
             let own = (rng.below(2) == 0).then(|| db.open_session().unwrap());
             let session = own.as_ref().unwrap_or(&session);
             db.assert_claims(session, (0..GROUP).map(|at| member(group, at)).collect())
