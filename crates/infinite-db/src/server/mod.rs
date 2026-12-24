@@ -9,6 +9,7 @@ pub mod codec;
 pub mod executor;
 pub mod runtime;
 pub mod session;
+mod slots;
 pub mod tcp;
 
 pub use api::{ApiError, Request, Response};
