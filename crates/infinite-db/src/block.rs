@@ -58,7 +58,7 @@ pub struct PageRef {
 
 /// Where each page of a block file sits. Ordinary pages come first, in
 /// `(id, revision)` order; place pages after them never mix the two.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Layout {
     pub pages: Box<[PageRef]>,
     /// Pages before this index hold ordinary claims.
@@ -217,12 +217,21 @@ pub struct DecodedBlock {
 impl DecodedBlock {
     /// Sort `claims` into block order and build the lookup tables.
     pub fn new(mut claims: Vec<Claim>) -> Self {
-        claims.sort_by(|left, right| {
-            chart_key(left)
-                .cmp(chart_key(right))
-                .then_with(|| left.id().cmp(&right.id()))
-                .then_with(|| left.revision().cmp(&right.revision()))
-        });
+        claims.sort_by(block_order);
+        Self::of_sorted(claims)
+    }
+
+    /// [`Self::new`] of claims that should be in block order already, as a
+    /// block file has them. Gives them back if they are not.
+    pub(crate) fn from_ordered(claims: Vec<Claim>) -> Result<Self, Vec<Claim>> {
+        if claims.is_sorted_by(|a, b| block_order(a, b).is_le()) {
+            Ok(Self::of_sorted(claims))
+        } else {
+            Err(claims)
+        }
+    }
+
+    fn of_sorted(claims: Vec<Claim>) -> Self {
         let place_from = claims.partition_point(|claim| chart_key(claim).is_empty());
         let mut places: Vec<(NodeId, RevisionId, u32)> = claims[place_from..]
             .iter()
@@ -549,6 +558,14 @@ impl Drop for Inner {
             }
         }
     }
+}
+
+/// The order of claims in a block: by place key, id, then revision.
+fn block_order(left: &Claim, right: &Claim) -> std::cmp::Ordering {
+    chart_key(left)
+        .cmp(chart_key(right))
+        .then_with(|| left.id().cmp(&right.id()))
+        .then_with(|| left.revision().cmp(&right.revision()))
 }
 
 /// Place claims sort by their key bytes. Every other claim has an empty key,

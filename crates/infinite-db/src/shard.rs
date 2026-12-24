@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::block::SealedBlock;
 use crate::block_cache::BlockCache;
-use crate::block_codec::{self, load_shard_blocks};
+use crate::block_codec::{self, ShardBlocks};
 use crate::catalog::CompactionPolicy;
 use crate::claim::Claim;
 use crate::gc;
@@ -93,34 +93,32 @@ struct HeldBatch {
 }
 
 impl ShardState {
+    /// The shard over `loaded`, its blocks, and `tail`. A claim of the tail
+    /// that a block holds is dropped.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         root: &Path,
         shard: u16,
-        tail: Vec<Claim>,
+        loaded: ShardBlocks,
+        mut tail: Vec<Claim>,
         view: Arc<ShardViewHandle>,
         seal_claims: usize,
         seal_bytes: usize,
         cache: Arc<BlockCache>,
     ) -> io::Result<Self> {
-        let loaded = load_shard_blocks(root, shard)?;
-        let newest_local = loaded.newest_local;
-        let blocks = loaded.blocks;
-        let present: std::collections::HashSet<_> = blocks
-            .iter()
-            .flat_map(|block| {
-                block
-                    .decoded()
-                    .claims()
-                    .iter()
-                    .map(Claim::residence_key)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let tail = LiveTail::from_claims(
-            tail.into_iter()
-                .filter(|claim| !present.contains(&claim.residence_key()))
-                .collect(),
-        );
+        let keys = tail.iter().map(Claim::residence_key).collect();
+        let sealed = loaded.sealed_among(&keys);
+        if !sealed.is_empty() {
+            tail.retain(|claim| !sealed.contains(&claim.residence_key()));
+        }
+        let ShardBlocks {
+            blocks,
+            files,
+            rows,
+            newest_local,
+            ..
+        } = loaded;
+        let tail = LiveTail::from_claims(tail);
         // Past every block file, readable or quarantined (M6).
         let next_local = newest_local.unwrap_or(0).saturating_add(1);
         let state = Self {
@@ -142,10 +140,12 @@ impl ShardState {
             sealing: Arc::default(),
             pause: Arc::default(),
         };
-        state.publish();
+        state
+            .view
+            .publish_rows(&state.blocks, rows, state.tail.claims());
         // Every block came from its file, so each is durable: from here its
         // claims may leave memory (D-050-51).
-        for (block, (path, layout)) in state.blocks.iter().zip(loaded.files) {
+        for (block, (path, layout)) in state.blocks.iter().zip(files) {
             block.make_evictable(path, layout, &state.cache);
         }
         Ok(state)

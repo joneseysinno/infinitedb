@@ -263,7 +263,8 @@ mod tests {
             task.install(Adder { rx, out, expect: 0 });
             tx.send(Some(usize::from(bad))).unwrap();
             task.notify();
-            tx.send(None).unwrap();
+            // The worker that panicked may have dropped its end already.
+            assert!(tx.send(None).is_ok() || bad);
             task.notify();
             assert!(stopped.recv().is_err());
             assert_eq!(seen.iter().count(), usize::from(!bad));

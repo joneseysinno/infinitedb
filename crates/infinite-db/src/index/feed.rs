@@ -28,6 +28,16 @@ pub struct FeedEntry {
     pub id: NodeId,
 }
 
+impl FeedEntry {
+    pub(crate) fn of(claim: &Claim) -> Self {
+        Self {
+            session: claim.session(),
+            revision: claim.revision(),
+            id: claim.id(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FeedRow {
     revision: PackedRevision,
@@ -35,6 +45,13 @@ struct FeedRow {
 }
 
 impl FeedRow {
+    fn new(entry: &FeedEntry) -> Self {
+        Self {
+            revision: PackedRevision::new(entry.revision, entry.session, false),
+            id: entry.id.into(),
+        }
+    }
+
     fn entry(&self) -> FeedEntry {
         FeedEntry {
             session: self.revision.session(),
@@ -120,24 +137,33 @@ pub struct FeedIndex {
 
 impl FeedIndex {
     pub fn from_claims(claims: &[Claim]) -> Self {
+        let mut entries: Vec<FeedEntry> = claims.iter().map(FeedEntry::of).collect();
+        entries.sort_unstable_by_key(|entry| (entry.session, entry.revision));
+        Self::from_runs(vec![entries])
+    }
+
+    /// The feed of `runs`, each in feed order.
+    pub(crate) fn from_runs(runs: Vec<Vec<FeedEntry>>) -> Self {
+        let mut entries = runs.concat();
+        // A stable sort finds the runs and merges them.
+        entries.sort_by_key(|entry| (entry.session, entry.revision));
+        entries.dedup_by_key(|entry| (entry.session, entry.revision));
         let mut index = Self::default();
-        let mut ordered: Vec<&Claim> = claims.iter().collect();
-        ordered.sort_unstable_by_key(|claim| (claim.session(), claim.revision()));
-        for claim in ordered {
-            index.admit_one(claim);
+        for session in entries.chunk_by(|a, b| a.session == b.session) {
+            let feed = SessionFeed {
+                rows: session.iter().map(FeedRow::new).collect(),
+                late: OrdMap::new(),
+            };
+            index.by_session.insert(session[0].session.0, feed);
         }
         index
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
-        let row = FeedRow {
-            revision: PackedRevision::new(claim.revision(), claim.session(), false),
-            id: claim.id().into(),
-        };
         self.by_session
             .entry(claim.session().0)
             .or_default()
-            .admit(row);
+            .admit(FeedRow::new(&FeedEntry::of(claim)));
     }
 
     /// Whether the claim with this revision was admitted.

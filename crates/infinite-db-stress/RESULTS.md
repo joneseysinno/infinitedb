@@ -37,6 +37,17 @@ same slow saves came with no noise at all: 100 fresh databases saving at the
 same rate all reached their first checkpoint in the same instant. The bench now
 starts them at different points.
 
+**Fourth update: opening** (D-050-87). `stress starve 4000000 0`, kept, then
+`stress reopen` in a fresh process with the files in the system's cache.
+
+| 4 million links, reopen | Before | After |
+| --- | --- | --- |
+| 4 CPUs, middle of 3 runs | 22.3 s | 3.9 s |
+| One CPU, one run | 35.1 s | 11.2 s |
+| 4 CPUs, 512 MiB budget, one run | 29.7 s | 9.4 s |
+
+Peak memory is the same within 3% (3.1 GB; 2.9 to 3.0 GB with the budget).
+
 **Third update: connections, memory and large data** (D-050-82 to D-050-85,
 reader D-R19). The whole stress test was run again. Single runs unless noted.
 

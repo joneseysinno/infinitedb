@@ -1953,3 +1953,42 @@ damaged length in the middle of a log hid every commit after it.
    log is searched for a whole one, because the damaged part can be the length.
 
 A log cut exactly between two commits still reads as a shorter log.
+
+### D-050-87 — Open reads each block file once, on every core
+
+An open read and decoded every block twice, one shard at a time: once to learn
+which claims are sealed, and again to build the shards. Then one thread sorted
+all claims to rebuild the indexes, and lists grew by a copy for each row.
+
+1. **One read.** Recovery decodes the blocks and hands them, with their revision
+   rows, to the shards. With a bounded cache a block's claims go to the cache as
+   soon as it is read, so an open holds no more decoded blocks than it has
+   threads.
+2. **Every core.** Block files, shard logs, shard views and index rows are worked
+   on side by side. `io_threads`, or the shared runtime's, is the limit for the
+   first three, `index_partitions` for the last.
+3. **Repeats are looked for where they can be.** A crash can leave a claim in two
+   blocks, or in a block and a log. Both copies have one revision, so only
+   revisions that two blocks cover, or a block and the log, are compared.
+4. **Lists are made whole.** Index rows are sorted first and each list is made
+   once, at its length.
+
+Files, answers and the rules of recovery are as before. An open still reads
+every claim, so its time grows with the ledger.
+
+### D-050-88 — A sealed block's index rows can be saved beside it
+
+An open is still as long as the ledger, because every index is made again from
+the claims. A sealed block never changes, so the rows made from it can be kept.
+
+1. **Derived, never trusted alone.** A catalogue file names the blocks it covers
+   by number and checksum. If one is missing, damaged or of another block, the
+   rows are made from the block again.
+2. **Read by the piece.** Rows sit in key order in 16 KiB pages, compressed,
+   each with a checksum of its own. An open reads the footer and a summary; a
+   lookup reads the table's page index and filter once, then a page.
+3. **Merged without the blocks.** Catalogues of one shard merge into one, so a
+   lookup need not ask every block.
+
+Only the file, with the revision rows, exists so far (`sidecar`). No database
+writes or reads one yet.

@@ -97,14 +97,47 @@ pub(crate) struct Rebuilt {
     pub unrecorded: BTreeMap<SpaceId, (RevisionId, SessionId)>,
 }
 
-/// Work out each scope's last commit from every claim, in `(id, revision)`
-/// order, and every commit record's span.
+/// Work out each scope's last commit from every claim and every commit
+/// record's span. The claims come in lists that share no id, each in
+/// `(id, revision)` order.
 ///
 /// A revision changes its own scope, and the scope the id was in before.
-pub(crate) fn rebuild(claims: &[Claim], spans: &[Span]) -> Rebuilt {
+pub(crate) fn rebuild(runs: &[Vec<Claim>], spans: &[Span], threads: usize) -> Rebuilt {
     let index = SpanIndex::new(spans);
-    let mut records: BTreeMap<SpaceId, usize> = BTreeMap::new();
-    let mut unrecorded: BTreeMap<SpaceId, (RevisionId, SessionId)> = BTreeMap::new();
+    let found = crate::parallel::map(threads, runs.iter().collect(), |claims| {
+        rebuild_run(claims, &index)
+    });
+    let mut out = Rebuilt {
+        records: BTreeMap::new(),
+        unrecorded: BTreeMap::new(),
+    };
+    for run in found {
+        for (scope, record) in run.records {
+            raise(&mut out.records, scope, record);
+        }
+        for (scope, found) in run.unrecorded {
+            raise(&mut out.unrecorded, scope, found);
+        }
+    }
+    let records = &out.records;
+    out.unrecorded.retain(|scope, (revision, _)| {
+        records
+            .get(scope)
+            .is_none_or(|record| spans[*record].2 < *revision)
+    });
+    out
+}
+
+fn raise<T: Ord + Copy>(newest: &mut BTreeMap<SpaceId, T>, scope: SpaceId, found: T) {
+    let held = newest.entry(scope).or_insert(found);
+    *held = found.max(*held);
+}
+
+fn rebuild_run(claims: &[Claim], index: &SpanIndex) -> Rebuilt {
+    let mut out = Rebuilt {
+        records: BTreeMap::new(),
+        unrecorded: BTreeMap::new(),
+    };
     let mut before: Option<&Claim> = None;
     for claim in claims {
         let left = before
@@ -114,27 +147,16 @@ pub(crate) fn rebuild(claims: &[Claim], spans: &[Span]) -> Rebuilt {
         let record = index.find(claim.session(), claim.revision());
         for scope in std::iter::once(claim.scope()).chain(left) {
             match record {
-                Some(record) => {
-                    let newest = records.entry(scope).or_insert(record);
-                    *newest = record.max(*newest);
-                }
-                None => {
-                    let found = (claim.revision(), claim.session());
-                    let newest = unrecorded.entry(scope).or_insert(found);
-                    *newest = found.max(*newest);
-                }
+                Some(record) => raise(&mut out.records, scope, record),
+                None => raise(
+                    &mut out.unrecorded,
+                    scope,
+                    (claim.revision(), claim.session()),
+                ),
             }
         }
     }
-    unrecorded.retain(|scope, (revision, _)| {
-        records
-            .get(scope)
-            .is_none_or(|record| spans[*record].2 < *revision)
-    });
-    Rebuilt {
-        records,
-        unrecorded,
-    }
+    out
 }
 
 /// Scopes one published commit changed. `history` calls back with an id's

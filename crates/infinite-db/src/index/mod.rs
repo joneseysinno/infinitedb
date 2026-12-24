@@ -111,22 +111,41 @@ pub(crate) struct DerivePlan {
 
 /// The claims a rebuild starts from.
 pub(crate) enum RebuildSource {
-    Claims(Vec<Claim>),
+    /// Lists that share no id, each sorted by id, then revision. They are
+    /// worked on side by side (D-050-87).
+    Runs(Vec<Vec<Claim>>),
     /// Shard views taken while commits were held off; the worker reads
     /// their claims itself, so the caller does not wait for the decode.
     Views(Vec<Arc<crate::shard_view::ShardView>>),
 }
 
 impl RebuildSource {
-    /// Sorted by id, then revision.
-    fn into_claims(self) -> Vec<Claim> {
-        let mut claims: Vec<Claim> = match self {
-            RebuildSource::Claims(claims) => claims,
-            RebuildSource::Views(views) => views.iter().flat_map(|view| view.claims()).collect(),
-        };
-        claims.sort_by_key(|claim| (claim.id(), claim.revision()));
-        claims
+    fn len(&self) -> usize {
+        match self {
+            RebuildSource::Runs(runs) => runs.iter().map(Vec::len).sum(),
+            RebuildSource::Views(views) => views.iter().map(|view| view.len()).sum(),
+        }
     }
+
+    fn into_runs(self, threads: usize) -> Vec<Vec<Claim>> {
+        match self {
+            RebuildSource::Runs(runs) => runs,
+            RebuildSource::Views(views) => claim_runs(&views, threads),
+        }
+    }
+}
+
+/// Every claim of each view, sorted by id, then revision. Views of
+/// different shards share no id.
+pub(crate) fn claim_runs(
+    views: &[Arc<crate::shard_view::ShardView>],
+    threads: usize,
+) -> Vec<Vec<Claim>> {
+    crate::parallel::map(threads, views.iter().collect(), |view| {
+        let mut claims = view.claims();
+        claims.sort_by_key(Claim::residence_key);
+        claims
+    })
 }
 
 impl IndexState {
@@ -140,39 +159,34 @@ impl IndexState {
         }
     }
 
-    fn global_from(claims: &[Claim], charts: Arc<Select<NodeId>>, names: SystemKindNames) -> Self {
-        let charted_claims: Vec<Claim> = if matches!(*charts, Select::All) {
-            Vec::new()
-        } else {
-            claims
-                .iter()
-                .filter(|claim| charted(claim, &charts, names))
-                .cloned()
-                .collect()
-        };
-        let chart_input = if matches!(*charts, Select::All) {
-            claims
-        } else {
-            &charted_claims
-        };
+    /// The global state of `runs`' claims, from what each run gave.
+    fn global_from(
+        mut placed: Vec<Claim>,
+        feed: Vec<Vec<feed::FeedEntry>>,
+        charts: Arc<Select<NodeId>>,
+        names: SystemKindNames,
+    ) -> Self {
+        // Which lane count a chart takes depends on the order, so it is one
+        // order whatever the shards are.
+        placed.sort_by_key(Claim::residence_key);
         Self {
             incidence: incidence::IncidenceIndex::default(),
-            chart: chart::ChartIndex::from_claims_named(chart_input, names),
+            chart: chart::ChartIndex::from_claims_named(&placed, names),
             charts,
-            judgment: judgment::JudgmentIndex::from_claims_named(claims, names),
-            feed: feed::FeedIndex::from_claims(claims),
+            judgment: judgment::JudgmentIndex::from_claims_named(&placed, names),
+            feed: feed::FeedIndex::from_runs(feed),
             names,
         }
     }
 
     fn partition_from(
-        claims: &[Claim],
+        runs: Vec<Vec<Claim>>,
         policy: &ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
         spill: Option<Arc<runs::Spill>>,
     ) -> Self {
         Self {
-            incidence: incidence::IncidenceIndex::from_claims_spilling(claims, policy, keep, spill),
+            incidence: incidence::IncidenceIndex::from_runs(runs, policy, keep, spill),
             ..Self::default()
         }
     }
@@ -206,7 +220,7 @@ enum Cmd {
     /// policy if one is given (D-050-56).
     Rebuild(RebuildSource, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
     /// A partition's share of a rebuild, already resolved to claims.
-    RebuildPart(u64, Vec<Claim>, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
+    RebuildPart(u64, Vec<Vec<Claim>>, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
     Shutdown,
 }
 
@@ -645,8 +659,14 @@ impl Indexes {
     }
 
     pub(crate) fn rebuild(&self, claims: &[Claim]) {
-        let done = self.start_rebuild(RebuildSource::Claims(claims.to_vec()), None);
-        done.recv()
+        let mut claims = claims.to_vec();
+        claims.sort_by_key(Claim::residence_key);
+        self.rebuild_from(RebuildSource::Runs(vec![claims]));
+    }
+
+    fn rebuild_from(&self, source: RebuildSource) {
+        self.start_rebuild(source, None)
+            .recv()
             .expect("derivation thread stopped before the rebuild was applied");
     }
 
@@ -952,31 +972,36 @@ impl GlobalWorker {
             self.charts = Arc::new(next.charts.clone());
         }
         let policy = Arc::clone(&self.policy);
-        let group = move || {
-            let claims = source.into_claims();
-            // Every revision of an id goes to every partition any of its
-            // revisions has rows in.
-            let mut held: HashMap<NodeId, Held> = HashMap::new();
-            for revisions in claims.chunk_by(|a, b| a.id() == b.id()) {
-                let masks = revisions
-                    .iter()
-                    .map(|claim| rows_mask(claim, &policy, parts));
-                let parts = masks.fold(0, |all, mask| all | mask);
-                if parts != 0 {
-                    let sole = revisions.len() == 1;
-                    held.insert(revisions[0].id(), Held { parts, sole });
-                }
-            }
-            let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
-            for claim in &claims {
-                if let Some(&send) = held.get(&claim.id()) {
-                    for_each_bit(send.parts, |part| groups[part].push(claim.clone()));
-                }
-            }
-            (claims, held, groups)
+        let charts = Arc::clone(&self.charts);
+        let names = inner.names;
+        let small = source.len() < INLINE_REBUILD;
+        let threads = match small {
+            true => 1,
+            false => parts.min(crate::parallel::cpus()),
         };
-        let (claims, held, groups) = self.inbox.while_queueing(&inner.global, group);
-        self.held = held;
+        let group = move || {
+            let runs = source.into_runs(threads);
+            crate::parallel::map(threads, runs, |claims| {
+                RunGroups::of(&claims, parts, &policy, &charts, names)
+            })
+        };
+        let runs = if small {
+            group()
+        } else {
+            self.inbox.while_queueing(&inner.global, group)
+        };
+        let mut groups: Vec<Vec<Vec<Claim>>> = (0..parts).map(|_| Vec::new()).collect();
+        let mut held = Vec::new();
+        let mut placed = Vec::new();
+        let mut feed = Vec::new();
+        for run in runs {
+            for (group, share) in groups.iter_mut().zip(run.groups) {
+                group.push(share);
+            }
+            held.push(run.held);
+            placed.extend(run.placed);
+            feed.push(run.feed);
+        }
         let done = Arc::new(Rebuilt(done));
         for (part, group) in inner.partitions.iter().zip(groups) {
             let share = Cmd::RebuildPart(self.seq, group, next_plan.clone(), Arc::clone(&done));
@@ -985,16 +1010,83 @@ impl GlobalWorker {
         inner.dispatched.note_applied(self.seq);
         let floor = self.working.feed.floor_vector();
         let charts = Arc::clone(&self.charts);
-        let names = inner.names;
-        self.working = if claims.len() < INLINE_REBUILD {
-            IndexState::global_from(&claims, charts, names)
-        } else {
-            self.inbox.while_queueing(&inner.global, move || {
-                IndexState::global_from(&claims, charts, names)
+        let build = move || {
+            let holds = move || {
+                let mut all = HashMap::with_capacity(held.iter().map(Vec::len).sum());
+                all.extend(held.into_iter().flatten());
+                all
+            };
+            let state = move || IndexState::global_from(placed, feed, charts, names);
+            if small || threads < 2 {
+                return (holds(), state());
+            }
+            thread::scope(|scope| {
+                let holds = scope.spawn(holds);
+                let state = state();
+                (holds.join().expect("the held map is built"), state)
             })
+        };
+        (self.held, self.working) = if small {
+            build()
+        } else {
+            self.inbox.while_queueing(&inner.global, build)
         };
         self.working.set_floor(&floor);
         inner.global.publish(self.seq, &self.working, true);
+    }
+}
+
+/// What a rebuild takes from one run of claims.
+struct RunGroups {
+    /// Each partition's share.
+    groups: Vec<Vec<Claim>>,
+    held: Vec<(NodeId, Held)>,
+    /// The claims the chart and the judgments read.
+    placed: Vec<Claim>,
+    /// In feed order.
+    feed: Vec<feed::FeedEntry>,
+}
+
+impl RunGroups {
+    /// `claims` are sorted by id, then revision.
+    fn of(
+        claims: &[Claim],
+        parts: usize,
+        policy: &ReverseIndex,
+        charts: &Select<NodeId>,
+        names: SystemKindNames,
+    ) -> Self {
+        let mut out = Self {
+            groups: vec![Vec::new(); parts],
+            held: Vec::new(),
+            placed: Vec::new(),
+            feed: Vec::with_capacity(claims.len()),
+        };
+        // Every revision of an id goes to every partition any of its
+        // revisions has rows in.
+        for revisions in claims.chunk_by(|a, b| a.id() == b.id()) {
+            let masks = revisions
+                .iter()
+                .map(|claim| rows_mask(claim, policy, parts));
+            let parts = masks.fold(0, |all, mask| all | mask);
+            if parts != 0 {
+                let sole = revisions.len() == 1;
+                out.held.push((revisions[0].id(), Held { parts, sole }));
+            }
+            for claim in revisions {
+                for_each_bit(parts, |part| out.groups[part].push(claim.clone()));
+                out.feed.push(feed::FeedEntry::of(claim));
+                let kind = claim.kind().as_str();
+                if names.is(kind, SystemKind::Judgment)
+                    || (names.is(kind, SystemKind::Place) && charted(claim, charts, names))
+                {
+                    out.placed.push(claim.clone());
+                }
+            }
+        }
+        out.feed
+            .sort_unstable_by_key(|entry| (entry.session, entry.revision));
+        out
     }
 }
 
@@ -1061,12 +1153,12 @@ impl Worker for PartitionWorker {
                 }
                 let policy = Arc::clone(&self.policy);
                 let spill = inner.spill.clone();
-                self.working = if claims.len() < INLINE_REBUILD {
-                    IndexState::partition_from(&claims, &policy, keep, spill)
+                let small = claims.iter().map(Vec::len).sum::<usize>() < INLINE_REBUILD;
+                let work = move || IndexState::partition_from(claims, &policy, keep, spill);
+                self.working = if small {
+                    work()
                 } else {
-                    self.inbox.while_queueing(handle, move || {
-                        IndexState::partition_from(&claims, &policy, keep, spill)
-                    })
+                    self.inbox.while_queueing(handle, work)
                 };
                 handle.publish(seq, &self.working, true);
                 drop(done);
@@ -1403,7 +1495,8 @@ impl Database {
     }
 
     pub fn rebuild_indexes(&self) -> Result<(), crate::engine_error::EngineError> {
-        self.indexes.rebuild(&self.export_claims());
+        self.indexes
+            .rebuild_from(RebuildSource::Views(self.shard_views()));
         self.indexes.persist_floor(&self.root)?;
         Ok(())
     }
