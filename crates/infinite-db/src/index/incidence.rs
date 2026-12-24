@@ -23,12 +23,19 @@ pub struct IncidenceRow {
     pub kind: Kind,
 }
 
+/// That a claim has a revision, without what it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision {
+    pub id: NodeId,
+    pub revision: RevisionId,
+    pub session: crate::hlc::SessionId,
+    pub tombstone: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
     by_node: OrdMap<NodeId, SharedVec<IncidenceRow>>,
     by_node_kind: OrdMap<(NodeId, Kind), SharedVec<IncidenceRow>>,
-    /// Claim → nodes that hold one of its rows. Removal touches those nodes only.
-    by_claim: OrdMap<NodeId, SharedVec<NodeId>>,
     /// Every admitted revision, oldest first. Live queries keep the latest.
     revisions: OrdMap<NodeId, SharedVec<(RevisionId, crate::hlc::SessionId, bool)>>,
     /// Older rows, spilled to sorted run files (D-050-58).
@@ -123,7 +130,6 @@ impl IncidenceIndex {
                 self.runs = next;
                 self.by_node = OrdMap::new();
                 self.by_node_kind = OrdMap::new();
-                self.by_claim = OrdMap::new();
                 self.memory_rows = 0;
             }
             Err(_) => {
@@ -148,29 +154,38 @@ impl IncidenceIndex {
         keep: impl Fn(NodeId) -> bool,
     ) {
         if policy.indexes(claim.kind().as_str()) {
-            self.revisions.entry(claim.id()).or_default().push((
-                claim.revision(),
-                claim.session(),
-                claim.tombstone(),
-            ));
+            self.note_revision(claim);
             if !claim.tombstone() {
                 self.insert_claim_where(claim, keep);
             }
         } else if self.revisions.contains_key(&claim.id()) {
-            self.revisions.entry(claim.id()).or_default().push((
-                claim.revision(),
-                claim.session(),
-                claim.tombstone(),
-            ));
+            self.note_revision(claim);
         }
     }
 
+    /// Record `claim`'s revision by its stamp. Commits can arrive in another
+    /// order, and the newest stamp is the latest (D-050-33, D-050-73).
+    fn note_revision(&mut self, claim: &Claim) {
+        self.note(Revision {
+            id: claim.id(),
+            revision: claim.revision(),
+            session: claim.session(),
+            tombstone: claim.tombstone(),
+        });
+    }
+
+    /// Record a revision without its rows. Noting one twice is harmless.
+    pub(crate) fn note(&mut self, noted: Revision) {
+        self.revisions
+            .entry(noted.id)
+            .or_default()
+            .insert_once((noted.revision, noted.session, noted.tombstone), |row| {
+                row.0
+            });
+    }
+
     pub fn admit_one(&mut self, claim: &Claim) {
-        self.revisions.entry(claim.id()).or_default().push((
-            claim.revision(),
-            claim.session(),
-            claim.tombstone(),
-        ));
+        self.note_revision(claim);
         if !claim.tombstone() {
             self.insert_claim(claim);
         }
@@ -275,10 +290,6 @@ impl IncidenceIndex {
                 .entry((node, row.kind.clone()))
                 .or_default()
                 .push_back(row);
-            let nodes = self.by_claim.entry(claim.id()).or_default();
-            if !nodes.contains(&node) {
-                nodes.push(node);
-            }
         }
     }
 
@@ -307,38 +318,6 @@ impl IncidenceIndex {
                 })
                 .map(|(revision, _session, tombstone)| (*revision, *tombstone)),
         )
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn remove_claim(&mut self, id: NodeId) {
-        let Some(nodes) = self.by_claim.remove(&id) else {
-            return;
-        };
-        for node in nodes {
-            if let Some(rows) = self.by_node.get_mut(&node) {
-                rows.retain(|row| row.claim != id);
-                if rows.is_empty() {
-                    self.by_node.remove(&node);
-                }
-            }
-            let kinds: Vec<Kind> = self
-                .by_node_kind
-                .keys()
-                .filter(|(n, _)| *n == node)
-                .map(|(_, kind)| kind.clone())
-                .collect();
-            for kind in kinds {
-                let key = (node, kind);
-                let Some(rows) = self.by_node_kind.get_mut(&key) else {
-                    continue;
-                };
-                rows.retain(|row| row.claim != id);
-                if rows.is_empty() {
-                    self.by_node_kind.remove(&key);
-                }
-            }
-        }
-        self.revisions.remove(&id);
     }
 }
 
@@ -417,14 +396,6 @@ mod tests {
             index.incident(node, None, Some(&Kind::new("link"))).len(),
             1
         );
-    }
-
-    #[test]
-    fn removal_touches_only_the_claim_s_nodes() {
-        let mut index = IncidenceIndex::from_claims(&[directed(1, 2, 3), directed(4, 5, 6)]);
-        index.remove_claim(NodeId::from_raw(1));
-        assert_eq!(index.count(NodeId::from_raw(2), None, None), 0);
-        assert_eq!(index.count(NodeId::from_raw(5), None, None), 1);
     }
 
     #[test]

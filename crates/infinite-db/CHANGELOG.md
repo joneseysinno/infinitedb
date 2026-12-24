@@ -17,9 +17,21 @@ Breaking changes, in short:
   the same text.
 - Opening a ledger whose `meta/commits.bin` is missing though its checkpoint
   knows one is an error. It opened with an empty log.
+- `CollisionEvaluation::revisions` and `sessions` are methods; they were
+  fields. The type no longer implements `PartialEq`, and `collision::evaluate`
+  and `evaluate_with` are not public.
 - On disk: the format version is unchanged, and 0.6.1 opens a ledger 0.7.0
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses the ledger ("truncated branch file") until 0.7.0 drops that branch.
+
+Hot ids and wide claims (D-050-72, D-050-73).
+
+- Fixed: `incident`, `chart_cell` and `chart_box` could answer from an older
+  revision when two sessions wrote one id and the older stamp committed last.
+- Fixed: a place that moved to another container, or an id that became another
+  kind, stayed in the first container's chart.
+- 80,000 edits of one id take 0.8 s; they took 51 s. A claim with 160,000
+  endpoints is written and indexed in 0.1 s; it took 2.9 s.
 
 Branches (D-050-66, D-050-71).
 

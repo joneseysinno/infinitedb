@@ -1711,3 +1711,38 @@ SES feedback F-19.
 5. **`drop_branch`** removes the branch and its log. The registry records the
    next id, so a dropped branch's id does not name another one later.
 6. `ReadView` is `#[non_exhaustive]`.
+
+### D-050-72 — A long history or a wide claim costs one write
+
+Found by the stress probes of 2026-12-24.
+
+1. **A collision shares the history.** `CollisionEvaluation` listed every
+   earlier revision of an id, copied for every claim of the commit, so n
+   edits of one id cost n². It now holds the id's stored history, which it
+   shares, and `revisions()` and `sessions()` walk it when called. What they
+   answer is unchanged.
+2. **Revision rows are searched, not scanned.** They are in stamp order.
+   Sealing looks up every revision it moves; for a hot id each lookup was a
+   scan, and one seal of 65,536 revisions stalled commits for seconds. A
+   claim committed after a newer stamp is inserted in place, without sorting
+   the history again.
+3. **The reverse index keeps no list of a claim's nodes.** Only a test used
+   it, and building it scanned the list once per endpoint.
+4. The chart's claim lists per key are sets, so moving a place costs the same
+   whatever its history and however many places share a cell.
+
+### D-050-73 — Indexes agree with the latest revision
+
+"Latest" is the newest stamp (D-050-33). The reverse index and the chart took
+the last revision to arrive instead, so a commit with an older stamp that
+landed second moved an edge or a place back for `incident`, `chart_cell` and
+`chart_box`, until the next open rebuilt them. Both now file revisions by
+stamp. An index partition is sent only the ids it has rows for, so a late
+commit that reaches a new partition brings along the revisions that are newer
+than it, whatever their kind.
+
+A container's chart sees only the place claims of that container. A place
+that moved to another container, or an id that became another kind, stayed in
+the first one's chart. Chart reads now check each hit against the id's latest
+revision at the view, and drop it if that is a tombstone, another kind or
+another container.

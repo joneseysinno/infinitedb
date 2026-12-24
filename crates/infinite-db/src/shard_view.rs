@@ -115,36 +115,73 @@ impl RevisionList {
         }
     }
 
-    /// Appends a row. A short list shared with a published view is copied
-    /// (it is short); a long one clones in O(1) and shares its chunks.
+    /// Rows before the first one newer than `revision`.
+    fn rows_through(&self, revision: RevisionId) -> usize {
+        match &*self.0 {
+            Rows::Short(rows) => rows.partition_point(|meta| meta.revision <= revision),
+            Rows::Long(rows) => rows
+                .binary_search_by(|meta| {
+                    // Never equal, so the answer is where the rows change over.
+                    if meta.revision <= revision {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                })
+                .unwrap_or_else(|at| at),
+        }
+    }
+
+    /// Where `revision` is. The rows are in revision order, so this is a
+    /// binary search: sealing a hot id looks up each of its revisions, and a
+    /// scan made that quadratic (D-050-72).
+    fn position(&self, revision: RevisionId) -> Option<usize> {
+        let at = self.rows_through(revision).checked_sub(1)?;
+        (self.get(at)?.revision == revision).then_some(at)
+    }
+
+    fn get(&self, at: usize) -> Option<&RevisionMeta> {
+        match &*self.0 {
+            Rows::Short(rows) => rows.get(at),
+            Rows::Long(rows) => rows.get(at),
+        }
+    }
+
     /// Point `revision` at block `block`. Seal calls this for each claim
     /// it moves out of the tail. Returns whether the revision was found.
     pub fn relocate(&mut self, revision: RevisionId, block: u64) -> bool {
-        let rows = Arc::make_mut(&mut self.0);
-        match rows {
-            Rows::Short(short) => {
-                if let Some(meta) = short.iter_mut().rev().find(|m| m.revision == revision) {
-                    meta.block = block;
-                    return true;
-                }
-            }
-            Rows::Long(long) => {
-                if let Some(at) = long.iter().rposition(|m| m.revision == revision) {
-                    if let Some(meta) = long.get_mut(at) {
-                        meta.block = block;
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        let Some(at) = self.position(revision) else {
+            return false;
+        };
+        let meta = match Arc::make_mut(&mut self.0) {
+            Rows::Short(rows) => rows.get_mut(at),
+            Rows::Long(rows) => rows.get_mut(at),
+        };
+        meta.map(|meta| meta.block = block).is_some()
     }
 
-    /// The row for `revision`, newest first.
+    /// The row for `revision`.
     pub fn find(&self, revision: RevisionId) -> Option<&RevisionMeta> {
-        self.iter().rev().find(|meta| meta.revision == revision)
+        self.get(self.position(revision)?)
     }
 
+    /// Adds a row in revision order. A claim stamped before the newest row
+    /// but committed after it goes where its stamp says (D-050-33).
+    pub fn insert(&mut self, meta: RevisionMeta) {
+        let at = self.rows_through(meta.revision);
+        if at == self.len() {
+            self.push_back(meta);
+            return;
+        }
+        match Arc::make_mut(&mut self.0) {
+            Rows::Short(rows) => rows.insert(at, meta),
+            Rows::Long(rows) => rows.insert(at, meta),
+        }
+    }
+
+    /// Appends a row. A short list shared with a published view is copied
+    /// (it is short); a long one clones in O(1) and shares its chunks.
+    /// `meta` must not be older than the last row; see [`Self::insert`].
     pub fn push_back(&mut self, meta: RevisionMeta) {
         let rows = Arc::make_mut(&mut self.0);
         match rows {
@@ -233,7 +270,7 @@ impl DoubleEndedIterator for RevisionIter<'_> {
 impl ExactSizeIterator for RevisionIter<'_> {}
 
 impl RevisionMeta {
-    fn from_claim(claim: &Claim, block: u64) -> Self {
+    pub(crate) fn from_claim(claim: &Claim, block: u64) -> Self {
         let tags = if claim.tags().is_empty() {
             None
         } else {
@@ -875,7 +912,10 @@ fn find_block(view: &ShardView, local: u64) -> Option<&SealedBlock> {
     }
 }
 
-fn tail_claims<'a>(view: &'a ShardView, id: NodeId) -> impl Iterator<Item = &'a Claim> + 'a {
+fn tail_claims<'a>(
+    view: &'a ShardView,
+    id: NodeId,
+) -> impl DoubleEndedIterator<Item = &'a Claim> + 'a {
     view.segments
         .iter()
         .zip(view.tail_ids.iter())
@@ -910,7 +950,9 @@ pub fn claim_at(view: &ShardView, id: NodeId, revision: RevisionId) -> Option<Cl
     let meta = view.revisions.get(&id)?.find(revision)?;
     match meta.sealed_in() {
         Some(local) => find_block(view, local)?.find(id, revision),
+        // Newest first: most reads of a hot id want its latest.
         None => tail_claims(view, id)
+            .rev()
             .find(|claim| claim.revision() == revision)
             .cloned(),
     }
@@ -937,6 +979,7 @@ pub fn claims_at(view: &ShardView, keys: &[(NodeId, RevisionId)]) -> Vec<Claim> 
             Some(local) => placed.push((local, at)),
             None => {
                 found[at] = tail_claims(view, *id)
+                    .rev()
                     .find(|claim| claim.revision() == *revision)
                     .cloned();
             }
@@ -1143,28 +1186,14 @@ fn refresh_ids(
         if let Some(old) = history.last().cloned() {
             unindex_latest(&mut maps, id, &old);
         }
-        let mut in_order = true;
         for &claim in claims {
-            if history
-                .last()
-                .is_some_and(|last| claim.revision() < last.revision)
-            {
-                in_order = false;
-            }
-            history.push_back(RevisionMeta::from_claim(claim, IN_TAIL));
+            history.insert(RevisionMeta::from_claim(claim, IN_TAIL));
             maps.note_ever(claim.scope(), id);
         }
-        if in_order {
-            // The common case: each new revision is the newest.
-            let latest = history.last().cloned();
-            maps.revisions.insert(id, history);
-            if let Some(latest) = latest {
-                index_latest(id, &latest, &mut maps);
-            }
-        } else {
-            let mut sorted: Vec<RevisionMeta> = history.into_iter().collect();
-            sorted.sort_by_key(|meta| meta.revision);
-            apply_meta(id, sorted, &mut maps);
+        let latest = history.last().cloned();
+        maps.revisions.insert(id, history);
+        if let Some(latest) = latest {
+            index_latest(id, &latest, &mut maps);
         }
     }
     if maps.spill.is_some() {

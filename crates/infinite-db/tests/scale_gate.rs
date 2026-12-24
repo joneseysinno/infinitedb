@@ -117,3 +117,66 @@ fn commit_latency_at_ninety_percent_is_within_twice_ten_percent() {
         );
     }
 }
+
+/// A long history costs a commit nothing (D-050-72). The history is longer
+/// than a shard's tail holds, so the run also seals it.
+#[test]
+fn commits_to_one_id_do_not_slow_down_with_its_history() {
+    const BATCH: usize = 1_000;
+    const BATCHES: usize = 90;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let session = db.open_session().unwrap();
+    let mut times = Vec::new();
+    for _ in 0..if cfg!(debug_assertions) { 10 } else { BATCHES } {
+        for _ in 0..BATCH {
+            db.assert_claim(&session, claim(1)).unwrap();
+        }
+        let started = Instant::now();
+        db.commit(&session).unwrap();
+        times.push(started.elapsed());
+    }
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let (early, late) = (median_band(&times, 1, 10), median_band(&times, 9, 10));
+    let slowest = times.iter().max().unwrap();
+    // Quadratic code took over 30x at this size.
+    assert!(late <= early * 6, "commit went from {early:?} to {late:?}");
+    // The seal looks up every revision it moves. A scan each took 9 s.
+    assert!(
+        *slowest < Duration::from_secs(3),
+        "a commit took {slowest:?}"
+    );
+}
+
+/// Indexing a claim is linear in the nodes it names (D-050-72).
+#[test]
+fn a_claim_with_many_endpoints_is_indexed_in_linear_time() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let ingest = |ends: u128| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let session = db.open_session().unwrap();
+        let ends = (0..ends)
+            .map(|end| Endpoint::new(Role::new("n"), NodeId::from_raw(100 + end)))
+            .collect();
+        let wide = Claim::new(
+            NodeId::from_raw(1),
+            RevisionId::ZERO,
+            SpaceId(1),
+            Kind::new("group"),
+        )
+        .with_endpoints(ends);
+        let started = Instant::now();
+        db.assert_claim(&session, wide).unwrap();
+        db.commit(&session).unwrap();
+        db.wait_indexes().unwrap();
+        started.elapsed()
+    };
+    let (small, large) = (ingest(20_000), ingest(160_000));
+    // Eight times the ends: linear is 8x, quadratic was about 50x.
+    assert!(large <= small * 24, "{small:?} became {large:?}");
+}
