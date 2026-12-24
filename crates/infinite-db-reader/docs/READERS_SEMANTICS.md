@@ -80,6 +80,11 @@ takes `Admitted`, claims that `CutSource::load`, `FrameSource::load`, or
 `NeedsSeal`; the pipeline class is the join. A `Not` selector is `NeedsSeal`
 because it claims absence.
 
+A sealed answer carries its `Basis`: a cut of main, or a branch and how much
+it held. `load_branch` reads a branch. Combinators and `SealCache` compare
+the whole basis, because a branch and main at its fork share a cut and
+differ in what they say (SES feedback R-14).
+
 ## D-R8 — Conflicts are reports
 
 Two parents, an enclosure cycle, a region member assigned twice, a composition

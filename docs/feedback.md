@@ -60,10 +60,11 @@ Versions in use: infinite-db `=0.5.1`, infinite-db-reader `=0.1.1` (feature
 | F-23 | core | Find an old revision by tag | Version 1 of a template without reading 200 | P3 | in 0.7.0 (D-050-69) |
 | R-12 | reader | Package a subgraph with its open ends | Share a workflow without leaking a client or a rate | P2 | in 0.3.0 (D-R18) |
 | R-13 | reader | Standing rules over the feed | The six workflow signals as rules, at the cost of the change | P2 | in 0.3.0 (D-R17) |
+| R-14 | reader | Read a higraph (any family) on a branch | `Graph::higraph` answers "what if?" too | P3 | in 0.3.0 (D-R7) |
 
 ## 0.7.0 round (2026-12-23)
 
-F-17 to F-23, R-12 and R-13 are described in SES's copy of this log
+F-17 to F-23 and R-12 to R-14 are described in SES's copy of this log
 (`docs/infinite-db/feedback.md` in ses2027), whose statuses lead. What the
 work here found:
 
