@@ -381,6 +381,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "infinite-db-stress"
+version = "0.1.0"
+dependencies = [
+ "infinite-db",
+ "infinite-db-reader",
+ "infinite-db-vkey",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "infinite-db-vkey"
 version = "0.6.0"
 

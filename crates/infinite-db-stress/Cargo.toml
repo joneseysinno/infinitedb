@@ -1,0 +1,21 @@
+[package]
+name = "infinite-db-stress"
+version = "0.1.0"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.89"
+description = "Stress harness: doubling ladders, seeded worlds with a truth checker, breaking tests, a server world and a worst-case search."
+license = "MIT"
+publish = false
+repository = "https://github.com/joneseysinno/infinitedb.git"
+
+[[bin]]
+name = "stress"
+path = "src/main.rs"
+
+[dependencies]
+infinite-db = { path = "../infinite-db", features = ["server"] }
+infinite-db-reader = { path = "../infinite-db-reader", features = ["higraph", "chart", "analytics", "incremental"] }
+infinite-db-vkey = { path = "../infinite-db-vkey" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

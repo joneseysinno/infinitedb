@@ -1,0 +1,91 @@
+# Results, 2026-12-24
+
+infinite-db main at `d210e0e` (0.7.0 and reader 0.3.0, unpublished), one cloud
+machine with 4 CPUs, 15 GB of memory and a virtual disk. Mostly single runs:
+trust the growth and the yes/no answers more than exact times.
+
+## Wrong or lost data
+
+1. **A full disk can lose saved commits for good.** `Shard::seal` takes the
+   claims out of the tail (`shard.rs:172`) before it writes the block (`:176`)
+   and does not put them back when the write fails. If the program carries on
+   once there is room, a later seal truncates the log that still held them.
+   11,765 of 82,355 acked claims were missing, 11,712 after a restart.
+   Restarting before the next seal keeps everything.
+   Replay: `full_disk.py recover 12m`.
+2. **Shard logs have no checksum.** `load_shard_tolerant` accepts any record
+   that still decodes (`write_queue.rs:85`). Of 48 single-bit flips, 26 were
+   read back as true with changed content and 3 hid a claim, none reported;
+   11 were refused and 8 did no harm. Sealed blocks do report damage. Two of 6
+   flips in `branches/registry.bin` lost the branch silently.
+   Replay: `stress damage 3`.
+3. **On a shared database the server lets any company read by id.**
+   `Request::Fetch` (`server/api.rs:172`) never looks at the grants. Writes are
+   refused correctly. The other read requests make no grant check in the code
+   either; only `Fetch` was tried. Replay: `stress block 100 shared`.
+4. **A clock that was once ahead hides later edits.** After one commit with the
+   clock a day fast, new sessions stamp behind it: `commit` returns ok, lists
+   the id in `superseded`, and reads keep the older edit until real time
+   catches up. Replay: `stress clock` with `SHIFT=86400`, then `SHIFT=0`.
+
+## Speed
+
+5. **Every server request waits 44 ms.** A reply is written as a length and then
+   a body (`server/tcp.rs:55`) with Nagle's algorithm on, so the body waits for
+   the client's delayed ACK. With quick ACKs the same lookup takes 0.09 ms.
+6. **Commits freeze when each has its own session.** A checkpoint reads and
+   deletes every finished session log while it holds the commit gate
+   (`write.rs:1271`). 70,000 commits took 55 s, with a freeze of 0.3 to 0.4 s
+   about every 3 s; one shared session took 16 s with none over 20 ms. Larger
+   ledgers froze for up to 1.0 s. Replay: `stress freeze 70000`.
+7. **A noisy company slows the others.** 1,000 databases on one runtime, one of
+   them writing flat out: the slowest 1 in 100 lookups went from 2.2 to 57 ms and
+   saves from 3.3 to 160 ms. In one shared database the slowest 1 in 100 were
+   above 1 s even without the noise. 200 silent connections stop new ones for
+   that server; other companies' servers are not affected.
+8. **Quadratic or close to it:**
+
+| Where | Measured |
+| --- | --- |
+| `traverse` over one big hyperedge (infinite-db) | 20,000 ends: 28 s |
+| Loading one chart (infinite-db) | 160,000 places: 13 s, x^1.8 |
+| `boundary_summary` on a deep tree | 2,000 levels: 0.43 s a call |
+| `center_periphery` | ring of 4,000: 11.6 s |
+| `staleness_closure`, bad id order | 100,000 users and a chain of 6,250: 60 s |
+| `strong_components`, `bfs`, `dijkstra`, `constellations` on one hyperedge | 2,000 ends: 0.4 to 1.2 s |
+| `project` (zoom) on a deep tree | 2,000 levels: 0.33 s |
+| `laminar_zoom` | 1,000 blobs: 0.34 s |
+| `EndScopeSource::load`, links on links | 4,000 levels: 0.27 s |
+| `compose` | 2,000 bindings: 36 ms, x^1.7 |
+
+## Size
+
+- Memory is the ceiling: 4 million links took 9.6 GB (8.8 GB after a reopen,
+  which took 36 s), about 2.3 KB a link against about 90 B on disk.
+- `memory_budget` of 256 MiB took 1 million links from 3.2 to 1.7 GB. It limits
+  some caches, not the total.
+- An open 1,000-claim ledger costs 3.5 MB, so 1,000 companies need 3.5 GB.
+- With the disk full the database does not open, not even to read.
+- Chart specs are not stored: a program must admit its charts at every open, or
+  its places are refused.
+
+## What held up
+
+- 4.9 million answers checked against the model across random edits, deletes,
+  cuts, branches, merges, splits, compactions and restarts: no difference.
+- 200 kills at random moments: no acked commit lost, no half commit.
+- Lookup of one id: 0.002 ms at 100,000 claims, 0.007 ms at 4 million.
+- 2 million sensor readings in 8 windows: the write rate did not fall.
+- One changed cell with 100,000 dependents: the standing rule turned them all
+  in 93 ms.
+- The worst-case search on infinite-db found nothing beyond 3 times the calm
+  cost (213 workloads, two seeds). On the reader it reached 75 to 83 times, with a
+  big hyperedge under `strong_components` and a deep tree under
+  `boundary_summary`.
+
+## Not covered
+
+Power cuts were not tried here; `tests/crash_checkpoint.rs` simulates them. A
+disk that fills during a shard split alone, a large server and a real disk are
+also untested. The recipes are replay commands, not yet regression tests: those
+belong with each fix.
