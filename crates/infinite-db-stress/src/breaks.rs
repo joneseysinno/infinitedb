@@ -423,10 +423,11 @@ pub fn starve(size: usize, mib: u64) {
         db.wait_indexes().unwrap();
     });
     println!(
-        "  load {:.0} s ({:.0}/s), {:.0} MiB RAM",
+        "  load {:.0} s ({:.0}/s), {:.0} MiB RAM, {:.0} held",
         load / 1e3,
         size as f64 / load * 1e3,
-        rss_mib()
+        rss_mib(),
+        held_mib()
     );
     let read = |db: &InfiniteDb| {
         let mut rng = Rng(3);
@@ -467,9 +468,10 @@ pub fn reopen(dir: &str, mib: u64) {
     };
     let (took, db) = time(|| InfiniteDb::open_with(dir, options).unwrap());
     println!(
-        "  reopen in a fresh process: {:.1} s, {:.0} MiB RAM",
+        "  reopen in a fresh process: {:.1} s, {:.0} MiB RAM, {:.0} held",
         took / 1e3,
-        rss_mib()
+        rss_mib(),
+        held_mib()
     );
     drop(db);
 }

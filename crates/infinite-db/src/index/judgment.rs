@@ -1,7 +1,6 @@
 //! Judgments by subject id. The subject's place key is resolved from the chart
 //! index at read time, so a later move does not leave a stale join.
 
-use super::shared_vec::SharedVec;
 use imbl::OrdMap;
 
 use infinite_db_vkey::VectorKey;
@@ -20,7 +19,8 @@ pub struct JudgmentHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct JudgmentIndex {
-    by_subject: OrdMap<NodeId, SharedVec<JudgmentHit>>,
+    /// By subject, then judgment: one subject can have very many (D-050-84).
+    by_subject: OrdMap<(NodeId, NodeId), SubjectPin>,
     /// Which spelling of `judgment` this database reads (D-050-61).
     names: SystemKindNames,
 }
@@ -57,32 +57,31 @@ impl JudgmentIndex {
         let Some(revision) = decode_subject_revision(claim.payload()) else {
             return;
         };
-        let bucket = self.by_subject.entry(endpoint.node()).or_default();
-        bucket.retain(|hit| hit.claim != claim.id());
+        let key = (endpoint.node(), claim.id());
         if claim.tombstone() {
-            return;
+            self.by_subject.remove(&key);
+        } else {
+            let node = endpoint.node();
+            self.by_subject.insert(key, SubjectPin { node, revision });
         }
-        bucket.push_back(JudgmentHit {
-            claim: claim.id(),
-            subject: SubjectPin {
-                node: endpoint.node(),
-                revision,
-            },
-        });
     }
 
+    /// In claim order.
     pub fn for_subject(&self, node: NodeId) -> Vec<JudgmentHit> {
-        let mut hits: Vec<JudgmentHit> = self
-            .by_subject
-            .get(&node)
-            .map(|bucket| bucket.iter().cloned().collect())
-            .unwrap_or_default();
-        hits.sort_by_key(|hit| hit.claim);
-        hits
+        self.by_subject
+            .range((node, NodeId::from_raw(0))..)
+            .take_while(|((subject, _), _)| *subject == node)
+            .map(|((_, claim), subject)| JudgmentHit {
+                claim: *claim,
+                subject: *subject,
+            })
+            .collect()
     }
 
     pub fn subjects(&self) -> Vec<NodeId> {
-        self.by_subject.keys().copied().collect()
+        let mut subjects: Vec<NodeId> = self.by_subject.keys().map(|key| key.0).collect();
+        subjects.dedup();
+        subjects
     }
 
     /// Hits whose subject currently sits on `key`.
@@ -92,9 +91,9 @@ impl JudgmentIndex {
         key_of: impl Fn(NodeId) -> Option<VectorKey>,
     ) -> Vec<JudgmentHit> {
         let mut hits = Vec::new();
-        for (node, bucket) in &self.by_subject {
-            if key_of(*node).as_ref() == Some(key) {
-                hits.extend(bucket.iter().cloned());
+        for node in self.subjects() {
+            if key_of(node).as_ref() == Some(key) {
+                hits.extend(self.for_subject(node));
             }
         }
         hits.sort_by_key(|hit| hit.claim);

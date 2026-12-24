@@ -3,10 +3,12 @@
 //! Reachability is live. Distances are sealed: a new edge can shorten them.
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use infinite_db::ids::NodeId;
 
+use crate::algo::fan::Walk;
 use crate::cap::{Adjacency, Dir, Weights};
 use crate::mono::{Live, Sealed};
 
@@ -29,41 +31,24 @@ pub fn bfs<G: Adjacency>(graph: &G, start: NodeId) -> BTreeMap<NodeId, usize> {
 pub fn bfs_dir<G: Adjacency>(graph: &G, start: NodeId, dir: Dir) -> BTreeMap<NodeId, usize> {
     let mut dist = BTreeMap::new();
     let mut queue = VecDeque::new();
+    let mut walk = Walk::new(graph, dir);
     dist.insert(start, 0);
     queue.push_back(start);
     while let Some(node) = queue.pop_front() {
         let here = dist[&node];
-        for next in graph.neighbours(node, dir) {
-            if dist.contains_key(&next) {
-                continue;
+        walk.once(node, |_, next| {
+            if let Entry::Vacant(slot) = dist.entry(next) {
+                slot.insert(here + 1);
+                queue.push_back(next);
             }
-            dist.insert(next, here + 1);
-            queue.push_back(next);
-        }
+        });
     }
     dist
 }
 
 /// Depth-first preorder from `start`.
 pub fn dfs<G: Adjacency>(graph: &G, start: NodeId) -> Vec<NodeId> {
-    // Iterative, so a deep chain costs heap, not call stack (M1).
-    let mut seen = BTreeSet::new();
-    let mut order = vec![start];
-    seen.insert(start);
-    let mut frames = vec![graph.neighbours(start, Dir::Out).into_iter()];
-    while let Some(rest) = frames.last_mut() {
-        match rest.next() {
-            Some(next) if seen.insert(next) => {
-                order.push(next);
-                frames.push(graph.neighbours(next, Dir::Out).into_iter());
-            }
-            Some(_) => {}
-            None => {
-                frames.pop();
-            }
-        }
-    }
-    order
+    crate::algo::fan::preorder(graph, start, Dir::Out)
 }
 
 /// Weighted distances. Sealed because a new edge can shorten a path.
@@ -81,19 +66,19 @@ pub fn dijkstra<G: Adjacency + Weights>(graph: &G, start: NodeId) -> BTreeMap<No
     let mut dist = BTreeMap::new();
     dist.insert(start, 0u64);
     let mut heap = BinaryHeap::new();
+    let mut walk = Walk::new(graph, Dir::Out);
     heap.push(Reverse((0u64, start)));
     while let Some(Reverse((here, node))) = heap.pop() {
         if dist.get(&node).is_some_and(|current| *current < here) {
             continue;
         }
-        for (edge, next) in graph.out_edges(node, Dir::Out) {
-            let step = graph.weight_of(edge);
-            let proposed = here.saturating_add(step);
+        walk.once(node, |edge, next| {
+            let proposed = here.saturating_add(graph.weight_of(edge));
             if dist.get(&next).is_none_or(|current| proposed < *current) {
                 dist.insert(next, proposed);
                 heap.push(Reverse((proposed, next)));
             }
-        }
+        });
     }
     dist
 }

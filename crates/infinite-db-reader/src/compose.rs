@@ -89,6 +89,7 @@ pub fn compose(
     let inner = inner_sealed.value();
     let mut report = CompositionReport::default();
     let sites = outer.sites();
+    let site_indexes: BTreeSet<u64> = sites.iter().map(|(_, index)| *index).collect();
     let mut bound: BTreeMap<u64, NodeId> = BTreeMap::new();
     for binding in bindings {
         if bound.insert(binding.site, binding.root).is_some() {
@@ -96,7 +97,7 @@ pub fn compose(
                 .clashes
                 .push(format!("site {} bound twice", binding.site));
         }
-        if !sites.iter().any(|(_, index)| *index == binding.site) {
+        if !site_indexes.contains(&binding.site) {
             report
                 .clashes
                 .push(format!("site {} is not on the outer", binding.site));
@@ -144,6 +145,9 @@ pub fn compose(
     }
     let profile = outer.profile().clone();
 
+    let outer_places = Places::of(outer.forest());
+    let inner_places = Places::of(inner.forest());
+    let plugged: BTreeSet<NodeId> = root_for_site.values().copied().collect();
     let mut claims = Vec::new();
     let mut place_n = 1u128;
     for node in outer.forest().node_ids() {
@@ -155,7 +159,7 @@ pub fn compose(
                 continue;
             }
             claims.push(place_from(
-                outer.forest(),
+                &outer_places,
                 place_n,
                 parent,
                 node,
@@ -169,7 +173,7 @@ pub fn compose(
     for (site, root) in &root_for_site {
         if let crate::mono::Resolved::Known(Some(parent)) = outer.parent_of(*site) {
             claims.push(place_from(
-                outer.forest(),
+                &outer_places,
                 place_n,
                 parent,
                 *root,
@@ -181,12 +185,12 @@ pub fn compose(
         }
     }
     for node in inner.forest().node_ids() {
-        if root_for_site.values().any(|root| root == &node) {
+        if plugged.contains(&node) {
             continue;
         }
         for parent in inner.forest().parent_candidates(node) {
             claims.push(place_from(
-                inner.forest(),
+                &inner_places,
                 place_n,
                 parent,
                 node,
@@ -389,8 +393,38 @@ fn attach_is_distributive(end: &crate::claim_graph::End, tag: TagId) -> bool {
         )
 }
 
+/// Place claims by the nodes they name.
+struct Places<'a> {
+    claims: &'a [Claim],
+    /// For each node, positions in `claims`, ascending.
+    naming: BTreeMap<NodeId, Vec<usize>>,
+}
+
+impl<'a> Places<'a> {
+    fn of(forest: &'a crate::family::place::PlaceForest) -> Self {
+        let claims = forest.place_claims();
+        let mut naming: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        for (at, claim) in claims.iter().enumerate() {
+            for end in claim.endpoints() {
+                naming.entry(end.node()).or_default().push(at);
+            }
+        }
+        Self { claims, naming }
+    }
+
+    /// The first claim that names both.
+    fn naming_both(&self, left: NodeId, right: NodeId) -> Option<&'a Claim> {
+        let (mut few, mut many) = (self.naming.get(&left)?, self.naming.get(&right)?);
+        if few.len() > many.len() {
+            std::mem::swap(&mut few, &mut many);
+        }
+        let at = few.iter().find(|at| many.binary_search(at).is_ok())?;
+        Some(&self.claims[*at])
+    }
+}
+
 fn place_from(
-    forest: &crate::family::place::PlaceForest,
+    places: &Places<'_>,
     salt: u128,
     parent: NodeId,
     child: NodeId,
@@ -398,10 +432,7 @@ fn place_from(
     keep_tags: bool,
     profile: &Profile,
 ) -> Claim {
-    let source = forest.place_claims().iter().find(|claim| {
-        claim.endpoints().iter().any(|end| end.node() == parent)
-            && claim.endpoints().iter().any(|end| end.node() == witness)
-    });
+    let source = places.naming_both(parent, witness);
     let revision = source
         .map(|claim| claim.revision())
         .unwrap_or(RevisionId::legacy(1));

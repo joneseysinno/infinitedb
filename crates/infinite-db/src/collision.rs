@@ -54,7 +54,7 @@ impl CollisionEvaluation {
         let ours: HashSet<RevisionId> = self.ours.iter().map(|(_, revision)| *revision).collect();
         self.history
             .iter()
-            .map(|meta| (meta.session, meta.revision))
+            .map(|meta| (meta.session(), meta.revision()))
             .filter(move |(_, revision)| !ours.contains(revision))
             .chain(self.ours[..=self.at].iter().copied())
     }
@@ -123,7 +123,7 @@ pub(crate) fn evaluate_with(
             let had_prior = history
                 .iter()
                 .rev()
-                .any(|meta| !own.contains(&meta.revision));
+                .any(|meta| !own.contains(&meta.revision()));
             let entry = Id {
                 history,
                 ours: ours.into(),

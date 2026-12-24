@@ -97,10 +97,17 @@ struct Ready {
 /// (D-050-55). A shard is run by one thread at a time, so its commands keep
 /// their order; shards outnumbering threads take turns.
 pub struct IoPool {
-    ready: Mutex<Ready>,
-    wake: std::sync::Condvar,
+    shared: Arc<IoShared>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     seals: Arc<SealPool>,
+}
+
+/// What the threads hold. Not the pool itself: it would then never drop, and
+/// its threads would outlive the database.
+#[derive(Default)]
+struct IoShared {
+    ready: Mutex<Ready>,
+    wake: std::sync::Condvar,
 }
 
 impl IoPool {
@@ -109,16 +116,15 @@ impl IoPool {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         let threads = if threads == 0 { cpus } else { threads };
         let pool = Arc::new(Self {
-            ready: Mutex::new(Ready::default()),
-            wake: std::sync::Condvar::new(),
+            shared: Arc::default(),
             threads: Mutex::new(Vec::new()),
             seals: SealPool::start(threads.min(cpus) / 2)?,
         });
         for n in 0..threads {
-            let pool_for = Arc::clone(&pool);
+            let shared = Arc::clone(&pool.shared);
             let handle = std::thread::Builder::new()
                 .name(format!("shard-io-{n}"))
-                .spawn(move || pool_for.run())?;
+                .spawn(move || shared.run())?;
             unwrap_lock(&pool.threads).push(handle);
         }
         Ok(pool)
@@ -128,7 +134,9 @@ impl IoPool {
     pub fn threads(&self) -> usize {
         unwrap_lock(&self.threads).len() + self.seals.threads()
     }
+}
 
+impl IoShared {
     fn schedule(&self, slot: &Arc<Slot>) {
         if !slot.scheduled.swap(true, Ordering::SeqCst) {
             unwrap_lock(&self.ready).queue.push_back(Arc::clone(slot));
@@ -209,8 +217,8 @@ impl IoPool {
 
 impl Drop for IoPool {
     fn drop(&mut self) {
-        unwrap_lock(&self.ready).closed = true;
-        self.wake.notify_all();
+        unwrap_lock(&self.shared.ready).closed = true;
+        self.shared.wake.notify_all();
         let current = std::thread::current().id();
         for handle in std::mem::take(&mut *unwrap_lock(&self.threads)) {
             // The last pool handle can drop on a pool thread; it cannot
@@ -323,7 +331,7 @@ impl ShardQueue {
         });
         let sealing = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
-        let (weak_slot, weak_pool) = (Arc::downgrade(&slot), Arc::downgrade(pool));
+        let (weak_slot, weak_pool) = (Arc::downgrade(&slot), Arc::downgrade(&pool.shared));
         state.set_sealer(Sealer {
             pool: Arc::clone(&pool.seals),
             wake: Arc::new(move || {
@@ -496,7 +504,7 @@ impl ShardQueue {
     /// Queue `command` and make sure a pool thread will run this shard.
     fn send(&self, command: IoCommand) -> Result<(), ()> {
         self.tx.send(command).map_err(drop)?;
-        self.pool.schedule(&self.slot);
+        self.pool.shared.schedule(&self.slot);
         Ok(())
     }
 

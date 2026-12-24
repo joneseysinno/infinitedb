@@ -47,6 +47,18 @@ pub trait Adjacency: Incidence {
         default_out_edges(self, node, dir)
     }
 
+    /// The direction whose polarity rule [`Self::out_edges`] follows, when
+    /// that rule is all there is to it: an edge leads from each incident
+    /// node that may enter it to each other end it may be left through.
+    ///
+    /// Algorithms then read an edge once instead of once per end, so an edge
+    /// over n nodes costs n and not n². `None`, the default, is always
+    /// right: they ask [`Self::out_edges`] node by node.
+    fn by_ends(&self, dir: Dir) -> Option<Dir> {
+        let _ = dir;
+        None
+    }
+
     /// Neighbour nodes, sorted and unique.
     fn neighbours(&self, node: NodeId, dir: Dir) -> Vec<NodeId> {
         let mut next: Vec<NodeId> = self
@@ -66,20 +78,14 @@ pub(crate) fn default_out_edges<G: Incidence + ?Sized>(
     dir: Dir,
 ) -> Vec<(NodeId, NodeId)> {
     let mut found = Vec::new();
-    let edges = graph.incident_edges(node).to_vec();
-    for edge in edges {
-        let ends = graph.endpoints_of(edge).to_vec();
-        let mine: Vec<Polarity> = ends
-            .iter()
-            .filter(|end| end.node == node)
-            .map(|end| end.polarity)
-            .collect();
-        for end in &ends {
-            if end.node == node {
-                continue;
-            }
-            if polarity_step(dir, &mine, end.polarity) {
-                found.push((edge, end.node));
+    for edge in graph.incident_edges(node) {
+        let ends = graph.endpoints_of(*edge);
+        if !may_enter(dir, node, ends) {
+            continue;
+        }
+        for end in ends {
+            if end.node != node && may_exit(dir, end.polarity) {
+                found.push((*edge, end.node));
             }
         }
     }
@@ -88,20 +94,46 @@ pub(crate) fn default_out_edges<G: Incidence + ?Sized>(
     found
 }
 
-fn polarity_step(dir: Dir, mine: &[Polarity], other: Polarity) -> bool {
+/// Whether an end of polarity `end` can start a step in `dir`.
+fn enters(dir: Dir, end: Polarity) -> bool {
     match dir {
         Dir::Both => true,
-        Dir::Out => {
-            mine.iter()
-                .any(|polarity| matches!(polarity, Polarity::Tail | Polarity::Neutral))
-                && matches!(other, Polarity::Head | Polarity::Neutral)
-        }
-        Dir::In => {
-            mine.iter()
-                .any(|polarity| matches!(polarity, Polarity::Head | Polarity::Neutral))
-                && matches!(other, Polarity::Tail | Polarity::Neutral)
-        }
+        Dir::Out => matches!(end, Polarity::Tail | Polarity::Neutral),
+        Dir::In => matches!(end, Polarity::Head | Polarity::Neutral),
     }
+}
+
+/// Whether a step in `dir` can finish at an end of polarity `end`.
+pub(crate) fn may_exit(dir: Dir, end: Polarity) -> bool {
+    match dir {
+        Dir::Both => true,
+        Dir::Out => matches!(end, Polarity::Head | Polarity::Neutral),
+        Dir::In => matches!(end, Polarity::Tail | Polarity::Neutral),
+    }
+}
+
+/// Whether a step in `dir` can start at `node`, one of `ends`.
+pub(crate) fn may_enter(dir: Dir, node: NodeId, ends: &[End]) -> bool {
+    ends.iter()
+        .any(|end| end.node == node && enters(dir, end.polarity))
+}
+
+/// Nodes that may enter an edge in `dir`, and nodes it leads to. Both sorted.
+pub(crate) fn sides(dir: Dir, ends: &[End]) -> (Vec<NodeId>, Vec<NodeId>) {
+    let side = |keep: &dyn Fn(Polarity) -> bool| {
+        let mut nodes: Vec<NodeId> = ends
+            .iter()
+            .filter(|end| keep(end.polarity))
+            .map(|end| end.node)
+            .collect();
+        nodes.sort();
+        nodes.dedup();
+        nodes
+    };
+    (
+        side(&|end| enters(dir, end)),
+        side(&|end| may_exit(dir, end)),
+    )
 }
 
 /// Edge weight. Missing weights are 1.

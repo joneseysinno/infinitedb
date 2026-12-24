@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 
 use crate::InfiniteDb;
 use crate::branch::BranchId;
@@ -17,6 +16,7 @@ use super::api::{ApiError, Request, Response};
 use super::auth::TokenAuth;
 use super::executor::{RequestExecutor, SubmitError};
 use super::session::{AccessLevel, Session, SpaceGrant};
+use super::slots::{Holder, Slot, Slots, client_address};
 use super::tcp::{
     read_request_async, read_response_async, write_request_async, write_response_async,
 };
@@ -35,6 +35,11 @@ fn default_executor_threads() -> usize {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Connections served at once. One client can use them all while nobody
+    /// else wants one. When they are taken and another arrives, the client
+    /// with the most gives up its longest-idle one, so a client that keeps
+    /// spare connections open must be ready to connect again (D-050-82).
+    /// Clients are told apart by token, or by address without tokens.
     pub max_connections: usize,
     pub default_branch: BranchId,
     pub executor_threads: usize,
@@ -68,7 +73,7 @@ pub struct Server {
     db: Arc<InfiniteDb>,
     config: ServerConfig,
     grants: Vec<SpaceGrant>,
-    limiter: Arc<Semaphore>,
+    slots: Arc<Slots>,
     executor: Arc<RequestExecutor>,
 }
 
@@ -80,7 +85,7 @@ impl Server {
         grants: Vec<SpaceGrant>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        let limiter = Arc::new(Semaphore::new(config.max_connections));
+        let slots = Slots::new(config.max_connections);
         let executor = Arc::new(RequestExecutor::start(
             Arc::clone(&db),
             config.executor_threads,
@@ -91,7 +96,7 @@ impl Server {
             db,
             config,
             grants,
-            limiter,
+            slots,
             executor,
         })
     }
@@ -102,23 +107,26 @@ impl Server {
 
     /// Accept connections until the task is dropped.
     ///
-    /// A connection slot is taken before `accept`, so connections past
-    /// `max_connections` wait in the listen backlog. A failed `accept` is
-    /// retried after a short pause instead of ending the server.
+    /// A connection past `max_connections` takes the slot of an idle one
+    /// (see [`ServerConfig::max_connections`]). A failed `accept` is retried
+    /// after a short pause instead of ending the server.
     pub async fn run(self) -> io::Result<()> {
         loop {
-            let permit = Arc::clone(&self.limiter)
-                .acquire_owned()
-                .await
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            let stream = match self.listener.accept().await {
-                Ok((stream, _)) => stream,
+            let (stream, peer) = match self.listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(_) => {
-                    drop(permit);
                     tokio::time::sleep(ACCEPT_RETRY).await;
                     continue;
                 }
             };
+            let address = client_address(peer.ip());
+            let slot = self
+                .slots
+                .take(match self.config.auth {
+                    Some(_) => Holder::Nameless(address),
+                    None => Holder::Address(address),
+                })
+                .await;
             let connection = Connection {
                 db: Arc::clone(&self.db),
                 executor: Arc::clone(&self.executor),
@@ -128,8 +136,12 @@ impl Server {
                 idle: self.config.idle_timeout,
             };
             tokio::spawn(async move {
-                let _permit = permit;
-                let _ = connection.serve(stream).await;
+                tokio::select! {
+                    // First, so a slot given away starts no new request.
+                    biased;
+                    () = slot.closed() => {}
+                    _ = connection.serve(stream, &slot) => {}
+                }
             });
         }
     }
@@ -145,11 +157,11 @@ struct Connection {
 }
 
 impl Connection {
-    async fn serve(self, mut stream: TcpStream) -> io::Result<()> {
+    async fn serve(self, mut stream: TcpStream, slot: &Slot) -> io::Result<()> {
         stream.set_nodelay(true)?;
         let grants = match &self.auth {
             None => self.grants.clone(),
-            Some(auth) => match self.authenticate(&mut stream, auth).await? {
+            Some(auth) => match self.authenticate(&mut stream, auth, slot).await? {
                 Some(grants) => grants,
                 None => return Ok(()),
             },
@@ -162,6 +174,9 @@ impl Connection {
         let session = Arc::new(session);
         loop {
             let request = self.read(&mut stream).await?;
+            if !slot.begin() {
+                return Ok(());
+            }
             let response = match request {
                 Request::Hello { .. } if self.auth.is_some() => Response::Error(
                     ApiError::Rejected("connection is already authenticated".into()),
@@ -176,6 +191,7 @@ impl Connection {
                     }
                 },
             };
+            slot.wait();
             self.write(&mut stream, &response).await?;
         }
     }
@@ -186,6 +202,7 @@ impl Connection {
         &self,
         stream: &mut TcpStream,
         auth: &TokenAuth,
+        slot: &Slot,
     ) -> io::Result<Option<Vec<SpaceGrant>>> {
         loop {
             match self.read(stream).await? {
@@ -193,6 +210,7 @@ impl Connection {
                 Request::Hello { token } => {
                     return match auth.grants_for(&token) {
                         Some(grants) => {
+                            slot.name(Holder::Token(blake3::hash(token.as_bytes())));
                             self.write(stream, &Response::Welcome).await?;
                             Ok(Some(grants))
                         }

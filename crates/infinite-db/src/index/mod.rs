@@ -62,6 +62,7 @@ use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
 use crate::sealed_cut::SealedCut;
 use crate::session::{SessionWatermarks, VersionVector};
+use crate::shard_view::RevisionMeta;
 use crate::task_pool::{Step, Task, TaskPool, Worker};
 use crate::write::{Database, FeedResolver};
 use crate::write::{ShardViews, ViewSource};
@@ -117,15 +118,14 @@ pub(crate) enum RebuildSource {
 }
 
 impl RebuildSource {
+    /// Sorted by id, then revision.
     fn into_claims(self) -> Vec<Claim> {
-        match self {
+        let mut claims: Vec<Claim> = match self {
             RebuildSource::Claims(claims) => claims,
-            RebuildSource::Views(views) => {
-                let mut claims: Vec<Claim> = views.iter().flat_map(|view| view.claims()).collect();
-                claims.sort_by_key(|claim| (claim.id(), claim.revision()));
-                claims
-            }
-        }
+            RebuildSource::Views(views) => views.iter().flat_map(|view| view.claims()).collect(),
+        };
+        claims.sort_by_key(|claim| (claim.id(), claim.revision()));
+        claims
     }
 }
 
@@ -177,12 +177,12 @@ impl IndexState {
         }
     }
 
+    /// All but the feed, which the worker admits first.
     fn admit_global(&mut self, claims: &[Claim]) {
         for claim in claims {
             if charted(claim, &self.charts, self.names) {
                 self.chart.admit_one(claim);
             }
-            self.feed.admit_one(claim);
         }
         self.judgment.admit(claims);
     }
@@ -199,9 +199,8 @@ impl IndexState {
 /// pace. Writers send 0; the global worker fills it in.
 enum Cmd {
     Admit(Vec<Claim>),
-    /// A partition's share of an admitted batch: claims, and revisions it has
-    /// to know of that are newer than one of them (D-050-73).
-    AdmitPart(u64, Vec<Claim>, Vec<incidence::Revision>),
+    /// A partition's share of an admitted batch.
+    AdmitPart(u64, Share),
     Floor(u64, VersionVector, mpsc::Sender<()>),
     /// Replace every row with these claims' rows, under a new reverse
     /// policy if one is given (D-050-56).
@@ -209,6 +208,18 @@ enum Cmd {
     /// A partition's share of a rebuild, already resolved to claims.
     RebuildPart(u64, Vec<Claim>, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
     Shutdown,
+}
+
+/// What one partition gets of an admitted batch.
+#[derive(Clone, Default)]
+struct Share {
+    /// Claims with no other revision.
+    sole: Vec<Claim>,
+    claims: Vec<Claim>,
+    /// Revisions the partition was not told of when they came: of a claim
+    /// that was sole until now, or newer than a claim whose rows are the
+    /// first here (D-050-73).
+    known: Vec<incidence::Revision>,
 }
 
 /// Held by every worker with a share of a rebuild. The caller hears when
@@ -443,15 +454,13 @@ impl IndexHandle {
     }
 }
 
-/// Memory one incidence row costs while it is held in memory: the row in
-/// `by_node` and in `by_node_kind` and the map nodes around them. Spilling 2.1M rows on HITOS freed about 0.85 GiB, about
-/// 430 bytes a row (D-050-58).
-const ROW_MEMORY: u64 = 400;
+/// Memory one incidence row costs while it is held in memory: the row, and
+/// for a node with few of them its list and its map entry (D-050-83).
+const ROW_MEMORY: u64 = 160;
 
 /// Memory one tag or scope set entry costs in a shard view's maps: the id
-/// in an imbl set and its share of the map nodes. Measured on HITOS: 0.66
-/// GiB for about 4.4M entries (D-050-60).
-const ENTRY_MEMORY: u64 = 160;
+/// in a set, or a tag key of its own, and its share of the map nodes.
+const ENTRY_MEMORY: u64 = 80;
 
 /// Where incidence rows and tag and scope entries spill, if they do.
 pub(crate) type Spills = (Option<Arc<runs::Spill>>, Option<Arc<runs::KeySpill>>);
@@ -802,6 +811,16 @@ impl Inbox {
     }
 }
 
+/// Where a claim has incidence rows.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// Partitions holding rows of any revision of it. A new revision goes
+    /// there too, so rows it replaces stop being live.
+    parts: u64,
+    /// Those partitions know it has one revision, the one of the rows.
+    sole: bool,
+}
+
 /// The global worker. It numbers each command, passes each partition its
 /// share first so the partitions start at once, then keeps the feed, the
 /// chart and the judgments itself.
@@ -813,9 +832,7 @@ struct GlobalWorker {
     bus: DerivationBus,
     working: IndexState,
     seq: u64,
-    /// Claim id -> partitions holding rows of any revision of it. A new
-    /// revision goes there too, so rows it replaces stop being live.
-    held: HashMap<NodeId, u64>,
+    held: HashMap<NodeId, Held>,
     /// Where the revisions of an id can be looked up. `None` in tests that
     /// run the workers without a database.
     views: Option<ViewSource>,
@@ -855,46 +872,62 @@ impl Worker for GlobalWorker {
 impl GlobalWorker {
     fn admit(&mut self, claims: &[Claim]) {
         let parts = self.inner.partitions.len();
-        let mut groups: Vec<(Vec<Claim>, Vec<incidence::Revision>)> =
-            vec![Default::default(); parts];
+        let mut shares = vec![Share::default(); parts];
         let views = self.views.as_ref().and_then(ViewSource::load);
+        // First, so that the feed knows this batch below.
+        for claim in claims {
+            self.working.feed.admit_one(claim);
+        }
         for claim in claims {
             let mask = rows_mask(claim, &self.policy, parts);
-            let entry = self.held.entry(claim.id()).or_insert(0);
-            let new_to = mask & !*entry;
-            *entry |= mask;
-            let send = *entry;
+            let was = self.held.get(&claim.id()).copied().unwrap_or_default();
+            let send = was.parts | mask;
             if send == 0 {
-                self.held.remove(&claim.id());
                 continue;
             }
-            for_each_bit(send, |part| groups[part].0.push(claim.clone()));
-            if new_to == 0 {
-                continue;
-            }
-            // A commit can land after one with a newer stamp. That one was
-            // not sent to the partitions this claim is the first to reach,
-            // so they would take this claim for the latest (D-050-73).
-            let history = views
+            // A commit can land after one with a newer stamp, and the shard
+            // views can be ahead of this batch: ask the feed which of the
+            // other revisions are in. The rest come in their own batch.
+            let rows = views
                 .as_ref()
                 .and_then(|views| views.of(claim.id()).revisions.get(&claim.id()));
-            let newer = history
-                .into_iter()
-                .flat_map(|rows| rows.iter().rev())
-                .take_while(|meta| meta.revision > claim.revision());
-            for meta in newer {
-                let revision = incidence::Revision {
-                    id: claim.id(),
-                    revision: meta.revision,
-                    session: meta.session,
-                    tombstone: meta.tombstone,
-                };
-                for_each_bit(new_to, |part| groups[part].1.push(revision));
+            let known = |meta: &&RevisionMeta| {
+                meta.revision() != claim.revision()
+                    && self.working.feed.knows(meta.session(), meta.revision())
+            };
+            let revision = |meta: &RevisionMeta| incidence::Revision {
+                id: claim.id(),
+                revision: meta.revision(),
+                session: meta.session(),
+                tombstone: meta.tombstone(),
+            };
+            let newer = || {
+                rows.into_iter()
+                    .flat_map(|rows| rows.iter().rev())
+                    .take_while(|meta| meta.revision() > claim.revision())
+                    .filter(known)
+            };
+            let new_to = mask & !was.parts;
+            let sole = was.parts == 0 && views.is_some() && newer().next().is_none();
+            self.held.insert(claim.id(), Held { parts: send, sole });
+            if sole {
+                for_each_bit(send, |part| shares[part].sole.push(claim.clone()));
+                continue;
+            }
+            for_each_bit(send, |part| shares[part].claims.push(claim.clone()));
+            if was.sole {
+                for meta in rows.into_iter().flatten().filter(known) {
+                    for_each_bit(send, |part| shares[part].known.push(revision(meta)));
+                }
+            } else if new_to != 0 {
+                for meta in newer() {
+                    for_each_bit(new_to, |part| shares[part].known.push(revision(meta)));
+                }
             }
         }
-        for (part, (claims, newer)) in self.inner.partitions.iter().zip(groups) {
-            if !claims.is_empty() {
-                part.send(self.seq, Cmd::AdmitPart(self.seq, claims, newer));
+        for (part, share) in self.inner.partitions.iter().zip(shares) {
+            if !(share.sole.is_empty() && share.claims.is_empty()) {
+                part.send(self.seq, Cmd::AdmitPart(self.seq, share));
             }
         }
         self.inner.dispatched.note_applied(self.seq);
@@ -923,17 +956,21 @@ impl GlobalWorker {
             let claims = source.into_claims();
             // Every revision of an id goes to every partition any of its
             // revisions has rows in.
-            let mut held: HashMap<NodeId, u64> = HashMap::new();
-            for claim in &claims {
-                let mask = rows_mask(claim, &policy, parts);
-                if mask != 0 {
-                    *held.entry(claim.id()).or_insert(0) |= mask;
+            let mut held: HashMap<NodeId, Held> = HashMap::new();
+            for revisions in claims.chunk_by(|a, b| a.id() == b.id()) {
+                let masks = revisions
+                    .iter()
+                    .map(|claim| rows_mask(claim, &policy, parts));
+                let parts = masks.fold(0, |all, mask| all | mask);
+                if parts != 0 {
+                    let sole = revisions.len() == 1;
+                    held.insert(revisions[0].id(), Held { parts, sole });
                 }
             }
             let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
             for claim in &claims {
                 if let Some(&send) = held.get(&claim.id()) {
-                    for_each_bit(send, |part| groups[part].push(claim.clone()));
+                    for_each_bit(send.parts, |part| groups[part].push(claim.clone()));
                 }
             }
             (claims, held, groups)
@@ -997,16 +1034,18 @@ impl Worker for PartitionWorker {
         let keep = move |node: NodeId| route(node, parts) == index;
         match self.inbox.next(handle) {
             None | Some(Cmd::Shutdown) => return Step::Stop,
-            Some(Cmd::AdmitPart(seq, claims, newer)) => {
-                for claim in &claims {
-                    self.working
-                        .incidence
-                        .admit_one_with(claim, &self.policy, keep);
+            Some(Cmd::AdmitPart(seq, share)) => {
+                let incidence = &mut self.working.incidence;
+                for revision in share.known {
+                    incidence.note(revision);
                 }
-                for revision in newer {
-                    self.working.incidence.note(revision);
+                for claim in &share.sole {
+                    incidence.admit_sole(claim, &self.policy, keep);
                 }
-                self.working.incidence.maybe_spill();
+                for claim in &share.claims {
+                    incidence.admit_one_with(claim, &self.policy, keep);
+                }
+                incidence.maybe_spill();
                 handle.publish(seq, &self.working, false);
             }
             Some(Cmd::Floor(seq, _, done)) => {
@@ -1157,13 +1196,13 @@ impl Database {
         let Some(latest) = crate::shard_view::latest_admitted_meta(view, hit.claim, admits) else {
             return true;
         };
-        if latest.revision <= hit.revision {
+        if latest.revision() <= hit.revision {
             return true;
         }
         let names = self.system_kind_names();
-        !latest.tombstone
+        !latest.tombstone()
             && names.is(latest.kind.as_str(), SystemKind::Place)
-            && crate::shard_view::claim_at(view, hit.claim, latest.revision)
+            && crate::shard_view::claim_at(view, hit.claim, latest.revision())
                 .and_then(|claim| chart::container_of_named(&claim, names))
                 == Some(hit.container)
     }

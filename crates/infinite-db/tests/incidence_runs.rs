@@ -46,7 +46,7 @@ fn load(db: &InfiniteDb) {
 fn spilling() -> OpenOptions {
     OpenOptions {
         // About a hundred rows per partition: many runs and merges.
-        index_memory_bytes: Some(100 * 400 * 4),
+        index_memory_bytes: Some(100 * 160 * 4),
         index_partitions: 4,
         ..OpenOptions::default()
     }

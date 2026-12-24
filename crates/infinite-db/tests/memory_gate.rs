@@ -15,13 +15,12 @@ use infinite_db::kind::{Directionality, Kind, Polarity, Role};
 use infinite_db::{Claim, InfiniteDb, NodeId, RevisionId, SpaceId};
 
 /// Bytes of peak RSS per claim. Release, 100_000 claims, this ingest:
-/// VmHWM 305_483_776 (3_054 bytes/claim) on Linux, after claims became
-/// shared bodies and long index lists became persistent vectors. The first
-/// baseline was 4_001 on Windows; Linux had drifted to 7_435 before that
-/// change. The assertion allows 1.2×. Re-record this constant when the
+/// VmHWM 130_871_296 (1_308 bytes/claim) on Linux, after rows and labels
+/// were packed (D-050-83). It was 3_054 before that, and the first baseline
+/// was 4_001 on Windows. The assertion allows 1.2×. Re-record this constant when the
 /// ingest or the measured machine changes; do not raise it to silence a
 /// regression.
-const BASELINE_BYTES_PER_CLAIM: u64 = 3_054;
+const BASELINE_BYTES_PER_CLAIM: u64 = 1_308;
 
 fn claims(n: usize) -> Vec<Claim> {
     (0..n)

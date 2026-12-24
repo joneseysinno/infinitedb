@@ -16,7 +16,7 @@ use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::RevisionId;
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
 use crate::replication_gate::ReplicationGatePolicy;
-use crate::session_wal::SessionWalWriter;
+use crate::session_wal::{LogCheck, SessionWalWriter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionWalRetirement {
@@ -106,6 +106,13 @@ fn wal_path(root: &Path, session: SessionId) -> PathBuf {
     root.join("sessions").join(format!("{}.wal", session.0))
 }
 
+/// The log of a closed session that a checkpoint covers.
+struct CoveredLog {
+    session: SessionId,
+    /// How far it was read, once that has begun.
+    check: Option<LogCheck>,
+}
+
 pub struct SessionWalStore {
     root: PathBuf,
     retirements: RwLock<BTreeMap<u32, Arc<Mutex<SessionWalRetirement>>>>,
@@ -120,7 +127,7 @@ pub struct SessionWalStore {
     /// Closed sessions whose log a checkpoint has yet to cover.
     closed: Mutex<Vec<SessionId>>,
     /// Closed sessions whose log a checkpoint covers: files to delete.
-    covered: Mutex<VecDeque<SessionId>>,
+    covered: Mutex<VecDeque<CoveredLog>>,
     policy: ReplicationGatePolicy,
     defer_persist: bool,
 }
@@ -402,22 +409,33 @@ impl SessionWalStore {
     /// afterwards, in [`Self::drop_covered_logs`] (D-050-77).
     pub(crate) fn cover_closed_logs(&self) {
         let closed = std::mem::take(&mut *unwrap_lock(&self.closed));
-        unwrap_lock(&self.covered).extend(closed);
+        let covered = closed.into_iter().map(|session| CoveredLog {
+            session,
+            check: None,
+        });
+        unwrap_lock(&self.covered).extend(covered);
     }
 
-    /// Delete up to `limit` logs a checkpoint covers. A crash before that
-    /// leaves them to recovery, which finds their claims on the shards and
-    /// deletes them.
-    pub(crate) fn drop_covered_logs(&self, limit: usize) -> io::Result<()> {
+    /// Delete up to `limit` logs a checkpoint covers, reading about `budget`
+    /// bytes of them at most. A log is read before it is deleted, and one of
+    /// a large load takes long, so a commit reads a part and the next ones
+    /// read on. A crash before that leaves them to recovery, which finds their
+    /// claims on the shards and deletes them.
+    pub(crate) fn drop_covered_logs(&self, limit: usize, mut budget: u64) -> io::Result<()> {
         let mut removed_any = false;
         for _ in 0..limit {
-            let Some(session) = unwrap_lock(&self.covered).pop_front() else {
+            let Some(mut log) = unwrap_lock(&self.covered).pop_front() else {
                 break;
             };
-            match self.drop_covered_log(session) {
-                Ok(removed) => removed_any |= removed,
+            match self.drop_covered_log(&mut log, &mut budget) {
+                Ok(Some(removed)) => removed_any |= removed,
+                Ok(None) => {
+                    unwrap_lock(&self.covered).push_front(log);
+                    break;
+                }
                 Err(err) => {
-                    unwrap_lock(&self.covered).push_back(session);
+                    log.check = None;
+                    unwrap_lock(&self.covered).push_back(log);
                     return Err(err);
                 }
             }
@@ -428,29 +446,37 @@ impl SessionWalStore {
         Ok(())
     }
 
-    /// Delete the log of `session` unless reopen needs it: a commit in it is
-    /// not on the shards, or claims after its last intent are to be reported
-    /// (`InterruptedSessionIntent`). One that cannot be read is kept.
-    fn drop_covered_log(&self, session: SessionId) -> io::Result<bool> {
+    /// Delete `log` unless reopen needs it: a commit in it is not on the
+    /// shards, or claims after its last intent are to be reported
+    /// (`InterruptedSessionIntent`). One that cannot be read is kept. `None`
+    /// when `budget` ran out before its end.
+    fn drop_covered_log(&self, log: &mut CoveredLog, budget: &mut u64) -> io::Result<Option<bool>> {
+        let session = log.session;
         if self.is_retained(session) {
-            return Ok(false);
+            return Ok(Some(false));
         }
-        let frames = crate::session_wal::SessionWalReader::open(&self.root, session)
-            .and_then(|reader| reader.read_committed_frames())
-            .map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!("session {} wal unreadable during gc: {err}", session.0),
-                )
-            })?;
-        let committed = matches!(
-            frames.last(),
-            None | Some(crate::session_wal::SessionWalFrame::Intent(_))
-        );
-        if !committed {
-            return Ok(false);
+        let mut check = match log.check.take() {
+            Some(check) => check,
+            None => LogCheck::open(&self.root, session)?,
+        };
+        let committed = check.read(budget).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("session {} wal unreadable during gc: {err}", session.0),
+            )
+        })?;
+        match committed {
+            None => {
+                log.check = Some(check);
+                Ok(None)
+            }
+            Some(false) => Ok(Some(false)),
+            Some(true) => {
+                // Windows does not delete an open file.
+                drop(check);
+                self.remove_log_files_unsynced(session).map(Some)
+            }
         }
-        self.remove_log_files_unsynced(session)
     }
 
     /// After recovery, drop finished logs. Quarantined files stay.

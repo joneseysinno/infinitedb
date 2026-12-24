@@ -298,3 +298,83 @@ fn a_request_does_not_wait_for_a_delayed_acknowledgement() {
         assert!(took < Duration::from_secs(1), "50 lookups took {took:?}");
     });
 }
+
+#[test]
+fn silent_connections_do_not_lock_a_client_out() {
+    for auth in [false, true] {
+        let config = ServerConfig {
+            max_connections: 16,
+            ..if auth {
+                auth_config()
+            } else {
+                ServerConfig::default()
+            }
+        };
+        let (addr, _db) = serve(config, admin_grants(&[1]));
+        Runtime::new().unwrap().block_on(async {
+            let mut silent = Vec::new();
+            for _ in 0..40 {
+                silent.push(TcpStream::connect(addr).await.unwrap());
+            }
+            let mut honest = TcpStream::connect(addr).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), async {
+                if auth {
+                    let token = AuthToken::new(TOKEN.to_vec());
+                    assert_eq!(
+                        call(&mut honest, Request::Hello { token }).await,
+                        Response::Welcome
+                    );
+                }
+                call(&mut honest, Request::Ping).await
+            })
+            .await
+            .expect("a full server makes room");
+            assert_eq!(reply, Response::Pong);
+        });
+    }
+}
+
+/// One company opens far more connections than there are, over and over.
+/// Another keeps one open, uses it now and then, and is never cut off.
+#[test]
+fn a_company_with_many_connections_leaves_the_others_theirs() {
+    const OTHER: &[u8] = b"token-of-the-other-company";
+    let grant = |space| {
+        vec![SpaceGrant {
+            space: SpaceId(space),
+            level: AccessLevel::ReadWrite,
+        }]
+    };
+    let auth = TokenAuth::new()
+        .with_token(TOKEN, grant(1))
+        .unwrap()
+        .with_token(OTHER, grant(2))
+        .unwrap();
+    let config = ServerConfig {
+        max_connections: 16,
+        auth: Some(Arc::new(auth)),
+        ..ServerConfig::default()
+    };
+    let (addr, _db) = serve(config, Vec::new());
+    Runtime::new().unwrap().block_on(async {
+        let mut quiet = TcpStream::connect(addr).await.unwrap();
+        let token = AuthToken::new(OTHER.to_vec());
+        assert_eq!(
+            call(&mut quiet, Request::Hello { token }).await,
+            Response::Welcome
+        );
+        let mut greedy = Vec::new();
+        for _ in 0..100 {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let token = AuthToken::new(TOKEN.to_vec());
+            assert_eq!(
+                call(&mut stream, Request::Hello { token }).await,
+                Response::Welcome
+            );
+            greedy.push(stream);
+        }
+        assert_eq!(call(&mut quiet, Request::Ping).await, Response::Pong);
+        let newest = greedy.last_mut().unwrap();
+        assert_eq!(call(newest, Request::Ping).await, Response::Pong);
+    });
+}

@@ -75,6 +75,8 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "server/session.rs",
     // Whose request runs next (D-050-81). Taken per request, not inside one.
     "server/executor.rs",
+    // Who holds a connection (D-050-82). Taken around a request, not inside.
+    "server/slots.rs",
     "index/mod.rs",
     // One ingest call's own byte budget and batch queue (D-050-55); no
     // other session or ingest ever takes them.

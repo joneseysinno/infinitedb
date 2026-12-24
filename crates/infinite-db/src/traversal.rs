@@ -1,15 +1,16 @@
 //! Frame-scoped traversal reference (D-050-8).
 //!
 //! The walk reads incidence: which claims name a node, and at which polarity.
-//! Today that relation is built from the admitted claims. Phase F replaces
-//! `incident` with the persisted `NodeId → (claim id, polarity)` index. The
-//! walk itself stays this one.
+//! That relation is built from the claims given.
+//!
+//! An edge can have as many ends as there are nodes, and the walk comes to it
+//! once from each. So no visit may cost its ends: each side is gone through
+//! once (D-050-84).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
-use crate::index::incidence::{IncidenceIndex, IncidenceRow};
 use crate::kind::{Kind, Polarity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,10 +83,8 @@ impl TraversalResult {
     }
 }
 
-#[derive(Clone)]
 struct Edge {
     id: NodeId,
-    kind: String,
     tails: Vec<NodeId>,
     heads: Vec<NodeId>,
     neutral: Vec<NodeId>,
@@ -95,256 +94,163 @@ impl Edge {
     fn undirected(&self) -> bool {
         self.tails.is_empty() && self.heads.is_empty()
     }
+
+    fn side(&self, side: Polarity) -> &[NodeId] {
+        match side {
+            Polarity::Tail => &self.tails,
+            Polarity::Head => &self.heads,
+            Polarity::Neutral => &self.neutral,
+        }
+    }
+}
+
+/// How a node takes part in an edge.
+#[derive(Clone, Copy)]
+struct Listed {
+    edge: usize,
+    tail: bool,
+    head: bool,
+}
+
+/// What the walk has done with an edge.
+#[derive(Clone, Default)]
+struct Visited {
+    listed: bool,
+    /// The side the walk comes from was reported.
+    reported: bool,
+    /// Ends of that side known to be activated, from the first on. Nodes
+    /// stay activated, so this never goes back.
+    activated: usize,
+    /// Sides whose nodes were queued: tails, heads, neutral.
+    queued: [bool; 3],
+}
+
+struct Walk {
+    result: TraversalResult,
+    seen: HashSet<NodeId>,
+    activated: HashSet<NodeId>,
+    queue: VecDeque<(NodeId, usize)>,
+}
+
+impl Walk {
+    /// Report the nodes of a side that were not seen yet, without walking on
+    /// from them.
+    fn report(&mut self, nodes: &[NodeId], level: usize) {
+        for &node in nodes {
+            if self.seen.insert(node) {
+                self.result.nodes.push(TraversalNode {
+                    node,
+                    level,
+                    arrival: TraversalArrival::CoCause,
+                });
+            }
+        }
+    }
+
+    fn enqueue(&mut self, nodes: &[NodeId], level: usize) {
+        for &node in nodes {
+            if self.seen.insert(node) {
+                self.result.nodes.push(TraversalNode {
+                    node,
+                    level,
+                    arrival: TraversalArrival::Expanded,
+                });
+                self.activated.insert(node);
+                self.queue.push_back((node, level));
+            }
+        }
+    }
 }
 
 /// Walk `claims`. Only the latest non-tombstone revision of each id, inside
 /// `spec.edge_space`, is an edge.
 pub fn traverse(claims: &[Claim], spec: &TraversalSpec) -> TraversalResult {
     let edges = edges_of(claims, spec);
-    let adjacency = adjacency_from_incidence(&edges);
-    let mut result = TraversalResult::default();
-    let mut seen = BTreeSet::new();
-    let mut activated = BTreeSet::new();
-    let mut queue = VecDeque::new();
-
-    result.nodes.push(TraversalNode {
+    let adjacency = adjacency(&edges);
+    let mut visited = vec![Visited::default(); edges.len()];
+    let start = TraversalNode {
         node: spec.start,
         level: 0,
         arrival: TraversalArrival::Start,
-    });
-    seen.insert(spec.start);
-    activated.insert(spec.start);
-    queue.push_back((spec.start, 0usize));
+    };
+    let mut walk = Walk {
+        result: TraversalResult {
+            nodes: vec![start],
+            edges: Vec::new(),
+        },
+        seen: HashSet::from([spec.start]),
+        activated: HashSet::from([spec.start]),
+        queue: VecDeque::from([(spec.start, 0)]),
+    };
 
-    while let Some((node, level)) = queue.pop_front() {
+    while let Some((node, level)) = walk.queue.pop_front() {
         if level >= spec.max_depth {
             continue;
         }
-        let Some(listed) = adjacency.get(&node) else {
-            continue;
-        };
-        for &edge_index in listed {
-            let edge = &edges[edge_index];
-            if !touches(edge, node, spec.direction) {
-                continue;
+        for &Listed { edge, tail, head } in adjacency.get(&node).into_iter().flatten() {
+            let visited = &mut visited[edge];
+            let edge = &edges[edge];
+            // Which side the walk comes from and where it goes. The node is
+            // on the first one, and has been seen, so taking that side whole
+            // adds nothing for it.
+            let (from, to) = match spec.direction {
+                TraversalDirection::Forward if tail => (Some(Polarity::Tail), Polarity::Head),
+                TraversalDirection::Backward if head => (Some(Polarity::Head), Polarity::Tail),
+                TraversalDirection::Both if edge.undirected() => (None, Polarity::Neutral),
+                TraversalDirection::Both if tail => (None, Polarity::Head),
+                TraversalDirection::Both => (None, Polarity::Tail),
+                _ => continue,
+            };
+            if !visited.listed {
+                visited.listed = true;
+                walk.result.edges.push(edge.id);
             }
-            if !kind_ok(edge, spec) {
-                continue;
-            }
-            if spec.direction == TraversalDirection::Forward && edge.undirected() {
-                continue;
-            }
-            if spec.direction == TraversalDirection::Backward && edge.undirected() {
-                continue;
-            }
-            if !result.edges.contains(&edge.id) {
-                result.edges.push(edge.id);
-            }
-            match spec.direction {
-                TraversalDirection::Forward => {
-                    report_side(
-                        &mut result,
-                        &mut seen,
-                        &edge.other_tails(node),
-                        level,
-                        TraversalArrival::CoCause,
-                    );
-                    if spec.mode == TraversalMode::BConnectivity
-                        && !edge.tails.iter().all(|tail| activated.contains(tail))
-                    {
+            if let Some(from) = from {
+                let ends = edge.side(from);
+                if !visited.reported {
+                    visited.reported = true;
+                    walk.report(ends, level);
+                }
+                if spec.mode == TraversalMode::BConnectivity {
+                    let waiting = &ends[visited.activated..];
+                    visited.activated += waiting
+                        .iter()
+                        .take_while(|end| walk.activated.contains(end))
+                        .count();
+                    if visited.activated < ends.len() {
                         continue;
                     }
-                    enqueue(
-                        &mut result,
-                        &mut seen,
-                        &mut activated,
-                        &mut queue,
-                        &edge.heads,
-                        level + 1,
-                    );
                 }
-                TraversalDirection::Backward => {
-                    report_side(
-                        &mut result,
-                        &mut seen,
-                        &edge.other_heads(node),
-                        level,
-                        TraversalArrival::CoCause,
-                    );
-                    if spec.mode == TraversalMode::BConnectivity
-                        && !edge.heads.iter().all(|head| activated.contains(head))
-                    {
-                        continue;
-                    }
-                    enqueue(
-                        &mut result,
-                        &mut seen,
-                        &mut activated,
-                        &mut queue,
-                        &edge.tails,
-                        level + 1,
-                    );
-                }
-                TraversalDirection::Both => {
-                    let next = if edge.undirected() {
-                        edge.others(node)
-                    } else if edge.tails.contains(&node) {
-                        edge.heads.clone()
-                    } else {
-                        edge.tails.clone()
-                    };
-                    enqueue(
-                        &mut result,
-                        &mut seen,
-                        &mut activated,
-                        &mut queue,
-                        &next,
-                        level + 1,
-                    );
-                }
+            }
+            if !std::mem::replace(&mut visited.queued[to as usize], true) {
+                walk.enqueue(edge.side(to), level + 1);
             }
         }
     }
-    result
+    walk.result
 }
 
-fn report_side(
-    result: &mut TraversalResult,
-    seen: &mut BTreeSet<NodeId>,
-    nodes: &[NodeId],
-    level: usize,
-    arrival: TraversalArrival,
-) {
-    for node in nodes {
-        if seen.insert(*node) {
-            result.nodes.push(TraversalNode {
-                node: *node,
-                level,
-                arrival,
-            });
-        }
-    }
-}
-
-fn enqueue(
-    result: &mut TraversalResult,
-    seen: &mut BTreeSet<NodeId>,
-    activated: &mut BTreeSet<NodeId>,
-    queue: &mut VecDeque<(NodeId, usize)>,
-    nodes: &[NodeId],
-    level: usize,
-) {
-    for node in nodes {
-        if seen.insert(*node) {
-            result.nodes.push(TraversalNode {
-                node: *node,
-                level,
-                arrival: TraversalArrival::Expanded,
-            });
-            activated.insert(*node);
-            queue.push_back((*node, level));
-        }
-    }
-}
-
-/// `NodeId → claim` rows for the edges this walk can see. The walk expands
-/// only claims the index lists for the current node.
-fn adjacency_from_incidence(edges: &[Edge]) -> BTreeMap<NodeId, Vec<usize>> {
-    let mut index = IncidenceIndex::default();
-    for edge in edges {
-        for (node, polarity) in edge.ends() {
-            index.record(IncidenceRow {
-                node,
-                claim: edge.id,
-                polarity,
-                space: SpaceId(0),
-                revision: RevisionId::ZERO,
-                session: crate::hlc::SessionId(0),
-                kind: crate::kind::Kind::new(""),
-            });
-        }
-    }
-    let position: BTreeMap<NodeId, usize> = edges
-        .iter()
-        .enumerate()
-        .map(|(index, edge)| (edge.id, index))
-        .collect();
-    let mut adjacency: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
-    for row in index.iter() {
-        let Some(&edge_index) = position.get(&row.claim) else {
-            continue;
-        };
-        let bucket = adjacency.entry(row.node).or_default();
-        if !bucket.contains(&edge_index) {
-            bucket.push(edge_index);
+/// The edges that name each node, in edge order.
+fn adjacency(edges: &[Edge]) -> HashMap<NodeId, Vec<Listed>> {
+    let mut adjacency: HashMap<NodeId, Vec<Listed>> = HashMap::new();
+    for (at, edge) in edges.iter().enumerate() {
+        for side in [Polarity::Tail, Polarity::Head, Polarity::Neutral] {
+            for node in edge.side(side) {
+                let listed = adjacency.entry(*node).or_default();
+                if listed.last().is_none_or(|last| last.edge != at) {
+                    listed.push(Listed {
+                        edge: at,
+                        tail: false,
+                        head: false,
+                    });
+                }
+                let last = listed.last_mut().expect("just pushed");
+                last.tail |= side == Polarity::Tail;
+                last.head |= side == Polarity::Head;
+            }
         }
     }
     adjacency
-}
-
-fn touches(edge: &Edge, node: NodeId, direction: TraversalDirection) -> bool {
-    match direction {
-        TraversalDirection::Forward => edge.tails.contains(&node),
-        TraversalDirection::Backward => edge.heads.contains(&node),
-        TraversalDirection::Both => {
-            edge.tails.contains(&node) || edge.heads.contains(&node) || edge.neutral.contains(&node)
-        }
-    }
-}
-
-fn kind_ok(edge: &Edge, spec: &TraversalSpec) -> bool {
-    spec.follow_kinds
-        .as_ref()
-        .is_none_or(|kinds| kinds.iter().any(|kind| kind.as_str() == edge.kind))
-}
-
-impl Edge {
-    fn other_tails(&self, node: NodeId) -> Vec<NodeId> {
-        self.tails
-            .iter()
-            .copied()
-            .filter(|tail| *tail != node)
-            .collect()
-    }
-
-    fn other_heads(&self, node: NodeId) -> Vec<NodeId> {
-        self.heads
-            .iter()
-            .copied()
-            .filter(|head| *head != node)
-            .collect()
-    }
-
-    fn others(&self, node: NodeId) -> Vec<NodeId> {
-        self.neutral
-            .iter()
-            .copied()
-            .filter(|end| *end != node)
-            .collect()
-    }
-
-    fn ends(&self) -> Vec<(NodeId, Polarity)> {
-        let mut ends = Vec::new();
-        ends.extend(
-            self.tails
-                .iter()
-                .copied()
-                .map(|node| (node, Polarity::Tail)),
-        );
-        ends.extend(
-            self.heads
-                .iter()
-                .copied()
-                .map(|node| (node, Polarity::Head)),
-        );
-        ends.extend(
-            self.neutral
-                .iter()
-                .copied()
-                .map(|node| (node, Polarity::Neutral)),
-        );
-        ends
-    }
 }
 
 fn edges_of(claims: &[Claim], spec: &TraversalSpec) -> Vec<Edge> {
@@ -365,8 +271,13 @@ fn edges_of(claims: &[Claim], spec: &TraversalSpec) -> Vec<Edge> {
             })
             .or_insert(claim);
     }
+    let follows = |claim: &&Claim| {
+        let kinds = spec.follow_kinds.as_ref();
+        kinds.is_none_or(|kinds| kinds.contains(claim.kind()))
+    };
     latest
         .into_values()
+        .filter(follows)
         .map(|claim| {
             let mut tails = Vec::new();
             let mut heads = Vec::new();
@@ -380,7 +291,6 @@ fn edges_of(claims: &[Claim], spec: &TraversalSpec) -> Vec<Edge> {
             }
             Edge {
                 id: claim.id(),
-                kind: claim.kind().as_str().to_string(),
                 tails,
                 heads,
                 neutral,
@@ -401,43 +311,43 @@ pub fn is_acyclic(claims: &[Claim], space: SpaceId) -> bool {
         as_of: None,
     };
     let edges = edges_of(claims, &spec);
-    let mut graph: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for edge in &edges {
-        if edge.undirected() {
-            continue;
-        }
+    // Take away nodes nothing leads to, and edges whose tails are all gone,
+    // until none is left. A cycle keeps its own. An edge counts as a step of
+    // its own, so one with many tails and heads costs their sum.
+    let edges: Vec<&Edge> = edges.iter().filter(|edge| !edge.undirected()).collect();
+    let mut leads_to: HashMap<NodeId, usize> = HashMap::new();
+    let mut leaves: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (at, edge) in edges.iter().enumerate() {
         for tail in &edge.tails {
-            graph
-                .entry(*tail)
-                .or_default()
-                .extend(edge.heads.iter().copied());
-            graph.entry(*tail).or_default();
-            for head in &edge.heads {
-                graph.entry(*head).or_default();
+            leads_to.entry(*tail).or_default();
+            leaves.entry(*tail).or_default().push(at);
+        }
+        // An edge without tails leads nowhere from anywhere.
+        for head in edge.heads.iter().filter(|_| !edge.tails.is_empty()) {
+            *leads_to.entry(*head).or_default() += 1;
+        }
+    }
+    let mut tails_left: Vec<usize> = edges.iter().map(|edge| edge.tails.len()).collect();
+    let free = leads_to.iter().filter(|(_, count)| **count == 0);
+    let mut free: Vec<NodeId> = free.map(|(node, _)| *node).collect();
+    let mut taken = 0;
+    while let Some(node) = free.pop() {
+        taken += 1;
+        for &at in leaves.get(&node).into_iter().flatten() {
+            tails_left[at] -= 1;
+            if tails_left[at] > 0 {
+                continue;
+            }
+            for head in &edges[at].heads {
+                let count = leads_to.get_mut(head).expect("every head was counted");
+                *count -= 1;
+                if *count == 0 {
+                    free.push(*head);
+                }
             }
         }
     }
-    let mut color: BTreeMap<NodeId, u8> = BTreeMap::new();
-    fn visit(
-        node: NodeId,
-        graph: &BTreeMap<NodeId, Vec<NodeId>>,
-        color: &mut BTreeMap<NodeId, u8>,
-    ) -> bool {
-        match color.get(&node).copied() {
-            Some(1) => return false,
-            Some(2) => return true,
-            _ => {}
-        }
-        color.insert(node, 1);
-        for next in graph.get(&node).into_iter().flatten() {
-            if !visit(*next, graph, color) {
-                return false;
-            }
-        }
-        color.insert(node, 2);
-        true
-    }
-    graph.keys().all(|node| visit(*node, &graph, &mut color))
+    taken == leads_to.len()
 }
 
 #[cfg(test)]
@@ -624,5 +534,31 @@ mod tests {
         let mut cycle = chain;
         cycle.push(edge(12, "flow", &[3], &[1]));
         assert!(!is_acyclic(&cycle, SpaceId(1)));
+    }
+
+    /// Every visit of one edge used to copy its ends: 28 s at this size.
+    #[test]
+    fn one_edge_over_every_node_is_walked_in_one_pass() {
+        let all: Vec<u128> = (1..=20_000).collect();
+        let link = vec![undirected(90_000, &all)];
+        let both = |mode| spec(1, TraversalDirection::Both, mode, usize::MAX);
+        let walked = traverse(&link, &both(TraversalMode::Reachability));
+        assert_eq!((walked.nodes.len(), walked.edges.len()), (20_000, 1));
+        // The first node leads to every tail, and the tails to a head.
+        let claims = vec![
+            edge(90_000, "flow", &[1], &all[1..10_000]),
+            edge(90_001, "flow", &all[1..10_000], &all[10_000..]),
+        ];
+        let mode = TraversalMode::BConnectivity;
+        let walked = traverse(&claims, &spec(1, TraversalDirection::Forward, mode, 10));
+        assert_eq!(walked.level_of(NodeId::from_raw(20_000)), Some(2));
+        assert!(is_acyclic(&claims, SpaceId(1)));
+        // A long chain does not run out of stack.
+        let mut chain: Vec<Claim> = (1..50_000)
+            .map(|n| edge(100_000 + n, "flow", &[n], &[n + 1]))
+            .collect();
+        assert!(is_acyclic(&chain, SpaceId(1)));
+        chain.push(edge(99_999, "flow", &[50_000], &[1]));
+        assert!(!is_acyclic(&chain, SpaceId(1)));
     }
 }

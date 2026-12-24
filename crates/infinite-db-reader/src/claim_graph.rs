@@ -10,7 +10,7 @@ use infinite_db::ids::{NodeId, RevisionId};
 use infinite_db::kind::Polarity;
 use infinite_db::tags::{TagId, TagSet};
 
-use crate::cap::{Adjacency, Incidence, Nodes, Weights};
+use crate::cap::{Adjacency, Dir, Incidence, Nodes, Weights};
 use crate::mono::Sealed;
 use crate::profile::Profile;
 use crate::select::Selector;
@@ -389,7 +389,11 @@ impl Incidence for ClaimGraph {
     }
 }
 
-impl Adjacency for ClaimGraph {}
+impl Adjacency for ClaimGraph {
+    fn by_ends(&self, dir: Dir) -> Option<Dir> {
+        Some(dir)
+    }
+}
 
 impl Weights for ClaimGraph {
     fn weight_of(&self, edge: NodeId) -> u64 {

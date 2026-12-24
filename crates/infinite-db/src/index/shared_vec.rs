@@ -5,31 +5,35 @@
 //! per entry; with `imbl::Vector` values each list costs a full chunk even
 //! with one row (about 12× the memory of a `Vec` on 700k single-row lists).
 //!
-//! `SharedVec` clones as a refcount bump. A short list is a plain `Vec`
-//! behind one `Arc`: a write copies it only while a published snapshot still
-//! shares it, and it is short. Past [`SharedVec::SPILL`] rows the list moves
-//! to an `imbl::Vector`, so a write to a long list (a hub node's incidence
-//! rows, a hot id's history) appends in O(log n) and shares the rest with
-//! earlier snapshots instead of copying every row on every commit.
+//! `SharedVec` clones as a refcount bump. A short list is one allocation of
+//! exactly its rows: a write copies it, and it is short. Past
+//! [`SharedVec::SPILL`] rows the list moves to an `imbl::Vector`, so a write
+//! to a long list (a hub node's incidence rows, a hot id's history) appends
+//! in O(log n) and shares the rest with earlier snapshots instead of copying
+//! every row on every commit.
 
+use std::iter::once;
 use std::sync::Arc;
 
 use imbl::Vector as ImblVector;
 
 #[derive(Clone, Debug)]
-pub struct SharedVec<T: Clone>(Arc<Rows<T>>);
+pub struct SharedVec<T: Clone>(Rows<T>);
 
 #[derive(Clone, Debug)]
 enum Rows<T: Clone> {
-    Short(Vec<T>),
-    /// Boxed: an `imbl::Vector` is several words wide, and every short list
-    /// would pay for it.
-    Long(Box<ImblVector<T>>),
+    Empty,
+    /// The list has one allocation, not a vec behind an `Arc`: most lists
+    /// hold one row, and there are several per claim (D-050-83).
+    Short(Arc<[T]>),
+    /// Behind an `Arc`: an `imbl::Vector` is several words wide, and every
+    /// short list would pay for it.
+    Long(Arc<ImblVector<T>>),
 }
 
 impl<T: Clone> Default for SharedVec<T> {
     fn default() -> Self {
-        Self(Arc::new(Rows::Short(Vec::new())))
+        Self(Rows::Empty)
     }
 }
 
@@ -46,7 +50,8 @@ impl<T: Clone> SharedVec<T> {
     pub const SPILL: usize = 64;
 
     pub fn len(&self) -> usize {
-        match &*self.0 {
+        match &self.0 {
+            Rows::Empty => 0,
             Rows::Short(rows) => rows.len(),
             Rows::Long(rows) => rows.len(),
         }
@@ -57,30 +62,43 @@ impl<T: Clone> SharedVec<T> {
     }
 
     pub fn first(&self) -> Option<&T> {
-        match &*self.0 {
+        match &self.0 {
+            Rows::Empty => None,
             Rows::Short(rows) => rows.first(),
             Rows::Long(rows) => rows.front(),
         }
     }
 
     pub fn last(&self) -> Option<&T> {
-        match &*self.0 {
+        match &self.0 {
+            Rows::Empty => None,
             Rows::Short(rows) => rows.last(),
             Rows::Long(rows) => rows.last(),
         }
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
-        match &*self.0 {
+        match &self.0 {
+            Rows::Empty => None,
             Rows::Short(rows) => rows.get(index),
             Rows::Long(rows) => rows.get(index),
         }
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
-        match &*self.0 {
+        match &self.0 {
+            Rows::Empty => Iter::Short([].iter()),
             Rows::Short(rows) => Iter::Short(rows.iter()),
             Rows::Long(rows) => Iter::Long(rows.iter()),
+        }
+    }
+
+    /// The rows from the one at `at` on, without walking those before it.
+    pub fn iter_from(&self, at: usize) -> Iter<'_, T> {
+        match &self.0 {
+            Rows::Empty => Iter::Short([].iter()),
+            Rows::Short(rows) => Iter::Short(rows.get(at..).unwrap_or(&[]).iter()),
+            Rows::Long(rows) => Iter::Long(rows.focus().narrow(at.min(rows.len())..).into_iter()),
         }
     }
 
@@ -91,23 +109,64 @@ impl<T: Clone> SharedVec<T> {
         self.iter().any(|row| row == value)
     }
 
-    /// Appends a row. A short list shared with a published snapshot is
-    /// copied (it is short); a long one clones in O(1) and shares its chunks.
+    /// Appends a row. A short list is copied (it is short); a long one
+    /// clones in O(1) and shares its chunks.
     pub fn push_back(&mut self, value: T) {
-        let rows = Arc::make_mut(&mut self.0);
-        match rows {
+        match &mut self.0 {
+            Rows::Empty => self.0 = Rows::Short(Arc::from([value])),
             Rows::Short(short) if short.len() < Self::SPILL => {
-                // Exact growth: a default push reserves four rows, and most
-                // lists keep one.
-                short.reserve_exact(1);
-                short.push(value);
+                *short = short.iter().cloned().chain(once(value)).collect();
             }
             Rows::Short(short) => {
-                let mut long: ImblVector<T> = short.drain(..).collect();
-                long.push_back(value);
-                *rows = Rows::Long(Box::new(long));
+                let long = short.iter().cloned().chain(once(value)).collect();
+                self.0 = Rows::Long(Arc::new(long));
             }
-            Rows::Long(long) => long.push_back(value),
+            Rows::Long(long) => Arc::make_mut(long).push_back(value),
+        }
+    }
+
+    /// Puts a row before the row at `at`.
+    pub fn insert_at(&mut self, at: usize, value: T) {
+        if at == self.len() {
+            self.push_back(value);
+            return;
+        }
+        match &mut self.0 {
+            Rows::Empty => unreachable!("an empty list has no row to insert before"),
+            Rows::Short(short) => {
+                let (before, after) = short.split_at(at);
+                let rows = before.iter().cloned().chain(once(value));
+                *short = rows.chain(after.iter().cloned()).collect();
+            }
+            Rows::Long(long) => Arc::make_mut(long).insert(at, value),
+        }
+    }
+
+    /// The row at `index`, to change in place. Copies what a snapshot still
+    /// shares: the list when short, its chunk when long.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        match &mut self.0 {
+            Rows::Empty => None,
+            Rows::Short(rows) => Arc::make_mut(rows).get_mut(index),
+            Rows::Long(rows) => Arc::make_mut(rows).get_mut(index),
+        }
+    }
+
+    /// How many leading rows `pred` accepts. It must accept a prefix.
+    pub fn partition_point(&self, mut pred: impl FnMut(&T) -> bool) -> usize {
+        match &self.0 {
+            Rows::Empty => 0,
+            Rows::Short(rows) => rows.partition_point(pred),
+            Rows::Long(rows) => rows
+                .binary_search_by(|row| {
+                    // Never equal, so the answer is where the rows change over.
+                    if pred(row) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                })
+                .unwrap_or_else(|at| at),
         }
     }
 
@@ -119,17 +178,11 @@ impl<T: Clone> SharedVec<T> {
             self.push_back(value);
             return;
         }
-        let found = match &*self.0 {
-            Rows::Short(rows) => rows.binary_search_by(|row| key(row).cmp(&new)),
-            Rows::Long(rows) => rows.binary_search_by(|row| key(row).cmp(&new)),
-        };
-        let Err(at) = found else {
+        let at = self.partition_point(|row| key(row) < new);
+        if self.get(at).is_some_and(|row| key(row) == new) {
             return;
-        };
-        match Arc::make_mut(&mut self.0) {
-            Rows::Short(rows) => rows.insert(at, value),
-            Rows::Long(rows) => rows.insert(at, value),
         }
+        self.insert_at(at, value);
     }
 
     pub fn push(&mut self, value: T) {
@@ -154,11 +207,11 @@ impl<T: Clone> SharedVec<T> {
 impl<T: Clone> FromIterator<T> for SharedVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let rows: Vec<T> = iter.into_iter().collect();
-        if rows.len() <= Self::SPILL {
-            Self(Arc::new(Rows::Short(rows)))
-        } else {
-            Self(Arc::new(Rows::Long(Box::new(rows.into_iter().collect()))))
-        }
+        Self(match rows.len() {
+            0 => Rows::Empty,
+            n if n <= Self::SPILL => Rows::Short(Arc::from(rows)),
+            _ => Rows::Long(Arc::new(rows.into_iter().collect())),
+        })
     }
 }
 
@@ -176,10 +229,7 @@ impl<T: Clone> IntoIterator for SharedVec<T> {
     type IntoIter = std::vec::IntoIter<T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        match Arc::unwrap_or_clone(self.0) {
-            Rows::Short(rows) => rows.into_iter(),
-            Rows::Long(rows) => (*rows).into_iter().collect::<Vec<_>>().into_iter(),
-        }
+        self.to_vec().into_iter()
     }
 }
 

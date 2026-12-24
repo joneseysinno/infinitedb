@@ -85,6 +85,14 @@ impl Adjacency for HyperView {
             Expansion::Directed => default_out_edges(self, node, dir),
         }
     }
+
+    fn by_ends(&self, dir: Dir) -> Option<Dir> {
+        match self.expansion {
+            Expansion::Star => None,
+            Expansion::Clique => Some(Dir::Both),
+            Expansion::Directed => Some(dir),
+        }
+    }
 }
 
 fn star_out(graph: &ClaimGraph, node: NodeId) -> Vec<(NodeId, NodeId)> {

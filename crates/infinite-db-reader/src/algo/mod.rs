@@ -2,6 +2,7 @@
 
 pub mod components;
 pub mod faces;
+mod fan;
 pub mod traverse;
 
 #[cfg(feature = "analytics")]

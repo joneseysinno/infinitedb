@@ -1,10 +1,14 @@
 //! Trie of cells over vector keys.
 //!
-//! A full cell splits by extending one lane one bit. The lane is the one with
-//! the widest occupied spread (both next-bits present, and the larger minority).
-//! A cell's key is the longest common prefix of its whole subtree: its own
-//! records and every child's key. A query prunes a cell only when that key
-//! does not overlap, which is safe because the key covers the children.
+//! A full cell splits on one bit of one lane, into the keys that have a 0
+//! there, a 1 there, and the keys too short to have it. The bit is the one
+//! just past the prefix its keys share, on the lane that divides them best.
+//! The cell remembers that bit and it alone decides where a later key goes,
+//! so every key has one place, found in a step per level.
+//!
+//! A cell's cover is the longest common prefix of its whole subtree. A query
+//! skips a cell only when the cover does not overlap it, which is safe
+//! because the cover holds for every key below.
 //!
 //! Removing a cell's last item removes the cell: an emptied region keeps no
 //! trace. That suits an index, which answers only what is here now. Storage
@@ -15,7 +19,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 
 use crate::key::{Lane, VectorKey};
-use crate::scalar::{common_prefix, prefix_overlap};
+use crate::scalar::{BoxQuery, common_prefix, intersects_box, prefix_overlap};
 
 /// `Clone` shares the node tree. A later insert or remove copies the path it
 /// changes and leaves the previous tree in place.
@@ -50,20 +54,38 @@ impl std::error::Error for LaneCountMismatch {}
 
 #[derive(Clone, Debug)]
 struct Cell {
+    /// Longest common prefix of every key below, lanes open.
     key: VectorKey,
-    items: Arc<Vec<VectorKey>>,
-    children: Arc<Vec<Cell>>,
-    /// The last split could not separate these items. Identical keys must not
-    /// retry that split on every insert.
-    split_failed: bool,
+    /// The keys here. Empty once the cell has split.
+    /// Each shared, so that changing a cell a clone still has copies a
+    /// pointer per key.
+    items: Arc<Vec<Arc<VectorKey>>>,
+    split: Option<Arc<Split>>,
+    /// Every key here has the same bits, so no split can part them.
+    alike: bool,
 }
 
-fn items_mut(cell: &mut Cell) -> &mut Vec<VectorKey> {
-    Arc::make_mut(&mut cell.items)
+#[derive(Clone, Debug)]
+struct Split {
+    lane: usize,
+    bit: u16,
+    /// Keys too short to have the bit, keys with a 0, keys with a 1.
+    children: [Option<Cell>; 3],
 }
 
-fn children_mut(cell: &mut Cell) -> &mut Vec<Cell> {
-    Arc::make_mut(&mut cell.children)
+impl Split {
+    fn side(&self, key: &VectorKey) -> usize {
+        side(&key.lanes[self.lane], self.bit)
+    }
+}
+
+/// Which child of a split on `bit` a lane goes to.
+fn side(lane: &Lane, bit: u16) -> usize {
+    match (lane.len_bits > bit, lane.bit(bit)) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
 }
 
 impl Trie {
@@ -71,12 +93,7 @@ impl Trie {
         Self {
             budget: budget.max(1),
             lanes: None,
-            root: Cell {
-                key: VectorKey { lanes: Vec::new() },
-                items: Arc::new(Vec::new()),
-                children: Arc::new(Vec::new()),
-                split_failed: false,
-            },
+            root: Cell::of(Vec::new()),
         }
     }
 
@@ -112,6 +129,14 @@ impl Trie {
         out
     }
 
+    /// Keys whose cell overlaps the box, or `None` when there are more than
+    /// `limit`: a caller with a list of its own reads that faster than it
+    /// looks up most of it key by key.
+    pub fn candidates_in(&self, region: &BoxQuery, limit: usize) -> Option<Vec<VectorKey>> {
+        let mut out = Vec::new();
+        collect_box(&self.root, region, limit, &mut out).then_some(out)
+    }
+
     /// Drop every copy of `key`. The cell covers are rebuilt so a removed key
     /// cannot keep pruning the keys that remain.
     pub fn remove(&mut self, key: &VectorKey) -> bool {
@@ -122,86 +147,97 @@ impl Trie {
     }
 }
 
-fn empty_like(key: &VectorKey) -> VectorKey {
-    VectorKey {
-        lanes: key.lanes.iter().map(|_| Lane::empty(false)).collect(),
+impl Cell {
+    fn of(items: Vec<Arc<VectorKey>>) -> Self {
+        let mut cell = Self {
+            key: VectorKey { lanes: Vec::new() },
+            items: Arc::new(items),
+            split: None,
+            alike: false,
+        };
+        cover(&mut cell);
+        cell
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.split.is_none()
+    }
+
+    fn children(&self) -> impl Iterator<Item = &Cell> {
+        self.split
+            .iter()
+            .flat_map(|split| split.children.iter().flatten())
     }
 }
 
 fn insert_cell(cell: &mut Cell, key: VectorKey, budget: usize) {
-    if cell.children.is_empty() {
-        let duplicate = cell.split_failed && cell.items.first().is_some_and(|item| item == &key);
-        let noted = key.clone();
-        items_mut(cell).push(key);
-        note(cell, &noted);
-        if cell.items.len() > budget && !duplicate {
-            cell.split_failed = !split(cell, budget);
+    // Another key with the same bits: the split that failed would again.
+    cell.alike &= same_length(&cell.key, &key);
+    note(cell, &key);
+    cell.alike &= same_length(&cell.key, &key);
+    if let Some(split) = &mut cell.split {
+        let split = Arc::make_mut(split);
+        match &mut split.children[side(&key.lanes[split.lane], split.bit)] {
+            Some(child) => insert_cell(child, key, budget),
+            empty => *empty = Some(Cell::of(vec![Arc::new(key)])),
         }
         return;
     }
-    if let Some(index) = cell
-        .children
-        .iter()
-        .position(|child| child_covers(child, &key))
-    {
-        insert_cell(&mut children_mut(cell)[index], key, budget);
-        // A child's cover can shrink. Intersect it back into the parent so
-        // the parent key still covers that child.
-        let child_key = cell.children[index].key.clone();
-        note(cell, &child_key);
-    } else {
-        let noted = key.clone();
-        items_mut(cell).push(key);
-        note(cell, &noted);
+    Arc::make_mut(&mut cell.items).push(Arc::new(key));
+    if cell.items.len() > budget && !cell.alike {
+        split_cell(cell, budget);
     }
+}
+
+fn same_length(cover: &VectorKey, key: &VectorKey) -> bool {
+    let mut lanes = cover.lanes.iter().zip(&key.lanes);
+    lanes.all(|(cover, lane)| cover.len_bits == lane.len_bits)
 }
 
 fn remove_cell(cell: &mut Cell, key: &VectorKey) -> bool {
-    let items = items_mut(cell);
-    let before = items.len();
-    items.retain(|item| item != key);
-    let mut removed = items.len() != before;
-    // A cover widens as keys arrive, so a sibling that does not hold `key`
-    // can be the first child whose cover matches. Visit every match.
-    let mut index = 0;
-    while index < cell.children.len() {
-        if !child_covers(&cell.children[index], key) {
-            index += 1;
-            continue;
+    let Some(split) = &mut cell.split else {
+        if !cell.items.iter().any(|item| **item == *key) {
+            return false;
         }
-        if remove_cell(&mut children_mut(cell)[index], key) {
-            removed = true;
-        }
-        let empty =
-            cell.children[index].items.is_empty() && cell.children[index].children.is_empty();
-        if empty {
-            children_mut(cell).remove(index);
-        } else {
-            index += 1;
-        }
-    }
-    if removed {
-        cell.split_failed = false;
+        Arc::make_mut(&mut cell.items).retain(|item| **item != *key);
         cover(cell);
+        return true;
+    };
+    let side = split.side(key);
+    let Some(child) = &split.children[side] else {
+        return false;
+    };
+    // Looked for first, so that a miss copies nothing a clone shares.
+    if !holds(child, key) {
+        return false;
     }
-    removed
+    let children = &mut Arc::make_mut(split).children;
+    let child = children[side].as_mut().expect("looked at above");
+    remove_cell(child, key);
+    if child.is_empty() {
+        children[side] = None;
+        // A split with one side left is a level for nothing.
+        if children.iter().flatten().count() == 1 {
+            let last = children.iter_mut().find_map(Option::take);
+            *cell = last.expect("counted above");
+            return true;
+        }
+    }
+    cover(cell);
+    true
 }
 
-fn child_covers(child: &Cell, key: &VectorKey) -> bool {
-    child
-        .key
-        .lanes
-        .iter()
-        .zip(key.lanes.iter())
-        .all(|(cell_lane, key_lane)| {
-            cell_lane.len_bits <= key_lane.len_bits
-                && (0..cell_lane.len_bits).all(|i| cell_lane.bit(i) == key_lane.bit(i))
-        })
+fn holds(cell: &Cell, key: &VectorKey) -> bool {
+    match &cell.split {
+        None => cell.items.iter().any(|item| **item == *key),
+        Some(split) => split.children[split.side(key)]
+            .as_ref()
+            .is_some_and(|child| holds(child, key)),
+    }
 }
 
-/// Intersect `key` into the cell cover. A cell that already covers its
-/// children stays a cover: the result is a prefix of the previous key, and
-/// of the key just noted.
+/// Intersect `key` into the cell cover. The result is a prefix of the
+/// previous cover, and of the key just noted.
 fn note(cell: &mut Cell, key: &VectorKey) {
     if key.lanes.is_empty() {
         return;
@@ -223,108 +259,76 @@ fn opened(key: &VectorKey) -> VectorKey {
     acc
 }
 
-/// Rebuild the cover from direct items and child covers. Used after a split
-/// or a removal, where the cover may need to grow.
+/// Rebuild the cover from the items or the children's covers. Used after a
+/// split or a removal, where the cover may need to grow.
 fn cover(cell: &mut Cell) {
     cell.key = VectorKey { lanes: Vec::new() };
     let items = Arc::clone(&cell.items);
-    let child_keys: Vec<VectorKey> = cell
-        .children
-        .iter()
-        .map(|child| child.key.clone())
-        .collect();
     for item in items.iter() {
         note(cell, item);
     }
-    for key in &child_keys {
-        note(cell, key);
+    if let Some(split) = cell.split.clone() {
+        for child in split.children.iter().flatten() {
+            note(cell, &child.key);
+        }
     }
 }
 
-fn split(cell: &mut Cell, budget: usize) -> bool {
-    let Some(lane) = widest_lane(cell) else {
-        return false;
+fn split_cell(cell: &mut Cell, budget: usize) {
+    let Some((lane, bit)) = best_split(cell) else {
+        cell.alike = true;
+        return;
     };
-    let len = cell.key.lanes[lane].len_bits;
-    let mut zeros = Vec::new();
-    let mut ones = Vec::new();
-    let mut rest = Vec::new();
-    for item in items_mut(cell).drain(..) {
-        if item.lanes[lane].len_bits <= len {
-            rest.push(item);
-            continue;
-        }
-        if item.lanes[lane].bit(len) {
-            ones.push(item);
-        } else {
-            zeros.push(item);
-        }
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for item in Arc::unwrap_or_clone(core::mem::take(&mut cell.items)) {
+        groups[side(&item.lanes[lane], bit)].push(item);
     }
-    if zeros.is_empty() || ones.is_empty() {
-        let items = items_mut(cell);
-        *items = rest;
-        items.extend(zeros);
-        items.extend(ones);
-        cover(cell);
-        return false;
-    }
-    cell.items = Arc::new(rest);
-    cell.split_failed = false;
-    for group in [zeros, ones] {
-        let mut child = Cell {
-            key: empty_like(&group[0]),
-            items: Arc::new(group),
-            children: Arc::new(Vec::new()),
-            split_failed: false,
-        };
-        cover(&mut child);
-        if child.items.len() > budget && !split(&mut child, budget) {
-            child.split_failed = true;
+    let children = groups.map(|group| {
+        if group.is_empty() {
+            return None;
         }
-        children_mut(cell).push(child);
-    }
-    cover(cell);
-    true
+        let mut child = Cell::of(group);
+        if child.items.len() > budget {
+            split_cell(&mut child, budget);
+        }
+        Some(child)
+    });
+    cell.split = Some(Arc::new(Split {
+        lane,
+        bit,
+        children,
+    }));
 }
 
-fn widest_lane(cell: &Cell) -> Option<usize> {
-    let lanes = cell.key.lane_count();
-    if lanes == 0 {
-        return None;
-    }
-    let mut best: Option<(usize, usize)> = None;
-    for lane in 0..lanes {
-        let len = cell.key.lanes[lane].len_bits;
-        let mut zeros = 0;
-        let mut ones = 0;
+/// The lane, and its first bit the keys do not share, that leaves the
+/// fewest keys together. `None` when every key has the same bits.
+fn best_split(cell: &Cell) -> Option<(usize, u16)> {
+    let mut best: Option<(usize, u16, usize)> = None;
+    for (lane, shared) in cell.key.lanes.iter().enumerate() {
+        let bit = shared.len_bits;
+        let mut counts = [0usize; 3];
         for item in cell.items.iter() {
-            if item.lanes[lane].len_bits <= len {
-                continue;
-            }
-            if item.lanes[lane].bit(len) {
-                ones += 1;
-            } else {
-                zeros += 1;
-            }
+            counts[side(&item.lanes[lane], bit)] += 1;
         }
-        let spread = zeros.min(ones);
-        if spread > 0 && best.map(|(_, s)| spread > s).unwrap_or(true) {
-            best = Some((lane, spread));
+        let most = counts.into_iter().max().unwrap_or(0);
+        if most < cell.items.len() && best.is_none_or(|(_, _, least)| most < least) {
+            best = Some((lane, bit, most));
         }
     }
-    best.map(|(lane, _)| lane)
+    best.map(|(lane, bit, _)| (lane, bit))
 }
 
 fn walk(cell: &Cell, out: &mut Vec<(VectorKey, Vec<VectorKey>)>) {
     if !cell.items.is_empty() {
-        out.push((cell.key.clone(), cell.items.as_ref().clone()));
+        let items = cell.items.iter().map(|item| VectorKey::clone(item));
+        out.push((cell.key.clone(), items.collect()));
     }
-    for child in cell.children.iter() {
+    for child in cell.children() {
         walk(child, out);
     }
 }
 
-fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
+fn matching_items(items: &[Arc<VectorKey>], query: &VectorKey) -> Vec<VectorKey> {
     #[cfg(feature = "std")]
     {
         let lanes_fit = !items.is_empty()
@@ -347,7 +351,7 @@ fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
             let mut out = Vec::new();
             for (index, item) in items.iter().enumerate() {
                 if mask[index] || crate::scalar::contains(item, query) {
-                    out.push(item.clone());
+                    out.push(VectorKey::clone(item));
                 }
             }
             return out;
@@ -356,7 +360,7 @@ fn matching_items(items: &[VectorKey], query: &VectorKey) -> Vec<VectorKey> {
     items
         .iter()
         .filter(|item| prefix_overlap(item, query))
-        .cloned()
+        .map(|item| VectorKey::clone(item))
         .collect()
 }
 
@@ -366,7 +370,18 @@ fn collect(cell: &Cell, query: &VectorKey, out: &mut Vec<VectorKey>) {
         return;
     }
     out.extend(matching_items(&cell.items[..], query));
-    for child in cell.children.iter() {
+    for child in cell.children() {
         collect(child, query, out);
     }
+}
+
+/// `false` once `out` passes `limit`.
+fn collect_box(cell: &Cell, region: &BoxQuery, limit: usize, out: &mut Vec<VectorKey>) -> bool {
+    if !intersects_box(&cell.key, region) {
+        return true;
+    }
+    let inside = cell.items.iter().filter(|key| intersects_box(key, region));
+    out.extend(inside.map(|key| VectorKey::clone(key)));
+    let mut children = cell.children();
+    out.len() <= limit && children.all(|child| collect_box(child, region, limit, out))
 }

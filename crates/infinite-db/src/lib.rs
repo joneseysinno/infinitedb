@@ -70,6 +70,7 @@ pub mod lock_audit;
 pub mod merge;
 pub mod open;
 pub mod options;
+mod packed_revision;
 pub mod persisted_counters;
 pub mod presence;
 pub mod provenance;

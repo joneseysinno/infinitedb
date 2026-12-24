@@ -215,44 +215,55 @@ impl EndScopeSource {
         node_scopes: &[SpaceId],
     ) -> Result<Vec<Claim>, ReaderError> {
         use std::collections::{BTreeMap, BTreeSet};
-        let nodes = load_scopes(db, view, node_scopes);
-        let mut ids: BTreeSet<NodeId> = nodes.iter().map(Claim::id).collect();
-        let mut claims = nodes;
+        let mut claims = load_scopes(db, view, node_scopes);
+        let mut ids: BTreeSet<NodeId> = claims.iter().map(Claim::id).collect();
         let mut frontier: Vec<NodeId> = ids.iter().copied().collect();
         let mut seen_edges: BTreeSet<NodeId> = BTreeSet::new();
-        let mut pending: BTreeMap<NodeId, Claim> = BTreeMap::new();
-        loop {
-            for id in frontier.drain(..) {
-                for (edge, _) in db.incident(id, None, None, view)? {
-                    if !seen_edges.insert(edge) {
+        // Relationships that name ids not admitted, with how many, and which
+        // relationships wait for each id. Admitting an id settles only those.
+        let mut pending: BTreeMap<NodeId, (Claim, usize)> = BTreeMap::new();
+        let mut waiting: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        while let Some(id) = frontier.pop() {
+            for (edge, _) in db.incident(id, None, None, view)? {
+                if !seen_edges.insert(edge) {
+                    continue;
+                }
+                let Some(claim) = db.fetch_latest(edge, view) else {
+                    continue;
+                };
+                if claim.endpoints().is_empty() {
+                    continue;
+                }
+                let missing: BTreeSet<NodeId> = claim
+                    .endpoints()
+                    .iter()
+                    .map(|end| end.node())
+                    .filter(|end| !ids.contains(end))
+                    .collect();
+                let mut ready = Vec::new();
+                if missing.is_empty() {
+                    ready.push(claim);
+                } else {
+                    for end in &missing {
+                        waiting.entry(*end).or_default().push(edge);
+                    }
+                    pending.insert(edge, (claim, missing.len()));
+                }
+                while let Some(claim) = ready.pop() {
+                    let admitted = claim.id();
+                    claims.push(claim);
+                    if !ids.insert(admitted) {
                         continue;
                     }
-                    let Some(claim) = db.fetch_latest(edge, view) else {
-                        continue;
-                    };
-                    if !claim.endpoints().is_empty() {
-                        pending.insert(edge, claim);
+                    frontier.push(admitted);
+                    for waiter in waiting.remove(&admitted).unwrap_or_default() {
+                        let (_, missing) = pending.get_mut(&waiter).expect("waiter is pending");
+                        *missing -= 1;
+                        if *missing == 0 {
+                            ready.extend(pending.remove(&waiter).map(|(claim, _)| claim));
+                        }
                     }
                 }
-            }
-            let ready: Vec<NodeId> = pending
-                .iter()
-                .filter(|(_, claim)| {
-                    claim
-                        .endpoints()
-                        .iter()
-                        .all(|end| ids.contains(&end.node()))
-                })
-                .map(|(edge, _)| *edge)
-                .collect();
-            if ready.is_empty() {
-                break;
-            }
-            for edge in ready {
-                let claim = pending.remove(&edge).expect("ready edge is pending");
-                ids.insert(edge);
-                frontier.push(edge);
-                claims.push(claim);
             }
         }
         claims.sort_by_key(Claim::id);

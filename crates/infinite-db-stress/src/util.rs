@@ -138,6 +138,28 @@ pub fn rss_mib() -> f64 {
         / 1024.0
 }
 
+/// MiB the program holds, without what the allocator keeps for later. Zero
+/// where glibc cannot be asked.
+pub fn held_mib() -> f64 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MallInfo2 {
+            sizes: [usize; 10],
+        }
+        unsafe extern "C" {
+            fn mallinfo2() -> MallInfo2;
+        }
+        // SAFETY: glibc 2.33 and later; no arguments and a plain result.
+        let info = unsafe { mallinfo2() };
+        let (mapped, in_use) = (info.sizes[4], info.sizes[7]);
+        (mapped + in_use) as f64 / (1 << 20) as f64
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    0.0
+}
+
 pub fn dir_bytes(path: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;

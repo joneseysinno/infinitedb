@@ -51,7 +51,7 @@ fn load(db: &InfiniteDb, rounds: u64) {
 fn spilling() -> OpenOptions {
     OpenOptions {
         // About 200 entries per shard: many runs and merges.
-        index_memory_bytes: Some(2 * 200 * 160 * 8),
+        index_memory_bytes: Some(2 * 200 * 80 * 8),
         ..OpenOptions::default()
     }
 }

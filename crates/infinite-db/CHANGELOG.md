@@ -3,7 +3,7 @@
 ## 0.7.0
 
 Breaking for callers on 0.6.1. Answers SES feedback F-17 to F-23. Works with
-`infinite-db-vkey` 0.6.0; `infinite-db-reader` 0.3.0 requires it.
+`infinite-db-vkey` 0.6.1; `infinite-db-reader` 0.3.0 requires it.
 
 Breaking changes, in short:
 
@@ -23,12 +23,32 @@ Breaking changes, in short:
 - `OpenOptions` has a field `log_checksums`. The same applies as to `runtime`.
 - The server checks grants on reads. A server bound with no grants and no
   tokens answers reads with nothing.
+- `Kind::new` and `Role::new` take `impl AsRef<str>`; they took
+  `impl Into<String>`. Text, `String` and references to them work as before.
+- `RevisionMeta` has methods `revision()`, `session()` and `tombstone()`; they
+  were fields.
 - `SessionWalStore::gc_checkpointed_logs` is gone, and `ShardState` takes a
   `ShardLog` where it took a `File`.
 - On disk: new databases are format 10 (checksums on tail logs), which 0.6.1
   refuses. An existing database keeps its format, and 0.6.1 opens one 0.7.0
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses it ("truncated branch file") until 0.7.0 drops that branch.
+
+Memory, connections and large data (D-050-82 to D-050-85).
+
+- A link takes about 0.9 KB of memory; it took 2.3 KB. A process that loads a
+  million links peaks at 1.3 GB instead of 3.2 GB.
+- One client can no longer keep others out by holding every connection of a
+  server. It may use them all until someone else needs one.
+- `traverse` and `is_acyclic` over one edge with many ends cost its ends, not
+  their square.
+- Fixed: closing a database left its shard I/O threads running, about one per
+  CPU, so a program that opened and closed many ran out of threads.
+- A commit no longer reads the whole log of an earlier large load, nor waits
+  for a block that began just before a checkpoint. The longest of 1,000,000
+  steady writes takes 15 to 50 ms; it took 500 to 900 ms.
+- Loading, reopening and searching a chart with very many places no longer
+  slows down with the square of their number.
 
 One busy company on a shared server (D-050-80, D-050-81).
 
