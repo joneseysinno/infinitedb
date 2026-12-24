@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 use crate::snapshot::{Snapshot, decode_snapshot, encode_snapshot};
 
 pub fn save_snapshot(root: &Path, snapshot: &Snapshot) -> io::Result<()> {
-    crate::fsio::write_atomic(&path_for(root, snapshot.id), &encode_snapshot(snapshot))
+    crate::format::write_state(
+        root,
+        &path_for(root, snapshot.id),
+        &encode_snapshot(snapshot),
+    )
 }
 
 pub fn load_snapshot(root: &Path, id: u64) -> io::Result<Snapshot> {
-    let bytes = fs::read(path_for(root, id))?;
+    let bytes = crate::format::read_state(root, &path_for(root, id))?;
     decode_snapshot(&bytes).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -20,22 +24,29 @@ pub fn load_snapshot(root: &Path, id: u64) -> io::Result<Snapshot> {
     })
 }
 
-pub fn next_snapshot_id(root: &Path) -> io::Result<u64> {
+fn snapshot_ids(root: &Path) -> io::Result<Vec<u64>> {
     let dir = root.join("snapshots");
     if !dir.exists() {
-        return Ok(1);
+        return Ok(Vec::new());
     }
-    let mut max = 0u64;
+    let mut ids = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
+        let name = entry?.file_name();
         let text = name.to_string_lossy();
-        if let Some(stem) = text.strip_suffix(".cut") {
-            if let Ok(id) = stem.parse::<u64>() {
-                max = max.max(id);
-            }
+        if let Some(id) = text.strip_suffix(".cut").and_then(|stem| stem.parse().ok()) {
+            ids.push(id);
         }
     }
+    Ok(ids)
+}
+
+pub(crate) fn snapshot_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let ids = snapshot_ids(root)?;
+    Ok(ids.into_iter().map(|id| path_for(root, id)).collect())
+}
+
+pub fn next_snapshot_id(root: &Path) -> io::Result<u64> {
+    let max = snapshot_ids(root)?.into_iter().max().unwrap_or(0);
     Ok(max.saturating_add(1).max(1))
 }
 

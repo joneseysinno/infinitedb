@@ -66,6 +66,24 @@ fn every_published_version_opens_with_all_its_claims() {
 }
 
 #[test]
+fn every_published_version_can_take_checksums() {
+    for version in VERSIONS {
+        let dir = ledger(version);
+        let read = |log_checksums| {
+            let options = infinite_db::OpenOptions {
+                log_checksums,
+                ..Default::default()
+            };
+            let db = InfiniteDb::open_with(dir.path(), options).unwrap();
+            db.inner().export_claims()
+        };
+        let before = read(None);
+        assert_eq!(read(Some(true)), before, "{version}");
+        assert_eq!(read(None), before, "{version}, opened again");
+    }
+}
+
+#[test]
 fn versions_with_a_commit_log_answer_for_every_commit() {
     for version in ["0.5.1", "0.6.0", "0.6.1"] {
         let dir = ledger(version);

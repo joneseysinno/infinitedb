@@ -20,7 +20,7 @@ use crate::claim::Claim;
 use crate::engine_error::EngineError;
 use crate::open::{OpenOptions, recover};
 use crate::routing::{self, Router};
-use crate::write_queue::shard_path;
+use crate::shard_log::shard_path;
 
 /// Claims per child block written by a split.
 pub(crate) const SPLIT_BLOCK_CLAIMS: usize = 65_536;

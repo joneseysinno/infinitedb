@@ -200,7 +200,7 @@ pub fn current_commits_len(root: &Path) -> u64 {
 }
 
 pub fn current_shard_len(root: &Path, index: usize) -> u64 {
-    fs::metadata(crate::write_queue::shard_path(root, index))
+    fs::metadata(crate::shard_log::shard_path(root, index))
         .map(|meta| meta.len())
         .unwrap_or(0)
 }

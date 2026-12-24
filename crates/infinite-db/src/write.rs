@@ -73,7 +73,6 @@ pub struct Database {
     since_checkpoint: AtomicU64,
     /// The newest stamp any commit in this process has published, packed.
     /// A session opened later starts its clock past it (D-050-50).
-    newest_committed: Mutex<u128>,
     /// Last commit per scope. Readers load it without a lock.
     scope_commits: arc_swap::ArcSwap<ScopeCommits>,
     /// Held while a commit takes its vector, queues its record and updates
@@ -288,7 +287,6 @@ impl Database {
             commits,
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
             since_checkpoint: AtomicU64::new(0),
-            newest_committed: Mutex::new(0),
             scope_commits: arc_swap::ArcSwap::from_pointee(ScopeCommits::new()),
             commit_order: Mutex::new(()),
             window,
@@ -871,13 +869,6 @@ impl Database {
             }
             None => WriteSession::open(&self.watermarks, Arc::clone(&self.store))?,
         };
-        // Causality (D-050-50): whatever committed before this session
-        // opened stamps older than what it asserts, even inside one
-        // millisecond, where per-session logical counters would decide.
-        let newest = *unwrap_lock(&self.newest_committed);
-        if newest != 0 {
-            session.receive(crate::hlc::HlcStamp::unpack(newest));
-        }
         Ok(session)
     }
 
@@ -1111,14 +1102,6 @@ impl Database {
             history
         });
         session.retire_commit(claims.iter().map(Claim::revision));
-        if let Some(newest) = claims
-            .iter()
-            .map(|claim| claim.revision().stamp().pack())
-            .max()
-        {
-            let mut held = unwrap_lock(&self.newest_committed);
-            *held = (*held).max(newest);
-        }
         if let Some(last) = claims.last() {
             let through = last.revision();
             session.note_committed(through)?;
@@ -1157,9 +1140,12 @@ impl Database {
     fn maybe_checkpoint(&self) {
         let n = self.since_checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
         if self.checkpoint_commits > 0 && n >= self.checkpoint_commits && self.checkpoint_due(n) {
-            if let Err(err) = self.checkpoint() {
+            if let Err(err) = self.timed_checkpoint() {
                 self.note_checkpoint_error(err);
             }
+        }
+        if let Err(err) = self.store.drop_covered_logs(COVERED_LOGS_PER_COMMIT) {
+            self.note_checkpoint_error(err);
         }
     }
 
@@ -1194,9 +1180,29 @@ impl Database {
         Ok(crate::commit_log::repair(path.as_ref())?)
     }
 
+    /// Make the closed database at `path` openable again when a shard's tail
+    /// log is damaged (D-050-76). Every record that passes its checksum is
+    /// kept, the rest is gone, and each log is copied beside itself first.
+    /// Returns what was done to each damaged log. If there is a backup,
+    /// restore it instead. A log without checksums cannot be repaired.
+    pub fn repair_shard_logs(
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<crate::shard_log::ShardRepair>, EngineError> {
+        Ok(crate::shard_log::repair(path.as_ref())?)
+    }
+
     /// Fsync shards and `commits.bin`, persist retirement markers, then
     /// truncate live WALs and delete idle finished logs.
     pub fn checkpoint(&self) -> Result<(), EngineError> {
+        self.timed_checkpoint()?;
+        self.store
+            .drop_covered_logs(usize::MAX)
+            .inspect_err(|err| self.note_checkpoint_error(err))?;
+        Ok(())
+    }
+
+    /// A checkpoint without deleting the session logs it covers.
+    fn timed_checkpoint(&self) -> Result<(), EngineError> {
         let started = self.opened.elapsed().as_nanos() as u64;
         let result = self.checkpoint_inner();
         let ended = self.opened.elapsed().as_nanos() as u64;
@@ -1268,10 +1274,7 @@ impl Database {
             // later unsynced groups survive a crash.
             window.flush()?;
         }
-        if let Err(err) = self.store.gc_checkpointed_logs() {
-            self.note_checkpoint_error(&err);
-            return Err(err.into());
-        }
+        self.store.cover_closed_logs();
         self.since_checkpoint.store(0, Ordering::SeqCst);
         *unwrap_lock(&self.last_checkpoint_error) = None;
         Ok(())
@@ -1538,6 +1541,11 @@ impl Database {
         let layout = self.layout();
         if claims.is_empty() {
             return Ok(());
+        }
+        for claim in claims {
+            self.watermarks
+                .stamp_floor()
+                .raise(claim.revision().stamp());
         }
         let mut by_shard: BTreeMap<usize, Vec<Claim>> = BTreeMap::new();
         for claim in claims {
@@ -2111,6 +2119,14 @@ impl Database {
         }
     }
 
+    /// The scope of the newest revision of `id`, a tombstone included.
+    #[cfg(feature = "server")]
+    pub(crate) fn latest_scope(&self, id: NodeId) -> Option<SpaceId> {
+        let layout = self.layout();
+        let view = layout.shards[layout.router.route(id)].view();
+        view.revisions.get(&id)?.last().map(|meta| meta.scope)
+    }
+
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
         let names = self.system_kind_names();
         let layout = self.layout();
@@ -2545,6 +2561,10 @@ impl LiveView {
         out
     }
 }
+
+/// Session logs a commit deletes once a checkpoint covers them (D-050-77).
+/// A commit leaves at most one behind, so the queue shrinks.
+const COVERED_LOGS_PER_COMMIT: usize = 2;
 
 impl Drop for Database {
     fn drop(&mut self) {

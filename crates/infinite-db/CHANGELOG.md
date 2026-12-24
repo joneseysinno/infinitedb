@@ -20,9 +20,33 @@ Breaking changes, in short:
 - `CollisionEvaluation::revisions` and `sessions` are methods; they were
   fields. The type no longer implements `PartialEq`, and `collision::evaluate`
   and `evaluate_with` are not public.
-- On disk: the format version is unchanged, and 0.6.1 opens a ledger 0.7.0
+- `OpenOptions` has a field `log_checksums`. The same applies as to `runtime`.
+- The server checks grants on reads. A server bound with no grants and no
+  tokens answers reads with nothing.
+- `SessionWalStore::gc_checkpointed_logs` is gone, and `ShardState` takes a
+  `ShardLog` where it took a `File`.
+- On disk: new databases are format 10 (checksums on tail logs), which 0.6.1
+  refuses. An existing database keeps its format, and 0.6.1 opens one 0.7.0
   wrote, commit notes included. Once something is written on a branch, 0.6.1
-  refuses the ledger ("truncated branch file") until 0.7.0 drops that branch.
+  refuses it ("truncated branch file") until 0.7.0 drops that branch.
+
+Found by the stress test (D-050-74 to D-050-79).
+
+- Fixed: when the disk was full during a seal and the program carried on,
+  saved claims could be lost for good.
+- Fixed: a damaged record in a shard's tail log could be read as data. New
+  databases checksum them. Set `OpenOptions::log_checksums = Some(true)` once
+  to add checksums to an existing one. `Database::repair_shard_logs` keeps
+  what is readable of a damaged log.
+- Fixed: after the computer's clock had been ahead, edits were refused, or
+  committed and stayed hidden, until real time caught up.
+- Fixed: a connection to a shared database could read scopes it has no grant
+  for, replace a claim in one by reusing its id, and merge a branch that
+  wrote to one.
+- A server request takes 0.09 ms; it took 44 ms.
+- With a session per commit, checkpoints no longer stop all writers while
+  they delete session logs. The longest pause in 70,000 commits is 34 ms; it
+  was 411 ms.
 
 Hot ids and wide claims (D-050-72, D-050-73).
 

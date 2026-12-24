@@ -89,7 +89,7 @@ impl WriterMap {
     }
 
     pub(crate) fn load(root: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(Self::path(root)) {
+        let bytes = match crate::format::read_state(root, &Self::path(root)) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err),
@@ -145,7 +145,7 @@ impl WriterMap {
             out.extend_from_slice(&writer.session.0.to_le_bytes());
             out.extend_from_slice(&local.0.to_le_bytes());
         }
-        crate::fsio::write_atomic(&Self::path(root), &out)
+        crate::format::write_state(root, &Self::path(root), &out)
     }
 
     /// The local sessions imports minted for `writer`, oldest first.
@@ -199,7 +199,7 @@ pub(crate) fn replica_path(root: &Path) -> PathBuf {
 
 /// This database's replica id, minting and saving it the first time.
 pub(crate) fn load_or_mint_replica(root: &Path) -> io::Result<ReplicaId> {
-    match std::fs::read(replica_path(root)) {
+    match crate::format::read_state(root, &replica_path(root)) {
         Ok(bytes) => {
             let bytes: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "meta/replica_id.bin is corrupt")
@@ -208,7 +208,7 @@ pub(crate) fn load_or_mint_replica(root: &Path) -> io::Result<ReplicaId> {
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let id = ReplicaId::random();
-            crate::fsio::write_atomic(&replica_path(root), &id.0.to_le_bytes())?;
+            crate::format::write_state(root, &replica_path(root), &id.0.to_le_bytes())?;
             Ok(id)
         }
         Err(err) => Err(err),

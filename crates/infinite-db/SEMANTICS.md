@@ -970,7 +970,8 @@ published, and `open_session` hydrates the new session's clock past it
 that are open at the same time still race, as before: concurrent writes
 have no causal order and the stamp decides. The seed is per process; a
 reopen starts from zero, which is safe while the wall clock moves forward
-across the restart.
+across the restart. (D-050-75 closes that gap and stamps above the newest
+claim at every assert, not only when a session opens.)
 
 ### D-050-51 — Durable sealed blocks leave memory
 
@@ -1548,7 +1549,7 @@ SES feedback F-14, F-15 and F-16. Nothing on disk changes.
 5. **Commit order is one order.** Taking a commit's vector, queueing its
    `commits.bin` record and updating the scope map happen under one short
    lock (`commit_order`), so the newest record's vector covers every earlier
-   one. Like `newest_committed` it is shared by all writers. It is held for
+   one. Like the stamp floor it is shared by all writers. It is held for
    no file write; replicated mode waits for its commit log fsync outside it.
 
 Importing twice from one writer broke items 2 and 3 until D-050-65.
@@ -1746,3 +1747,84 @@ that moved to another container, or an id that became another kind, stayed in
 the first one's chart. Chart reads now check each hit against the id's latest
 revision at the view, and drop it if that is a tombstone, another kind or
 another container.
+
+### D-050-74 — A failed seal keeps the tail
+
+A seal emptied the tail before it wrote the block. On a full disk the block
+was not written, the claims stayed in the log only, and the next seal that
+worked cleared that log: saved claims were gone for good. The tail now keeps
+its claims until the block is durable, and the log is cleared after that. If
+a seal cannot write back a batch another commit still holds, the shard writes
+it before the next checkpoint may count on the log, or that checkpoint fails.
+A commit does not retry a failed seal for one second; an explicit one always
+tries.
+
+### D-050-75 — Clocks stamp above what the database holds
+
+Extends D-050-50. "Latest" is the newest stamp, so an edit stamped below a
+visible claim commits and is never seen. That followed a computer clock that
+was ahead for a while: the process that saw it refused to stamp
+(`PoisonedPhysical`), and after a restart edits stayed hidden until real time
+caught up.
+
+A database keeps the time of its newest claim (`StampFloor`), read back at
+open and raised before a commit is visible. Every session and branch clock
+stamps above it, at each stamp and not only when the session opens. Stamps
+then run ahead of the wall until it catches up. A clock is refused only when
+it is ahead of both the wall and the floor, which takes a `receive` of a
+stamp the database does not hold. Claims stamped before the other commit
+still lose to it, and `superseded` still says so (M8).
+
+### D-050-76 — Tail logs and state files have checksums
+
+A tail log record that still decoded was taken as true, whatever had happened
+to its bytes. Sealed blocks, session logs and `commits.bin` had checksums;
+tail logs did not.
+
+1. **Format 10.** Each tail log record ends in `blake3[..8]` over its length
+   and claim, in a file with its own magic. `counters.bin`,
+   `branches/registry.bin`, `meta/writers.bin`, `meta/replica_id.bin`,
+   `meta/system_kinds.bin` and snapshots end in a checksum and a tag.
+2. **New databases start there.** An existing one stays as it is, so older
+   builds can still open it, until it is opened with
+   `OpenOptions::log_checksums = Some(true)`. That rewrites its logs once.
+   `meta/checksums.pending` marks the rewrite, so a crash in the middle
+   resumes it. Format 10 includes 9: new blocks are compressed.
+3. **Damage above the checkpoint is replayed.** The session logs still hold
+   those claims. Damage below it refuses the open, as before.
+4. **Repair is explicit.** `Database::repair_shard_logs` copies a damaged log
+   aside, keeps every record that passes, and names the byte ranges it lost.
+
+A branch's log already had checksums, but its last frame is dropped without a
+word when it is damaged, because it looks like a commit that never returned.
+
+### D-050-77 — Finished session logs are deleted outside the commit gate
+
+A checkpoint read and deleted the log of every session closed since the last
+one while it held the commit gate. With a session per commit that stopped all
+writers for 0.3 to 1.0 s. A checkpoint now only moves the ids of closed
+sessions to a queue; each commit deletes at most two of those logs, and an
+explicit `checkpoint` deletes them all. A crash leaves the rest to recovery,
+which finds their claims on the shards. A log that cannot be read is kept.
+
+### D-050-78 — The server checks grants on reads
+
+Grants were checked on writes only, so on a shared database any connection
+could read any scope.
+
+1. A connection reads the scopes it has a grant for, at any level. Other
+   claims are left out of `Fetch`, `Incident`, `ChartCell`, `ChartBox` and
+   `Subscribe`, and are `Silent` to `Presence`: an answer does not say that
+   there is something to hide. `IterateKind` and `Fork` name scopes, so they
+   answer `Unauthorized`.
+2. A write must also be allowed on the scope of the claim it replaces. A
+   claim in one's own scope could replace anyone's by using its id.
+3. A merge needs write access to everything the branch wrote.
+
+A server bound with no grants and no tokens now answers reads with nothing.
+
+### D-050-79 — One frame, one write
+
+The length and the payload of a frame went out in two writes. The second
+waited for the peer to acknowledge the first, which it delays by about 40 ms.
+Frames are now one write, and sockets set `TCP_NODELAY`.

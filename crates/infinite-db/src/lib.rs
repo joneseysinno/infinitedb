@@ -85,6 +85,7 @@ pub mod session;
 pub mod session_wal;
 pub mod session_wal_store;
 pub mod shard;
+pub mod shard_log;
 pub mod shard_view;
 pub mod signature;
 pub mod snapshot;

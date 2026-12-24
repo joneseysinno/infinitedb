@@ -77,6 +77,15 @@ impl Session {
             .map(|grant| grant.level)
     }
 
+    /// Any grant for a scope lets the connection read it.
+    pub fn can_read(&self, space: SpaceId) -> bool {
+        self.access(space).is_some()
+    }
+
+    pub fn readable_scopes(&self) -> impl Iterator<Item = SpaceId> + '_ {
+        self.grants.iter().map(|grant| grant.space)
+    }
+
     pub fn can_write(&self, space: SpaceId) -> bool {
         matches!(
             self.access(space),

@@ -478,6 +478,15 @@ pub fn decode_response(bytes: &[u8]) -> io::Result<Response> {
     Ok(response)
 }
 
+/// Length and payload in one buffer. Sent in two writes, the second waits
+/// for the peer to acknowledge the first, about 40 ms (D-050-79).
+pub(super) fn framed(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
 pub fn write_payload<W: Write>(sink: &mut W, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_FRAME {
         return Err(io::Error::new(
@@ -485,8 +494,7 @@ pub fn write_payload<W: Write>(sink: &mut W, payload: &[u8]) -> io::Result<()> {
             "frame exceeds 64 MiB",
         ));
     }
-    sink.write_all(&(payload.len() as u64).to_le_bytes())?;
-    sink.write_all(payload)?;
+    sink.write_all(&framed(payload))?;
     sink.flush()
 }
 

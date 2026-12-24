@@ -3,7 +3,6 @@
 //! The 0.4 file was bincode. Format V6 has no 0.4 databases to open (D-ID5),
 //! so this is a fixed little-endian layout.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -40,12 +39,12 @@ pub fn load_counters(root: &Path) -> io::Result<PersistedCounters> {
     if !path.exists() {
         return Ok(PersistedCounters::fresh());
     }
-    let bytes = fs::read(&path)?;
+    let bytes = crate::format::read_state(root, &path)?;
     decode_counters(&bytes)
 }
 
 pub fn save_counters(root: &Path, counters: &PersistedCounters) -> io::Result<()> {
-    crate::fsio::write_atomic(&counters_path(root), &encode_counters(counters))
+    crate::format::write_state(root, &counters_path(root), &encode_counters(counters))
 }
 
 pub fn encode_counters(counters: &PersistedCounters) -> Vec<u8> {

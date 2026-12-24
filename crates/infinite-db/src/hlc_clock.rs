@@ -3,6 +3,8 @@
 //! Transplanted from 0.4.1 `engine/hlc_clock.rs`. One clock per asserting
 //! session, so stamping never shares state with another session.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hlc::{HlcStamp, LEGACY_PHYSICAL_CEILING, SessionId};
@@ -46,7 +48,37 @@ impl std::fmt::Display for ClockSkewError {
 
 impl std::error::Error for ClockSkewError {}
 
-/// Contention-free clock state for one asserting session.
+/// The time of the newest claim a database holds, whoever wrote it.
+///
+/// Every clock of the database stamps above it (D-050-75). "Latest" is the
+/// newest stamp, so an edit stamped below a claim that is already visible
+/// would commit and never be seen. That is what followed a computer clock
+/// that ran ahead for a while.
+#[derive(Debug, Clone, Default)]
+pub struct StampFloor(Arc<AtomicU64>);
+
+impl StampFloor {
+    /// 48 bits of milliseconds, then the logical counter.
+    fn pack(physical_ms: u64, logical: u16) -> u64 {
+        (physical_ms << 16) | u64::from(logical)
+    }
+
+    pub fn raise(&self, seen: HlcStamp) {
+        let seen = Self::pack(seen.physical_ms, seen.logical);
+        // Mostly already below: a load is cheaper than a shared write.
+        if self.0.load(Ordering::SeqCst) < seen {
+            self.0.fetch_max(seen, Ordering::SeqCst);
+        }
+    }
+
+    fn get(&self) -> (u64, u16) {
+        let packed = self.0.load(Ordering::SeqCst);
+        (packed >> 16, packed as u16)
+    }
+}
+
+/// Clock state for one asserting session. It shares nothing with another
+/// session but the [`StampFloor`], which stamping only reads.
 #[derive(Debug, Clone)]
 pub struct HlcClock {
     session: SessionId,
@@ -54,6 +86,7 @@ pub struct HlcClock {
     last_logical: u16,
     sequence: u32,
     max_drift_ms: u64,
+    floor: StampFloor,
 }
 
 impl HlcClock {
@@ -64,6 +97,15 @@ impl HlcClock {
             last_logical: 0,
             sequence: 0,
             max_drift_ms: DEFAULT_MAX_DRIFT_MS,
+            floor: StampFloor::default(),
+        }
+    }
+
+    /// A clock that stamps above everything `floor` has seen.
+    pub fn above(session: SessionId, floor: StampFloor) -> Self {
+        Self {
+            floor,
+            ..Self::new(session)
         }
     }
 
@@ -89,10 +131,18 @@ impl HlcClock {
 
     /// Issue the next strictly increasing stamp for this session.
     pub fn stamp(&mut self) -> Result<HlcStamp, ClockSkewError> {
-        let physical = wall_clock_ms()?;
-        self.validate_wall(physical)?;
+        self.stamp_at(wall_clock_ms()?)
+    }
+
+    fn stamp_at(&mut self, wall_ms: u64) -> Result<HlcStamp, ClockSkewError> {
+        let (floor_ms, floor_logical) = self.floor.get();
+        self.validate_wall(wall_ms, floor_ms)?;
         let sequence = self.next_sequence()?;
-        self.advance_hlc(physical);
+        if (floor_ms, floor_logical) > (self.last_physical_ms, self.last_logical) {
+            self.last_physical_ms = floor_ms;
+            self.last_logical = floor_logical;
+        }
+        self.advance_hlc(wall_ms);
         self.sequence = sequence;
         Ok(HlcStamp {
             physical_ms: self.last_physical_ms,
@@ -135,11 +185,13 @@ impl HlcClock {
             })
     }
 
-    fn validate_wall(&self, wall_ms: u64) -> Result<(), ClockSkewError> {
+    /// Time the database already holds is no reason to refuse: only a clock
+    /// that is ahead of both that and the wall is suspect.
+    fn validate_wall(&self, wall_ms: u64, floor_ms: u64) -> Result<(), ClockSkewError> {
         if wall_ms < LEGACY_PHYSICAL_CEILING {
             return Err(ClockSkewError::PreEpochWall { wall_ms });
         }
-        if self.last_physical_ms > wall_ms.saturating_add(self.max_drift_ms) {
+        if self.last_physical_ms > wall_ms.max(floor_ms).saturating_add(self.max_drift_ms) {
             return Err(ClockSkewError::PoisonedPhysical {
                 wall_ms,
                 last_physical_ms: self.last_physical_ms,
@@ -171,16 +223,7 @@ mod tests {
         }
 
         fn stamp_with_wall(&mut self, wall_ms: u64) -> Result<HlcStamp, ClockSkewError> {
-            self.validate_wall(wall_ms)?;
-            let sequence = self.next_sequence()?;
-            self.advance_hlc(wall_ms);
-            self.sequence = sequence;
-            Ok(HlcStamp {
-                physical_ms: self.last_physical_ms,
-                logical: self.last_logical,
-                session: self.session.0,
-                sequence: self.sequence,
-            })
+            self.stamp_at(wall_ms)
         }
     }
 
@@ -260,6 +303,29 @@ mod tests {
         clock.last_physical_ms = wall_clock_ms().unwrap() + 10_000_000;
         let err = clock.stamp().unwrap_err();
         assert!(matches!(err, ClockSkewError::PoisonedPhysical { .. }));
+    }
+
+    #[test]
+    fn a_clock_stamps_above_what_the_database_holds() {
+        let floor = StampFloor::default();
+        let ahead = HlcStamp {
+            physical_ms: TEST_WALL + 86_400_000,
+            logical: 7,
+            session: 9,
+            sequence: 1,
+        };
+        // Opened before the claim from a clock a day ahead was seen.
+        let mut clock = HlcClock::above(SessionId(1), floor.clone());
+        let before = clock.stamp_with_wall(TEST_WALL).unwrap();
+        floor.raise(ahead);
+        let after = clock.stamp_with_wall(TEST_WALL + 1).unwrap();
+        assert!(before < ahead && ahead < after);
+        // Its own stamps are a day ahead now, and that is no drift.
+        floor.raise(after);
+        assert!(clock.stamp_with_wall(TEST_WALL + 2).unwrap() > after);
+        // The wall takes over once it has caught up.
+        let wall = ahead.physical_ms + 5;
+        assert_eq!(clock.stamp_with_wall(wall).unwrap().physical_ms, wall);
     }
 
     #[test]

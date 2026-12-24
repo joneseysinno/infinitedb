@@ -49,6 +49,10 @@ name = "server_executor"
 required-features = ["server"]
 
 [[test]]
+name = "server_grants"
+required-features = ["server"]
+
+[[test]]
 name = "server_wire"
 required-features = ["server"]
 

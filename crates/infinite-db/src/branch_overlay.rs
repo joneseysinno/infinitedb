@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -247,10 +247,14 @@ impl BranchSession<'_> {
 }
 
 impl BranchStore {
+    fn database(&self) -> &Path {
+        self.root.parent().expect("branches/ is in the database")
+    }
+
     pub fn open(root: &Path) -> io::Result<Self> {
         let dir = root.join("branches");
         crate::fsio::create_dir_all(&dir)?;
-        let registry = read_registry(&dir.join("registry.bin"))?;
+        let registry = read_registry(root)?;
         let mut overlays = BTreeMap::new();
         for branch in registry.iter() {
             if branch.id != BranchId::MAIN {
@@ -281,7 +285,7 @@ impl BranchStore {
                 forked_at,
             })
             .map_err(|err| io::Error::other(err.to_string()))?;
-        write_registry(&self.root.join("registry.bin"), &registry)?;
+        write_registry(self.database(), &registry)?;
         state.registry = registry;
         state.overlays.insert(id, Stored::default());
         Ok(id)
@@ -294,7 +298,7 @@ impl BranchStore {
         registry
             .remove(branch)
             .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err))?;
-        write_registry(&self.root.join("registry.bin"), &registry)?;
+        write_registry(self.database(), &registry)?;
         state.registry = registry;
         state.overlays.remove(&branch);
         crate::fsio::remove_file(&overlay_path(&self.root, branch))?;
@@ -431,7 +435,12 @@ fn overlay_path(root: &Path, id: BranchId) -> PathBuf {
     root.join(format!("{}.ovl", id.0))
 }
 
-fn read_registry(path: &Path) -> io::Result<BranchRegistry> {
+fn registry_path(database: &Path) -> PathBuf {
+    database.join("branches").join("registry.bin")
+}
+
+fn read_registry(database: &Path) -> io::Result<BranchRegistry> {
+    let path = registry_path(database);
     if !path.exists() {
         let mut registry = BranchRegistry::new();
         registry
@@ -443,12 +452,10 @@ fn read_registry(path: &Path) -> io::Result<BranchRegistry> {
                 forked_at: RevisionId::ZERO,
             })
             .expect("empty registry accepts main");
-        write_registry(path, &registry)?;
+        write_registry(database, &registry)?;
         return Ok(registry);
     }
-    let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let bytes = crate::format::read_state(database, &path)?;
     if bytes.len() < 12 || &bytes[..8] != REGISTRY_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -488,7 +495,7 @@ fn read_registry(path: &Path) -> io::Result<BranchRegistry> {
     Ok(registry)
 }
 
-fn write_registry(path: &Path, registry: &BranchRegistry) -> io::Result<()> {
+fn write_registry(database: &Path, registry: &BranchRegistry) -> io::Result<()> {
     let mut bytes = REGISTRY_MAGIC.to_vec();
     let branches: Vec<_> = registry.iter().collect();
     bytes.extend_from_slice(&(branches.len() as u32).to_le_bytes());
@@ -507,7 +514,7 @@ fn write_registry(path: &Path, registry: &BranchRegistry) -> io::Result<()> {
         bytes.extend_from_slice(&branch.forked_at.stamp().pack().to_le_bytes());
     }
     bytes.extend_from_slice(&registry.next_id().0.to_le_bytes());
-    crate::fsio::write_atomic(path, &bytes)
+    crate::format::write_state(database, &registry_path(database), &bytes)
 }
 
 fn read_overlay(path: &Path) -> io::Result<Stored> {
@@ -687,7 +694,7 @@ impl Database {
         // It never commits to main, so it need not stay open there.
         let session: SessionId = self.watermarks.mint_session_id()?;
         self.watermarks.fold(session);
-        let mut clock = HlcClock::new(session);
+        let mut clock = HlcClock::above(session, self.watermarks.stamp_floor().clone());
         clock.receive(info.forked_at.stamp());
         if let Some(highest) = self.branches.overlay(branch).and_then(|o| o.highest) {
             clock.receive(highest);

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::claim::Claim;
 use crate::engine_error::EngineError;
 use crate::hlc::{GLOBAL_SESSION, SessionId};
-use crate::hlc_clock::{ClockSkewError, HlcClock};
+use crate::hlc_clock::{ClockSkewError, HlcClock, StampFloor};
 use crate::ids::RevisionId;
 use crate::intent::{IntentCheckpoint, IntentOperationKind};
 use crate::lock_audit::{unwrap_lock, unwrap_read, unwrap_write};
@@ -320,6 +320,8 @@ pub struct SessionWatermarks {
     /// Commits made stable so far. A capture that sees it move starts over
     /// (D-050-64).
     retired_commits: AtomicU64,
+    /// Every session's clock stamps above this (D-050-75).
+    stamp_floor: StampFloor,
 }
 
 /// Session ids handed out without a `counters.bin` write (feedback F-1 and
@@ -358,6 +360,10 @@ struct Registry {
 const MAX_FOLDED_FAILURES: usize = 64;
 
 impl SessionWatermarks {
+    pub fn stamp_floor(&self) -> &StampFloor {
+        &self.stamp_floor
+    }
+
     pub fn open(root: &Path) -> std::io::Result<Arc<Self>> {
         let mut counters = persisted_counters::load_counters(root)?;
         if counters.next_session == 0 {
@@ -383,6 +389,7 @@ impl SessionWatermarks {
             counters: Mutex::new(counters),
             counters_root: root.to_path_buf(),
             retired_commits: AtomicU64::new(0),
+            stamp_floor: StampFloor::default(),
         }))
     }
 
@@ -759,6 +766,7 @@ impl SessionInner {
         if self.has_pending() {
             self.drop_writer();
             self.store.mark_idle(self.id);
+            self.store.note_closed(self.id);
             // Pending revisions stay outstanding, so this only queues the
             // fold; it happens if they are ever retired.
             self.watermarks.fold(self.id);
@@ -776,6 +784,7 @@ impl SessionInner {
             // admitted in this process, and reopen folds it again.
             self.drop_writer();
             self.store.mark_idle(self.id);
+            self.store.note_closed(self.id);
             self.watermarks.fold(self.id);
             return Ok(());
         }
@@ -818,7 +827,10 @@ impl WriteSession {
             id,
             watermark,
             watermarks: Arc::clone(watermarks),
-            clock: Some(Mutex::new(HlcClock::new(id))),
+            clock: Some(Mutex::new(HlcClock::above(
+                id,
+                watermarks.stamp_floor().clone(),
+            ))),
             writer: Arc::new(Mutex::new(Some(writer))),
             retirement: store.retirement_handle(id),
             pending: Mutex::new(PendingIntentState::default()),

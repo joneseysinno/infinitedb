@@ -52,9 +52,7 @@ async fn write_async<W: AsyncWrite + Unpin>(sink: &mut W, payload: &[u8]) -> io:
             "frame exceeds 64 MiB",
         ));
     }
-    sink.write_all(&(payload.len() as u64).to_le_bytes())
-        .await?;
-    sink.write_all(payload).await?;
+    sink.write_all(&codec::framed(payload)).await?;
     sink.flush().await
 }
 

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use infinite_db::format::{FORMAT_VERSION_V6, FORMAT_VERSION_V9, read_format};
+use infinite_db::format::{FORMAT_VERSION_V6, FORMAT_VERSION_V9, FORMAT_VERSION_V10, read_format};
 use infinite_db::{Claim, Database, Kind, NodeId, OpenOptions, RevisionId, SpaceId};
 
 fn member(id: u128, round: u8) -> Claim {
@@ -81,7 +81,7 @@ fn load(root: &Path, compression: Option<bool>, n: u128) {
 fn a_new_database_compresses_and_reads_back_after_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     load(dir.path(), None, 3_000);
-    assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V9));
+    assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V10));
     let files = block_files(dir.path());
     assert!(!files.is_empty());
     for file in &files {
@@ -168,7 +168,7 @@ fn a_compressed_database_splits() {
     let dir = tempfile::tempdir().unwrap();
     load(dir.path(), None, 2_000);
     Database::split_shard(dir.path(), OpenOptions::default(), 3).unwrap();
-    assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V9));
+    assert_eq!(read_format(dir.path()).unwrap(), Some(FORMAT_VERSION_V10));
     for file in block_files(dir.path()) {
         assert_eq!(magic(&file), b"IDB_BLK7");
     }
