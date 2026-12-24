@@ -17,7 +17,7 @@
 /// claim codec v3, signatures, replication batches and compressed blocks. 0.6.1
 /// adds cheap cuts, feed cursors and scope commits, F-14 through F-16. 0.7.0
 /// adds branches that read like cuts, commit notes, filtered feeds and shared
-/// runtimes, F-17 through F-23.
+/// runtimes, F-17 through F-23, and encryption and saved catalogues.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;

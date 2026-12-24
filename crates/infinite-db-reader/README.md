@@ -69,4 +69,4 @@ Decisions are in [`docs/READERS_SEMANTICS.md`](docs/READERS_SEMANTICS.md), inclu
 
 ## Requirements
 
-MSRV is 1.85. This release depends on `infinite-db` 0.7.0 and, with `chart`, `infinite-db-vkey` 0.6.0. The license is MIT.
+MSRV is 1.85. This release depends on `infinite-db` 0.7.0 and, with `chart`, `infinite-db-vkey` 0.6.1. The license is MIT.
