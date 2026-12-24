@@ -16,10 +16,28 @@ is as measured before. The same commands afterwards, single runs:
 | Edit after a day-fast clock | hidden | seen |
 | One lookup over TCP | 44 ms | 0.09 ms |
 | Longest pause, 70,000 one-session commits | 411 ms | 34 ms |
-| Noisy neighbour, a database each: p99 save | 160 ms | 82 ms |
 
-Still open: a noisy company on one shared database (p99 near 1 s), and silent
-connections that use up a server's slots.
+**Second update: the noisy company** (D-050-80, D-050-81). 1,000 companies,
+one of them writing flat out; the slowest 1 in 100 requests of the others, in
+ms. `stress block` first staggers the companies now, see below.
+
+| | Before | After |
+| --- | --- | --- |
+| Shared database, lookups | 1,280 | 2.4 to 2.7 |
+| Shared database, saves | 1,353 | 26 to 50 |
+| A database each, lookups | 2.3 | 2.2 |
+| A database each, saves | 18 | 9 |
+
+Before is one run, after two on the shared database and one on the other. With
+200 companies the shared database stalled as long (1,206), so its size and
+memory were not the cause: blocks were written inside the commits.
+
+With a database each, finding 7 below was wrong to blame the noisy company. The
+same slow saves came with no noise at all: 100 fresh databases saving at the
+same rate all reached their first checkpoint in the same instant. The bench now
+starts them at different points.
+
+Still open: silent connections that use up a server's slots.
 
 ## Wrong or lost data
 

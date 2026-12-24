@@ -98,8 +98,13 @@ pub(crate) fn shard_path(root: &Path, index: usize) -> PathBuf {
 
 /// An open tail log, positioned at its end.
 pub struct ShardLog {
+    path: PathBuf,
     file: File,
     format: LogFormat,
+    /// Something was written since the last fsync.
+    dirty: bool,
+    /// The file was renamed into place and its directory not yet synced.
+    dir_behind: bool,
 }
 
 impl ShardLog {
@@ -121,7 +126,14 @@ impl ShardLog {
             crate::fsio::sync_parent(path)?;
         }
         file.seek(SeekFrom::End(0))?;
-        Ok(Self { file, format })
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            format,
+            // Whoever wrote what is there may not have synced it.
+            dirty: true,
+            dir_behind: false,
+        })
     }
 
     /// Append `claims`. On a failed write the file is cut back to where it
@@ -130,6 +142,7 @@ impl ShardLog {
     /// make the shard unopenable (H3).
     pub(crate) fn append(&mut self, claims: &[Claim]) -> io::Result<()> {
         let start = self.file.seek(SeekFrom::End(0))?;
+        self.dirty = true;
         let written = self.write_records(claims);
         if written.is_err() {
             let _ = self.file.set_len(start);
@@ -151,18 +164,58 @@ impl ShardLog {
     }
 
     pub(crate) fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_all()
+        if self.dirty {
+            self.file.sync_all()?;
+            self.dirty = false;
+        }
+        if self.dir_behind {
+            crate::fsio::sync_parent(&self.path)?;
+            self.dir_behind = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn len(&mut self) -> io::Result<u64> {
         self.file.seek(SeekFrom::End(0))
     }
 
-    /// Drop every record.
-    pub(crate) fn clear(&mut self) -> io::Result<()> {
-        self.file.set_len(MAGIC_LEN)?;
-        self.file.seek(SeekFrom::Start(MAGIC_LEN))?;
-        self.file.sync_all()
+    /// Drop every record but `claims`. On an error before the swap the log
+    /// still holds all it held.
+    pub(crate) fn replace(&mut self, claims: &[Claim]) -> io::Result<()> {
+        if claims.is_empty() {
+            // Needs no free space.
+            self.dirty = true;
+            self.file.set_len(MAGIC_LEN)?;
+            self.file.seek(SeekFrom::Start(MAGIC_LEN))?;
+            return self.sync();
+        }
+        let tmp = self.path.with_extension("log.tmp");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp)?;
+        let mut next = Self {
+            path: self.path.clone(),
+            file,
+            format: self.format,
+            dirty: false,
+            dir_behind: true,
+        };
+        let swapped = (|| {
+            next.file.write_all(self.format.magic())?;
+            next.write_records(claims)?;
+            next.file.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if let Err(err) = swapped {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        // The handle follows the rename, so nothing is reopened here.
+        *self = next;
+        self.sync()
     }
 }
 

@@ -52,12 +52,17 @@ fn missing(found: &[u64], acked: u64) -> Option<u64> {
 }
 
 fn options(seed: u64) -> OpenOptions {
-    OpenOptions {
+    let mut options = OpenOptions {
         checkpoint_commits: 1 + seed % 20,
         checkpoint_overhead: None,
         memory_budget: seed.is_multiple_of(2).then_some(2 << 20),
         ..Default::default()
+    };
+    if !seed.is_multiple_of(3) {
+        // A block every few commits, so kills land while one is written.
+        options.io.hot_segment_seal_threshold = 5 + seed as usize % 40;
     }
+    options
 }
 
 /// The child: commit groups from `next` on until killed, naming each one

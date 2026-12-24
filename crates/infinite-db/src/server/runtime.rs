@@ -155,7 +155,11 @@ impl Connection {
             },
         };
         let opened_at = self.db.inner().capture_version_vector().fetch_ceiling();
-        let session = Arc::new(Session::open_at_revision(self.branch, 0, opened_at, grants));
+        let mut session = Session::open_at_revision(self.branch, 0, opened_at, grants);
+        if self.auth.is_some() {
+            session = session.shared_by_grants();
+        }
+        let session = Arc::new(session);
         loop {
             let request = self.read(&mut stream).await?;
             let response = match request {

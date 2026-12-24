@@ -18,7 +18,8 @@ const LOG_THREADS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuntimeOptions {
-    /// Threads for shard I/O. Zero means one per available CPU.
+    /// Threads for shard I/O. Zero means one per available CPU. Half as many
+    /// again, at least one, write sealed blocks.
     pub io_threads: usize,
     /// Threads for index derivation. Zero means one per available CPU.
     pub index_threads: usize,

@@ -434,6 +434,9 @@ pub struct ShardView {
     /// Per-segment `NodeId → offsets`. Point fetch does not scan the tail.
     /// Each map is shared so a publish does not clone the whole tail index.
     tail_ids: Arc<[TailIdMap]>,
+    /// Leading segments a seal is writing to a block now. No later claim is
+    /// merged into them, so they can leave the view as they are (D-050-80).
+    frozen: usize,
     /// Latest-live `(scope, TagId, value) → ids`, for the tags `filters` names.
     pub tags: Arc<ImblMap<TagIndexKey, IdSet>>,
     /// The tags and scopes this view's maps hold rows for. A view keeps the
@@ -468,6 +471,7 @@ impl ShardView {
             blocks: Arc::from([]),
             segments: Arc::from([]),
             tail_ids: Arc::from([]),
+            frozen: 0,
             tags: Arc::new(ImblMap::new()),
             filters: Arc::new(IndexFilters::all()),
             live_by_scope: Arc::new(ImblMap::new()),
@@ -724,6 +728,7 @@ impl ShardViewHandle {
             blocks: Arc::clone(&cur.blocks),
             segments: Arc::clone(&cur.segments),
             tail_ids: Arc::clone(&cur.tail_ids),
+            frozen: cur.frozen,
             tags: Arc::new(maps.tags),
             filters: maps.filter,
             live_by_scope: Arc::new(maps.live_by_scope),
@@ -768,6 +773,7 @@ impl ShardViewHandle {
                 .map(|segment| Arc::new(index_segment(segment)))
                 .collect(),
             segments: Arc::from(segments),
+            frozen: 0,
             tags: Arc::new(derived.tags),
             filters: filter,
             live_by_scope: Arc::new(derived.live_by_scope),
@@ -780,33 +786,56 @@ impl ShardViewHandle {
         self.view.store(Arc::new(view));
     }
 
-    /// The whole tail became `sealed`, the newest of `blocks`. Every map
-    /// but the revision rows is unchanged; those rows now name the block.
-    /// The cost is the sealed claims, not the shard (D-050-51).
-    pub fn publish_sealed(&self, blocks: &[SealedBlock], sealed: &SealedBlock) {
-        let prev = self.view.load_full();
-        let mut revisions = (*prev.revisions).clone();
-        let local = sealed.id().local;
-        for claim in sealed.decoded().claims() {
-            let found = revisions
-                .get_mut(&claim.id())
-                .is_some_and(|history| history.relocate(claim.revision(), local));
-            debug_assert!(found, "a sealed claim was in the tail's revisions");
-        }
-        let next = ShardView {
-            blocks: Arc::from(blocks.to_vec()),
-            segments: Arc::from([]),
-            tail_ids: Arc::from([]),
-            tags: Arc::clone(&prev.tags),
-            filters: Arc::clone(&prev.filters),
-            live_by_scope: Arc::clone(&prev.live_by_scope),
-            ids_by_scope: Arc::clone(&prev.ids_by_scope),
-            revisions: Arc::new(revisions),
-            touched: Arc::clone(&prev.touched),
-            key_runs: Arc::clone(&prev.key_runs),
-            memory_entries: prev.memory_entries,
-        };
+    /// Keep the tail as it is now apart from later claims: a seal is about
+    /// to write it to a block. Returns the view to seal.
+    pub(crate) fn freeze_tail(&self) -> Arc<ShardView> {
+        let mut next = (*self.view.load_full()).clone();
+        next.frozen = next.segments.len();
+        let next = Arc::new(next);
+        self.view.store(Arc::clone(&next));
+        next
+    }
+
+    /// The seal failed: the frozen claims are ordinary tail again. Returns
+    /// them.
+    pub(crate) fn thaw_tail(&self) -> Vec<Claim> {
+        let mut next = (*self.view.load_full()).clone();
+        let frozen = next.segments[..next.frozen]
+            .iter()
+            .flat_map(|segment| segment.iter().cloned())
+            .collect();
+        next.frozen = 0;
         self.view.store(Arc::new(next));
+        frozen
+    }
+
+    /// The frozen tail became the newest of `blocks`. `revisions` are the
+    /// rows of the frozen view, relocated to that block; `since` is what
+    /// was published after the freeze. Every other map is unchanged, so the
+    /// cost is `since`, not the block and not the shard. Returns the view it
+    /// replaced, for the caller to free off the shard thread.
+    #[must_use]
+    pub(crate) fn publish_sealed(
+        &self,
+        blocks: &[SealedBlock],
+        mut revisions: ImblMap<NodeId, RevisionList>,
+        since: &[Claim],
+    ) -> Arc<ShardView> {
+        let prev = self.view.load_full();
+        for claim in since {
+            revisions
+                .entry(claim.id())
+                .or_default()
+                .insert(RevisionMeta::from_claim(claim, IN_TAIL));
+        }
+        let mut next = (*prev).clone();
+        next.blocks = Arc::from(blocks.to_vec());
+        next.segments = Arc::from(&prev.segments[prev.frozen..]);
+        next.tail_ids = Arc::from(&prev.tail_ids[prev.frozen..]);
+        next.frozen = 0;
+        next.revisions = Arc::new(revisions);
+        self.view.store(Arc::new(next));
+        prev
     }
 
     /// Publish one new tail segment. Blocks are shared.
@@ -826,7 +855,7 @@ impl ShardViewHandle {
         // Log-structured: merge while the newest run is at least as large as
         // the one before it. Point lookup then probes O(log n) maps, not one
         // map per write group.
-        while segments.len() >= 2 {
+        while segments.len() >= prev.frozen + 2 {
             let last = segments.len() - 1;
             if segments[last].len() < segments[last - 1].len()
                 || segments[last].len() + segments[last - 1].len() > MAX_SEGMENT_CLAIMS
@@ -848,6 +877,7 @@ impl ShardViewHandle {
             blocks: Arc::clone(&prev.blocks),
             segments: Arc::from(segments),
             tail_ids: Arc::from(tail_ids),
+            frozen: prev.frozen,
             tags: Arc::clone(&prev.tags),
             filters: Arc::clone(&prev.filters),
             live_by_scope: Arc::clone(&prev.live_by_scope),
@@ -869,6 +899,22 @@ impl ShardViewHandle {
         refresh_ids(&mut next, &claims, filter, self.filters.spill());
         self.view.store(Arc::new(next));
     }
+}
+
+/// The revision rows of `frozen` once its tail is the block `local`.
+pub(crate) fn relocated(
+    frozen: &ShardView,
+    claims: &[Claim],
+    local: u64,
+) -> ImblMap<NodeId, RevisionList> {
+    let mut revisions = (*frozen.revisions).clone();
+    for claim in claims {
+        let found = revisions
+            .get_mut(&claim.id())
+            .is_some_and(|history| history.relocate(claim.revision(), local));
+        debug_assert!(found, "a sealed claim was in the tail's revisions");
+    }
+    revisions
 }
 
 impl Default for ShardViewHandle {
@@ -1476,19 +1522,20 @@ mod tests {
             all.push(item);
         }
         let block = crate::block::SealedBlock::seal(0, 9, all.clone());
-        handle.publish_sealed(std::slice::from_ref(&block), &block);
+        let frozen = handle.freeze_tail();
+        // Commits go on while the block is written, on old ids and new.
+        let since: Vec<Claim> = (0..9).map(|n| claim(n + 8, n as u64 + 100)).collect();
+        for item in &since {
+            handle.append_segment(vec![item.clone()]);
+        }
+        let rows = relocated(&frozen, block.decoded().claims(), 9);
+        drop(handle.publish_sealed(std::slice::from_ref(&block), rows, &since));
         let sealed = handle.load();
-        assert_eq!(sealed.tail_len(), 0);
-        assert!(
-            sealed
-                .revisions
-                .values()
-                .all(|history| history.iter().all(|meta| meta.block == 9))
-        );
+        assert_eq!(sealed.tail_len(), since.len());
         let full = ShardViewHandle::new();
-        full.publish_full(std::slice::from_ref(&block), &[]);
+        full.publish_full(std::slice::from_ref(&block), &since);
         let full = full.load();
-        for id in 0..13u128 {
+        for id in 0..17u128 {
             let id = NodeId::from_raw(id);
             let left: Vec<_> = sealed.revisions[&id].iter().cloned().collect();
             let right: Vec<_> = full.revisions[&id].iter().cloned().collect();

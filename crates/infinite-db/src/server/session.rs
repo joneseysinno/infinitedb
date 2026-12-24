@@ -2,7 +2,7 @@
 //! opened on the first assert and dropped on commit.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::branch::BranchId;
 use crate::hlc::SessionId as WriteSessionId;
@@ -40,6 +40,17 @@ pub struct SpaceGrant {
     pub level: AccessLevel,
 }
 
+/// Who a request is for when requests take turns (D-050-81).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Tenant {
+    /// Everyone whose token opens the same spaces: one company, however many
+    /// tokens and connections it has.
+    Spaces(Arc<[SpaceId]>),
+    /// Without tokens every connection has the same grants, so each is its
+    /// own.
+    Connection(ConnectionId),
+}
+
 /// One TCP connection: grants, the branch it opened on, and the cut tokens it
 /// has been handed. Tokens are not valid on any other connection.
 pub struct Session {
@@ -48,6 +59,7 @@ pub struct Session {
     pub pinned_snapshot: u64,
     pub opened_at: RevisionId,
     grants: Vec<SpaceGrant>,
+    tenant: Tenant,
     cuts: Mutex<BTreeMap<u128, SealedCut>>,
     writer: Mutex<Option<WriteSession>>,
 }
@@ -59,8 +71,10 @@ impl Session {
         opened_at: RevisionId,
         grants: Vec<SpaceGrant>,
     ) -> Self {
+        let id = ConnectionId::new_random();
         Self {
-            id: ConnectionId::new_random(),
+            id,
+            tenant: Tenant::Connection(id),
             branch,
             pinned_snapshot,
             opened_at,
@@ -68,6 +82,19 @@ impl Session {
             cuts: Mutex::new(BTreeMap::new()),
             writer: Mutex::new(None),
         }
+    }
+
+    /// Take turns with every connection granted the same spaces.
+    pub(crate) fn shared_by_grants(mut self) -> Self {
+        let mut spaces: Vec<SpaceId> = self.readable_scopes().collect();
+        spaces.sort_unstable();
+        spaces.dedup();
+        self.tenant = Tenant::Spaces(spaces.into());
+        self
+    }
+
+    pub(crate) fn tenant(&self) -> &Tenant {
+        &self.tenant
     }
 
     pub fn access(&self, space: SpaceId) -> Option<AccessLevel> {

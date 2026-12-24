@@ -73,6 +73,8 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "write_queue.rs",
     "write.rs",
     "server/session.rs",
+    // Whose request runs next (D-050-81). Taken per request, not inside one.
+    "server/executor.rs",
     "index/mod.rs",
     // One ingest call's own byte budget and batch queue (D-050-55); no
     // other session or ingest ever takes them.
@@ -88,6 +90,9 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     // state (D-050-70). A commit takes the ready queue's lock to wake a
     // worker, as sending on the channel takes the channel's.
     "task_pool.rs",
+    // The threads that write sealed blocks take their next job under it. A
+    // shard's I/O thread hands one over when its tail is full (D-050-80).
+    "seal_pool.rs",
     // Holds the signal that the log's worker has stopped, for drop.
     "commit_log.rs",
 ];

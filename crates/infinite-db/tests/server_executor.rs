@@ -1,6 +1,7 @@
 //! Request executor: off-runtime dispatch. The handler blocks; the tokio
 //! worker must still be able to submit.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -233,4 +234,107 @@ fn tcp_ping_roundtrip() {
         .block_on(client_roundtrip(addr, Request::Ping))
         .unwrap();
     assert!(matches!(response, Response::Pong));
+}
+
+/// A handler that waits on `Commit` until released and notes what it ran.
+type Log = Arc<std::sync::Mutex<Vec<u128>>>;
+
+fn gated(
+    threads: usize,
+) -> (
+    Arc<RequestExecutor>,
+    mpsc::Receiver<()>,
+    Arc<AtomicBool>,
+    Log,
+) {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(InfiniteDb::open(dir.path()).unwrap());
+    let (began_tx, began) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let log = Log::default();
+    let (gate, seen) = (Arc::clone(&release), Arc::clone(&log));
+    let handler = move |_: &InfiniteDb, _: &Session, request: Request| {
+        match request {
+            Request::Commit => {
+                began_tx.send(()).unwrap();
+                while !gate.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Request::Fetch { id } => seen.lock().unwrap().push(id.raw()),
+            _ => {}
+        }
+        Response::Pong
+    };
+    let executor = Arc::new(RequestExecutor::start_with_handler(
+        db, handler, threads, 64,
+    ));
+    (executor, began, release, log)
+}
+
+/// Queue `request` now, and answer it on the runtime's own time.
+fn queue(
+    runtime: &Runtime,
+    executor: &Arc<RequestExecutor>,
+    session: &Arc<Session>,
+    request: Request,
+) -> tokio::task::JoinHandle<Result<Response, SubmitError>> {
+    let (executor, session) = (Arc::clone(executor), Arc::clone(session));
+    let task = runtime.spawn(async move { executor.submit(request, session).await });
+    // Keep the order in which the test queued them.
+    thread::sleep(Duration::from_millis(5));
+    task
+}
+
+fn fetch(id: u128) -> Request {
+    Request::Fetch {
+        id: infinite_db::NodeId::from_raw(id),
+    }
+}
+
+#[test]
+fn a_busy_connection_delays_another_by_one_turn() {
+    let runtime = Runtime::new().unwrap();
+    let (executor, began, release, log) = gated(1);
+    let (busy, quiet) = (test_session(), test_session());
+    let mut tasks = vec![queue(&runtime, &executor, &busy, Request::Commit)];
+    began.recv_timeout(Duration::from_secs(5)).unwrap();
+    for n in 0..20 {
+        tasks.push(queue(&runtime, &executor, &busy, fetch(n)));
+    }
+    tasks.push(queue(&runtime, &executor, &quiet, fetch(99)));
+    release.store(true, Ordering::SeqCst);
+    for task in tasks {
+        runtime.block_on(task).unwrap().unwrap();
+    }
+    let ran = log.lock().unwrap().clone();
+    assert_eq!(ran.iter().position(|id| *id == 99), Some(1), "{ran:?}");
+    // The busy one's own requests keep their order.
+    assert!(ran.iter().filter(|id| **id != 99).is_sorted());
+}
+
+#[test]
+fn saves_leave_a_thread_for_lookups() {
+    let runtime = Runtime::new().unwrap();
+    let (executor, began, release, log) = gated(3);
+    let mut commits = Vec::new();
+    for _ in 0..5 {
+        commits.push(queue(&runtime, &executor, &test_session(), Request::Commit));
+    }
+    for _ in 0..2 {
+        began.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let lookup = queue(&runtime, &executor, &test_session(), fetch(1));
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), lookup).await })
+        .expect("a lookup runs while saves wait")
+        .unwrap()
+        .unwrap();
+    assert_eq!(*log.lock().unwrap(), vec![1]);
+    // The third commit has a thread to run on and still waits its turn.
+    assert!(began.try_recv().is_err());
+    release.store(true, Ordering::SeqCst);
+    for commit in commits {
+        runtime.block_on(commit).unwrap().unwrap();
+    }
 }

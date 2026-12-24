@@ -1753,9 +1753,8 @@ another container.
 A seal emptied the tail before it wrote the block. On a full disk the block
 was not written, the claims stayed in the log only, and the next seal that
 worked cleared that log: saved claims were gone for good. The tail now keeps
-its claims until the block is durable, and the log is cleared after that. If
-a seal cannot write back a batch another commit still holds, the shard writes
-it before the next checkpoint may count on the log, or that checkpoint fails.
+its claims until the block is durable, and the log is cleared after that.
+D-050-80 says how it keeps what the block does not hold.
 A commit does not retry a failed seal for one second; an explicit one always
 tries.
 
@@ -1828,3 +1827,45 @@ A server bound with no grants and no tokens now answers reads with nothing.
 The length and the payload of a frame went out in two writes. The second
 waited for the peer to acknowledge the first, which it delays by about 40 ms.
 Frames are now one write, and sockets set `TCP_NODELAY`.
+
+### D-050-80 — A full tail is sealed behind the commits
+
+A tail past its limits was written to its block on the shard's I/O thread,
+inside the commit that filled it. Ids spread evenly, so every shard fills at
+the same moment. Under one busy writer all I/O threads then wrote blocks for
+over a second, and every commit, and every read that needs all shards at once,
+waited.
+
+1. **Freeze, write, adopt.** The I/O thread sets the full tail aside and goes
+   on with a new one. A seal thread writes the block and builds the revision
+   rows that name it. The I/O thread then swaps them in, adds what was
+   committed meanwhile, and replaces the log with one that holds only that.
+   Its share of the work is the new claims, not the block. A runtime has half
+   as many seal threads as I/O threads, at least one.
+2. **A failed seal** puts the frozen claims back. The log never dropped them
+   (D-050-74). The next commit to that shard reports the failure in
+   `checkpoint_health`. The log is now replaced by a rename, so it no longer
+   has to be written back after it was cleared.
+3. **No checkpoint during a seal.** A checkpoint records log lengths and drops
+   the session logs. If a block were adopted after it, the log would be
+   shorter than recorded, and recovery would have nothing to rebuild it from.
+   So a shard finishes its seal before it answers a checkpoint. A checkpoint
+   that a commit count triggers waits for a commit after the seals are done,
+   and no new seal starts before it has run. An explicit one waits.
+4. **A bound.** When the new tail is four times past the limits, commits to
+   that shard wait for the block.
+5. **`Database::seal` is as before:** everything is in blocks when it returns.
+
+A checkpoint also syncs all tail logs at once, and skips those with nothing new.
+
+### D-050-81 — Requests take turns by tenant
+
+The server ran requests in the order they came, so one client with many
+connections took every thread. Requests now queue per tenant, and tenants take
+turns. A tenant is every connection whose token opens the same spaces; without
+tokens, each connection is one. `Commit`, `SealCut`, `Fork` and `Merge` wait
+for the disk or the indexes, so they leave one thread to other requests. With a
+single executor thread there is none to leave.
+
+This shares threads, not the disk or memory, and a tenant can still take every
+connection slot (`max_connections`).
