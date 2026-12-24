@@ -55,6 +55,19 @@ Encryption (D-050-90 to D-050-92).
   page read from disk took 6% longer and a one-claim commit 9%, without the
   time the disk takes. Files grew by less than 1%.
 
+Saved catalogues (D-050-88).
+
+- `OpenOptions::saved_catalogue` keeps the index rows of sealed blocks on disk
+  and reads them when a query needs them. An open then reads only what is still
+  in the logs: 4 million links open in under 0.1 s instead of 4.3 s, and hold
+  19 MB instead of 3.2 GB. Off by default.
+- It costs disk (about twice the bytes of the blocks) and time per lookup: a
+  link by id took 0.1 ms instead of 0.005, a node's links 0.3 ms instead of
+  0.003.
+- With it on, damage inside a block is found when the page is read, not at the
+  open; `quarantined_blocks` names the block after the next open.
+- `OpenOptions` has a field `saved_catalogue`. The same applies as to `runtime`.
+
 Opening large databases (D-050-87).
 
 - Opening is nearly six times faster on 4 CPUs: 4 million links take 3.9 s,

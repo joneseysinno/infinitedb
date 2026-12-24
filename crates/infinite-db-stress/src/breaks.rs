@@ -56,6 +56,7 @@ fn options(seed: u64) -> OpenOptions {
         checkpoint_commits: 1 + seed % 20,
         checkpoint_overhead: None,
         memory_budget: seed.is_multiple_of(2).then_some(2 << 20),
+        saved_catalogue: seed % 5 < 2,
         ..Default::default()
     };
     if !seed.is_multiple_of(3) {
@@ -426,22 +427,13 @@ fn family(text: &str) -> String {
 pub fn starve(size: usize, mib: u64) {
     println!("\n# starve: {size} links, budget {mib} MiB");
     let dir = tempfile::tempdir().unwrap();
-    let options = OpenOptions {
-        memory_budget: (mib > 0).then_some(mib << 20),
-        ..Default::default()
-    };
-    let db = InfiniteDb::open_with(dir.path(), options.clone()).unwrap();
-    let make = move |i: usize| {
-        let mut rng = Rng(i as u64);
-        let (a, b) = (
-            rng.below(size as u64 / 10) as u128,
-            rng.below(size as u64 / 10) as u128,
-        );
-        link(BIG + i as u128, a, if a == b { size as u128 } else { b })
-    };
+    let db = InfiniteDb::open_with(dir.path(), big_options(mib)).unwrap();
     let load = ms(|| {
         db.inner()
-            .ingest((0..size).map(make), IngestOptions::default())
+            .ingest(
+                (0..size).map(|i| big_link(i, size)),
+                IngestOptions::default(),
+            )
             .unwrap();
         db.wait_indexes().unwrap();
     });
@@ -452,43 +444,63 @@ pub fn starve(size: usize, mib: u64) {
         rss_mib(),
         held_mib()
     );
-    let read = |db: &InfiniteDb| {
-        let mut rng = Rng(3);
-        let mut looks = Vec::new();
-        let mut lists = Vec::new();
-        for _ in 0..5000 {
-            let i = rng.below(size as u64) as usize;
-            let wanted = make(i);
-            let (took, got) = time(|| db.fetch_latest(wanted.id(), ReadView::Live).unwrap());
-            assert_eq!(got.endpoints(), wanted.endpoints());
-            looks.push(took);
-            let end = wanted.endpoints()[0].node();
-            let (took, rows) = time(|| db.incident(end, None, None, ReadView::Live).unwrap());
-            assert!(rows.iter().any(|(id, _)| *id == wanted.id()));
-            lists.push(took);
-        }
-        println!(
-            "  look up p50 {:.3} p99 {:.3} ms, list links p50 {:.3} p99 {:.3} ms, {:.0} MiB RAM",
-            percentile(&mut looks, 0.5),
-            percentile(&mut looks, 0.99),
-            percentile(&mut lists, 0.5),
-            percentile(&mut lists, 0.99),
-            rss_mib()
-        );
-    };
-    read(&db);
+    look_up(&db, size);
     drop(db);
     if std::env::var("KEEP").is_ok() {
         println!("  kept {}", dir.keep().display());
     }
 }
 
-/// Open `dir` in a fresh process and say what it costs.
-pub fn reopen(dir: &str, mib: u64) {
-    let options = OpenOptions {
+/// Options of the large databases. `CATALOGUE` in the environment turns on
+/// saved catalogues.
+fn big_options(mib: u64) -> OpenOptions {
+    OpenOptions {
         memory_budget: (mib > 0).then_some(mib << 20),
+        saved_catalogue: std::env::var_os("CATALOGUE").is_some(),
         ..Default::default()
-    };
+    }
+}
+
+/// Link number `i` of `size`.
+fn big_link(i: usize, size: usize) -> Claim {
+    let mut rng = Rng(i as u64);
+    let (a, b) = (
+        rng.below(size as u64 / 10) as u128,
+        rng.below(size as u64 / 10) as u128,
+    );
+    link(BIG + i as u128, a, if a == b { size as u128 } else { b })
+}
+
+/// Look links up and list the links of their first node, 5,000 times.
+fn look_up(db: &InfiniteDb, size: usize) {
+    let mut rng = Rng(3);
+    let mut looks = Vec::new();
+    let mut lists = Vec::new();
+    for _ in 0..5000 {
+        let i = rng.below(size as u64) as usize;
+        let wanted = big_link(i, size);
+        let (took, got) = time(|| db.fetch_latest(wanted.id(), ReadView::Live).unwrap());
+        assert_eq!(got.endpoints(), wanted.endpoints());
+        looks.push(took);
+        let end = wanted.endpoints()[0].node();
+        let (took, rows) = time(|| db.incident(end, None, None, ReadView::Live).unwrap());
+        assert!(rows.iter().any(|(id, _)| *id == wanted.id()));
+        lists.push(took);
+    }
+    println!(
+        "  look up p50 {:.3} p99 {:.3} ms, list links p50 {:.3} p99 {:.3} ms, {:.0} MiB RAM",
+        percentile(&mut looks, 0.5),
+        percentile(&mut looks, 0.99),
+        percentile(&mut lists, 0.5),
+        percentile(&mut lists, 0.99),
+        rss_mib()
+    );
+}
+
+/// Open `dir` in a fresh process and say what it costs. With the `size` it
+/// was made with, look links up as well.
+pub fn reopen(dir: &str, mib: u64, size: usize) {
+    let options = big_options(mib);
     let (took, db) = time(|| InfiniteDb::open_with(dir, options).unwrap());
     println!(
         "  reopen in a fresh process: {:.1} s, {:.0} MiB RAM, {:.0} held",
@@ -496,6 +508,9 @@ pub fn reopen(dir: &str, mib: u64) {
         rss_mib(),
         held_mib()
     );
+    if size > 0 {
+        look_up(&db, size);
+    }
     drop(db);
 }
 

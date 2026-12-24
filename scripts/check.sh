@@ -25,6 +25,8 @@ cargo clippy -p infinite-db --all-targets --offline --features server -- -D warn
 cargo test --workspace --all-features
 # The same tests on encrypted databases (D-050-90).
 INFINITE_DB_TEST_ENCRYPTION=1 cargo test -p infinite-db --all-features
+# And with the index rows of sealed blocks on disk (D-050-88).
+INFINITE_DB_TEST_CATALOGUE=1 cargo test -p infinite-db --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo test -p infinite-db --release --offline --test crash_checkpoint concurrent_commits_and_seals_survive_unsynced_crash -- --ignored --test-threads=1

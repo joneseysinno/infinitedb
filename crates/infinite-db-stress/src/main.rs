@@ -31,7 +31,11 @@ fn main() {
             arg(1, "1000000").parse().unwrap(),
             arg(2, "256").parse().unwrap(),
         ),
-        "reopen" => breaks::reopen(&arg(1, ""), arg(2, "0").parse().unwrap()),
+        "reopen" => breaks::reopen(
+            &arg(1, ""),
+            arg(2, "0").parse().unwrap(),
+            arg(3, "0").parse().unwrap(),
+        ),
         "clock" => breaks::clock(&arg(1, ""), arg(2, "0").parse().unwrap()),
         "block" => block::run(arg(1, "1000").parse().unwrap(), arg(2, "each") == "shared"),
         "search" => search::run(

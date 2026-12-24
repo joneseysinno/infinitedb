@@ -169,9 +169,12 @@ impl Database {
     }
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
+        // An unbounded cache does not keep pages read one at a time, and that
+        // is how sealed blocks are read under saved catalogues (D-050-88).
         let own_cache = options
             .block_cache_bytes
-            .or(options.memory_budget.map(|budget| budget / 2));
+            .or(options.memory_budget.map(|budget| budget / 2))
+            .or(options.saved_catalogue.then_some(CATALOGUE_CACHE));
         let block_cache = Arc::new(match &options.runtime {
             Some(shared) => shared.cache(own_cache),
             None => crate::block_cache::BlockCache::new(own_cache),
@@ -231,6 +234,7 @@ impl Database {
             Arc::new(crate::shard_view::ViewConfig::new(
                 crate::index_recipe::read_cached_filters(&recovered.root),
                 key_spill,
+                recovered.options.saved_catalogue,
             ));
         let threads = open::threads(&recovered.options);
         let (root, router, io) = (&recovered.root, &recovered.router, &recovered.options.io);
@@ -628,6 +632,18 @@ impl Database {
         for shard in &layout.shards {
             shard.compact(policy)?;
         }
+        if self.view_filters.catalogue() && self.embedded() {
+            // The indexes read the catalogues of blocks that are gone, and
+            // keep those blocks in memory. Commits are held off only while
+            // the views are taken; replicated ones cannot be, so there the
+            // old blocks stay until the next open.
+            let gate = unwrap_write(&self.commit_gate);
+            let source = crate::index::RebuildSource::Views(self.routed_views());
+            let done = self.indexes.start_rebuild(source, None);
+            drop(gate);
+            done.recv()
+                .map_err(|_| std::io::Error::other("index workers stopped"))?;
+        }
         if self.embedded() {
             self.checkpoint()?;
         }
@@ -827,16 +843,16 @@ impl Database {
         let mut out = Vec::new();
         for shard in &layout.shards {
             let view = shard.view();
-            for (id, rows) in view.revisions.iter() {
+            view.for_each_history(|id, rows| {
                 out.extend(
                     rows.iter()
                         .map(|meta| crate::commit_backfill::UnrecordedClaim {
                             session: meta.session(),
                             revision: meta.revision(),
-                            id: *id,
+                            id,
                         }),
                 );
-            }
+            });
         }
         out
     }
@@ -926,6 +942,7 @@ impl Database {
     ) -> Result<(), EngineError> {
         let queued = (|| {
             self.check_claim(&claim, ReadView::Live)?;
+            self.check_earlier(claim.id())?;
             self.note_codec(std::slice::from_ref(&claim))?;
             Ok(session.append_wal(&claim)?)
         })();
@@ -934,6 +951,26 @@ impl Database {
             Err(ref err) => session.retire_failed(claim.revision(), EngineError::to_string(err)),
         }
         queued
+    }
+
+    /// The first write to an id that is only in saved catalogues brings its
+    /// claims to memory (D-050-88). Refuse it here if they cannot be read:
+    /// later it would stop the index worker, after the commit.
+    fn check_earlier(&self, id: NodeId) -> Result<(), EngineError> {
+        let layout = self.layout();
+        let view = layout.shards[layout.router.route(id)].view();
+        let Some(base) = view.base().filter(|_| !view.is_recent(id)) else {
+            return Ok(());
+        };
+        match base.unreadable(&self.root, id)? {
+            None => Ok(()),
+            Some(block) => Err(crate::StorageError::Corrupt(format!(
+                "block {} of shard {} is damaged and holds earlier claims of {id:?}; \
+                 the next open sets it aside",
+                block.local, block.shard
+            ))
+            .into()),
+        }
     }
 
     /// Whether `claim` may be written where `view` reads.
@@ -1118,9 +1155,8 @@ impl Database {
             let index = layout.router.route(id);
             let history = layout.shards[index]
                 .view()
-                .revisions
-                .get(&id)
-                .cloned()
+                .history(id)
+                .map(std::borrow::Cow::into_owned)
                 .unwrap_or_default();
             // History is in revision order: the last row is the newest.
             if history.last().map(|meta| meta.revision()) > newest.get(&id).copied() {
@@ -1528,18 +1564,20 @@ impl Database {
     /// Open: build every index under the plan the ledger declares, before
     /// the database is handed out.
     fn open_indexes(&self, threads: usize) -> Result<(), EngineError> {
-        let runs = crate::index::claim_runs(&self.shard_views(), threads);
-        self.open_scope_commits(&runs, threads)?;
+        let views = self.routed_views();
+        let names = self.system_kind_names();
+        let gathered = crate::index::gather(&views, names, threads);
+        self.open_scope_commits(&gathered, threads)?;
         {
             let mut recipes = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
-            let names = self.system_kind_names();
-            let found = crate::parallel::map(threads, runs.iter().collect(), |claims| {
-                claims
-                    .chunk_by(|a, b| a.id() == b.id())
-                    .map(|group| group.last().expect("chunk is not empty"))
-                    .filter(|latest| names.is(latest.kind().as_str(), SystemKind::IndexRecipe))
-                    .cloned()
-                    .collect::<Vec<Claim>>()
+            let found = crate::parallel::map(threads, views.all().iter().collect(), |view| {
+                let recipe = |kind: &Kind| names.is(kind.as_str(), SystemKind::IndexRecipe);
+                let mut found = view.system_claims(recipe);
+                found.retain(|claim| {
+                    let latest = view.latest_meta(claim.id());
+                    latest.is_some_and(|latest| latest.revision() == claim.revision())
+                });
+                found
             });
             for latest in found.into_iter().flatten() {
                 recipes.insert(latest.id(), latest);
@@ -1555,7 +1593,7 @@ impl Database {
         }
         crate::index_recipe::write_cached_filters(&self.root, &filters)?;
         let done = self.indexes.start_rebuild(
-            crate::index::RebuildSource::Runs(runs),
+            crate::index::RebuildSource::Gathered(gathered),
             Some(plan.derive_plan()),
         );
         done.recv()
@@ -1768,7 +1806,7 @@ impl Database {
         let layout = self.layout();
         let scopes = crate::scope_commit::changed_scopes(claims, |claim, row| {
             let view = layout.shards[layout.router.route(claim.id())].view();
-            if let Some(rows) = view.revisions.get(&claim.id()) {
+            if let Some(rows) = view.history(claim.id()) {
                 for meta in rows.iter().rev() {
                     if !row(meta.revision(), meta.scope) {
                         break;
@@ -1826,9 +1864,15 @@ impl Database {
     }
 
     /// Open: work out the last commit of each scope again.
-    fn open_scope_commits(&self, runs: &[Vec<Claim>], threads: usize) -> Result<(), EngineError> {
+    fn open_scope_commits(
+        &self,
+        gathered: &crate::index::Gathered,
+        threads: usize,
+    ) -> Result<(), EngineError> {
         let spans = self.commits.spans()?;
-        let rebuilt = crate::scope_commit::rebuild(runs, &spans, threads);
+        let saved = gathered.saved.iter();
+        let bases: Vec<_> = saved.flat_map(|saved| saved.bases()).collect();
+        let rebuilt = crate::scope_commit::rebuild(&gathered.runs, &bases, &spans, threads);
         let mut wanted: Vec<usize> = rebuilt.records.values().copied().collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -1947,7 +1991,7 @@ impl Database {
             ReadView::Sealed(cut) => {
                 let index = layout.router.route(id);
                 let shard = layout.shards[index].view();
-                let Some(history) = shard.revisions.get(&id) else {
+                let Some(history) = shard.history(id) else {
                     return 0;
                 };
                 let admitted: Vec<_> = history
@@ -2135,11 +2179,9 @@ impl Database {
             .collect();
         let layout = self.layout();
         let shard = layout.shards[layout.router.route(id)].view();
-        let revisions: Vec<RevisionId> = shard
-            .revisions
-            .get(&id)
-            .filter(|_| buried.is_none())
-            .into_iter()
+        let rows = shard.history(id).filter(|_| buried.is_none());
+        let revisions: Vec<RevisionId> = rows
+            .iter()
             .flat_map(|rows| rows.iter().rev())
             .filter(|meta| match view {
                 ReadView::Live => true,
@@ -2214,7 +2256,7 @@ impl Database {
     pub(crate) fn latest_scope(&self, id: NodeId) -> Option<SpaceId> {
         let layout = self.layout();
         let view = layout.shards[layout.router.route(id)].view();
-        view.revisions.get(&id)?.last().map(|meta| meta.scope)
+        view.latest_meta(id).map(|meta| meta.scope)
     }
 
     pub fn query_operation_errors(&self, source: SpaceId) -> Vec<OperationErrorRecord> {
@@ -2456,6 +2498,16 @@ impl ShardViews {
     pub(crate) fn of(&self, id: NodeId) -> &crate::shard_view::ShardView {
         &self.views[self.router.route(id)]
     }
+
+    pub(crate) fn all(&self) -> &[Arc<crate::shard_view::ShardView>] {
+        &self.views
+    }
+
+    /// The rows of the views' blocks that have catalogues.
+    pub(crate) fn saved(&self) -> Option<Arc<crate::saved::Saved>> {
+        let bases = self.views.iter().map(|view| view.base().cloned());
+        crate::saved::Saved::new(Arc::clone(&self.router), bases.collect())
+    }
 }
 
 /// Lets the index workers look at the shard views. Weak, so a worker does not
@@ -2485,7 +2537,7 @@ impl FeedResolver {
         let layout = self.layout.load_full();
         let views: Vec<_> = layout.shards.iter().map(|shard| shard.view()).collect();
         keys.retain(|key| {
-            let Some(rows) = views[layout.router.route(key.id)].revisions.get(&key.id) else {
+            let Some(rows) = views[layout.router.route(key.id)].history(key.id) else {
                 return false;
             };
             rows.iter()
@@ -2657,6 +2709,9 @@ const COVERED_LOGS_PER_COMMIT: usize = 2;
 /// besides twice what it wrote itself. That is more than commits add.
 const COVERED_BYTES_PER_COMMIT: u64 = 64 * 1024;
 
+/// The block cache of a database with saved catalogues that names no size.
+const CATALOGUE_CACHE: u64 = 256 * 1024 * 1024;
+
 impl Drop for Database {
     fn drop(&mut self) {
         // Stop the plan worker first: it queues rebuilds on the indexes.
@@ -2668,6 +2723,18 @@ impl Drop for Database {
         if let Some((tx, join)) = worker {
             drop(tx);
             let _ = join.join();
+        }
+        if self.view_filters.catalogue() && !self.fail_checkpoint.load(Ordering::SeqCst) {
+            // The next open reads every claim that is still in a log. After
+            // a burst that is several blocks' worth (D-050-88).
+            let layout = self.layout();
+            let all: Vec<usize> = (0..layout.shards.len()).collect();
+            for shard in &layout.shards {
+                let _ = shard.sync();
+            }
+            // A checkpoint may have been waiting for a quiet moment.
+            self.pause_seals(false);
+            let _ = self.each_shard(&all, ShardQueue::start_maybe_seal);
         }
         let _ = self.checkpoint();
         if let Some(window) = &self.window {
@@ -2878,8 +2945,8 @@ impl PlanWorker {
             return Ok(());
         }
         let layout = self.layout.load_full();
-        let views: Vec<_> = layout.shards.iter().map(|shard| shard.view()).collect();
-        let base = views.clone();
+        let views = ShardViews::of_layout(&layout);
+        let base = views.all().to_vec();
         let filters = plan.view_filters();
         let reindex = *self.view_filters.load_full() != filters;
         if reindex {

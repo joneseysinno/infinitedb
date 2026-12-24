@@ -312,6 +312,15 @@ fn sealed_db(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     blocks
 }
 
+/// With catalogues, damage in a block is found when it is read, not at the
+/// open: see saved_catalogue.rs.
+fn reading_blocks() -> OpenOptions {
+    OpenOptions {
+        saved_catalogue: false,
+        ..with_shards(2)
+    }
+}
+
 // M6: one bad block used to fail all of open through `?`.
 #[test]
 fn a_block_with_a_bad_checksum_is_quarantined_and_the_rest_opens() {
@@ -322,7 +331,7 @@ fn a_block_with_a_bad_checksum_is_quarantined_and_the_rest_opens() {
     bytes[middle] ^= 0x40;
     std::fs::write(&blocks[0], &bytes).unwrap();
 
-    let db = Database::open_with(dir.path(), with_shards(2)).unwrap();
+    let db = Database::open_with(dir.path(), reading_blocks()).unwrap();
     let quarantined = db.quarantined_blocks().to_vec();
     assert_eq!(quarantined.len(), 1, "{quarantined:?}");
     let visible = db.query(SpaceId(1)).len();
@@ -344,7 +353,7 @@ fn a_block_count_past_its_bytes_does_not_allocate_it() {
     // The id count sits after magic (8), shard (2), and block number (8).
     bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(&blocks[0], &bytes).unwrap();
-    let db = Database::open_with(dir.path(), with_shards(2)).unwrap();
+    let db = Database::open_with(dir.path(), reading_blocks()).unwrap();
     assert_eq!(db.quarantined_blocks().len(), 1);
 }
 

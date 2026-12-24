@@ -14,6 +14,8 @@ note: expected `&Admitted`, found `&Vec<Claim>`
 note: associated function defined here
  --> src/family/higraph.rs
   |
+  | impl Higraph {
+  |     /// Read enclosure and the underlying bigraph from claims the cut admitted.
   |     pub fn read(admitted: &Admitted, profile: &Profile) -> Sealed<Self> {
   |            ^^^^
 help: remove the extra argument

@@ -139,6 +139,20 @@ pub struct OpenOptions {
     /// compresses, so `block_compression` and `log_checksums` say nothing
     /// here.
     pub encryption: Option<crate::encryption::Encryption>,
+    /// Keep the index rows of sealed blocks on disk, in a file beside each
+    /// block, and read them when a query needs them (D-050-88). Opening then
+    /// reads no claim of a sealed block, and memory grows with what is
+    /// written after the open and not with the database. It costs disk, and
+    /// a first read of an id costs a page or two. `false` (the default)
+    /// builds every index in memory at each open.
+    ///
+    /// The files are made from the blocks. An open that finds one missing or
+    /// of another block reads that shard's blocks and writes it, so this can
+    /// be turned on and off at any open. Damage inside a block is then found
+    /// when its page is read and not at the open. With no
+    /// `block_cache_bytes`, `memory_budget` or shared runtime, the block
+    /// cache is held to 256 MiB.
+    pub saved_catalogue: bool,
     /// Threads and cache to share with other open databases (D-050-70).
     /// `None` (the default) starts threads for this one alone. With a
     /// runtime, `io_threads` is ignored, `index_partitions` says how the
@@ -175,6 +189,12 @@ fn default_encryption() -> Option<crate::encryption::Encryption> {
     None
 }
 
+/// Off. With the test hooks, `INFINITE_DB_TEST_CATALOGUE=1` in the
+/// environment turns it on for every test that does not choose for itself.
+fn default_catalogue() -> bool {
+    cfg!(feature = "fault-injection") && std::env::var_os("INFINITE_DB_TEST_CATALOGUE").is_some()
+}
+
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
@@ -193,6 +213,7 @@ impl Default for OpenOptions {
             block_compression: None,
             log_checksums: None,
             encryption: default_encryption(),
+            saved_catalogue: default_catalogue(),
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
@@ -264,6 +285,7 @@ pub(crate) fn recover(
     options: OpenOptions,
     cache: &Arc<BlockCache>,
 ) -> Result<Recovered, EngineError> {
+    let asked = (root, options.clone());
     let found = format::read_format(root)?;
     if let Some(found) = found {
         if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V11).contains(&found) {
@@ -310,7 +332,7 @@ pub(crate) fn recover(
     let window_cut = crate::durability::read_cut(root)?;
     let threads = threads(&options);
     let ids: Vec<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();
-    let mut blocks = load_blocks(root, &ids, Some(cache), threads)?;
+    let mut blocks = load_blocks(root, &ids, Some(cache), threads, options.saved_catalogue)?;
     let mut next_blocks = Vec::with_capacity(shard_count);
     let mut quarantined_blocks = Vec::new();
     for (id, loaded) in ids.iter().zip(&mut blocks) {
@@ -411,6 +433,19 @@ pub(crate) fn recover(
         claims.retain(|claim| !held.contains(&claim.residence_key()));
         retain_new(blocks, claims);
         tail.extend(claims.iter().cloned());
+    }
+
+    let mut unreadable = false;
+    for (tail, blocks) in tails.iter().zip(&blocks) {
+        if let Some(base) = &blocks.saved {
+            unreadable |= base.drop_unreadable(root, tail)?;
+        }
+    }
+    if unreadable {
+        // No log was changed yet but for torn ends. Without a catalogue the
+        // shard's blocks are read, and the damaged one is set aside.
+        let (root, options) = asked;
+        return recover(root, options, cache);
     }
 
     // Shards and `commits.bin` become durable before the WAL is truncated.

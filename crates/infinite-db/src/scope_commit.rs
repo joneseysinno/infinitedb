@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use crate::claim::Claim;
 use crate::hlc::SessionId;
-use crate::ids::{RevisionId, SpaceId};
+use crate::ids::{NodeId, RevisionId, SpaceId};
+use crate::saved::ShardBase;
 use crate::sealed_cut::SealedCut;
 use crate::session::VersionVector;
 
@@ -75,6 +76,17 @@ impl SpanIndex {
         Self { by_session }
     }
 
+    /// Whether, in every session, a later span means a later record: then
+    /// the newest revision that changed a scope names its newest record.
+    fn is_in_order(&self) -> bool {
+        self.by_session.values().all(|spans| {
+            let in_order = |pair: &[(RevisionId, RevisionId, usize, RevisionId)]| {
+                pair[0].1 < pair[1].0 && pair[0].2 < pair[1].2
+            };
+            spans.windows(2).all(in_order)
+        })
+    }
+
     /// The newest record covering `revision`.
     pub(crate) fn find(&self, session: SessionId, revision: RevisionId) -> Option<usize> {
         let spans = self.by_session.get(&session)?;
@@ -99,14 +111,36 @@ pub(crate) struct Rebuilt {
 
 /// Work out each scope's last commit from every claim and every commit
 /// record's span. The claims come in lists that share no id, each in
-/// `(id, revision)` order.
+/// `(id, revision)` order; `bases` hold those that are not in one.
 ///
 /// A revision changes its own scope, and the scope the id was in before.
-pub(crate) fn rebuild(runs: &[Vec<Claim>], spans: &[Span], threads: usize) -> Rebuilt {
+pub(crate) fn rebuild(
+    runs: &[Vec<Claim>],
+    bases: &[&ShardBase],
+    spans: &[Span],
+    threads: usize,
+) -> Rebuilt {
     let index = SpanIndex::new(spans);
-    let found = crate::parallel::map(threads, runs.iter().collect(), |claims| {
-        rebuild_run(claims, &index)
+    let mut found = crate::parallel::map(threads, runs.iter().collect(), |claims| {
+        let mut run = Changes::new(&index);
+        for claim in claims {
+            run.note(claim.id(), claim.scope(), claim.session(), claim.revision());
+        }
+        run.found
     });
+    let in_order = index.is_in_order();
+    found.extend(crate::parallel::map(threads, bases.to_vec(), |base| {
+        let quick = in_order.then(|| from_catalogues(base, &index)).flatten();
+        quick.unwrap_or_else(|| {
+            let mut run = Changes::new(&index);
+            base.for_each_history(|id, history| {
+                for meta in &history {
+                    run.note(id, meta.scope, meta.session(), meta.revision());
+                }
+            });
+            run.found
+        })
+    }));
     let mut out = Rebuilt {
         records: BTreeMap::new(),
         unrecorded: BTreeMap::new(),
@@ -133,30 +167,56 @@ fn raise<T: Ord + Copy>(newest: &mut BTreeMap<SpaceId, T>, scope: SpaceId, found
     *held = found.max(*held);
 }
 
-fn rebuild_run(claims: &[Claim], index: &SpanIndex) -> Rebuilt {
-    let mut out = Rebuilt {
-        records: BTreeMap::new(),
+/// What the newest change of each scope in each session says. `None` when one
+/// has no record, since an older one may, or a catalogue cannot be read.
+fn from_catalogues(base: &ShardBase, index: &SpanIndex) -> Option<Rebuilt> {
+    let mut records = BTreeMap::new();
+    let mut all = true;
+    let read = base.scope_changes(
+        |scope, session, revision| match index.find(session, revision) {
+            Some(record) => raise(&mut records, scope, record),
+            None => all = false,
+        },
+    );
+    (read.is_ok() && all).then(|| Rebuilt {
+        records,
         unrecorded: BTreeMap::new(),
-    };
-    let mut before: Option<&Claim> = None;
-    for claim in claims {
-        let left = before
-            .filter(|before| before.id() == claim.id() && before.scope() != claim.scope())
-            .map(Claim::scope);
-        before = Some(claim);
-        let record = index.find(claim.session(), claim.revision());
-        for scope in std::iter::once(claim.scope()).chain(left) {
+    })
+}
+
+/// Takes revisions in `(id, revision)` order.
+struct Changes<'a> {
+    index: &'a SpanIndex,
+    found: Rebuilt,
+    before: Option<(NodeId, SpaceId)>,
+}
+
+impl<'a> Changes<'a> {
+    fn new(index: &'a SpanIndex) -> Self {
+        Self {
+            index,
+            found: Rebuilt {
+                records: BTreeMap::new(),
+                unrecorded: BTreeMap::new(),
+            },
+            before: None,
+        }
+    }
+
+    fn note(&mut self, id: NodeId, scope: SpaceId, session: SessionId, revision: RevisionId) {
+        let left = self
+            .before
+            .replace((id, scope))
+            .filter(|before| before.0 == id && before.1 != scope)
+            .map(|before| before.1);
+        let record = self.index.find(session, revision);
+        for scope in std::iter::once(scope).chain(left) {
             match record {
-                Some(record) => raise(&mut out.records, scope, record),
-                None => raise(
-                    &mut out.unrecorded,
-                    scope,
-                    (claim.revision(), claim.session()),
-                ),
+                Some(record) => raise(&mut self.found.records, scope, record),
+                None => raise(&mut self.found.unrecorded, scope, (revision, session)),
             }
         }
     }
-    out
 }
 
 /// Scopes one published commit changed. `history` calls back with an id's

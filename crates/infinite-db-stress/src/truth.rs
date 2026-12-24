@@ -92,6 +92,7 @@ impl<'p> Run<'p> {
             memory_budget: (rng.below(2) == 0).then_some(1 << 20),
             index_memory_bytes: (rng.below(2) == 0).then_some(4 << 10),
             checkpoint_commits: 1 + rng.below(8),
+            saved_catalogue: rng.below(2) == 0,
             ..Default::default()
         };
         let db = InfiniteDb::open_with(path, options.clone()).unwrap();
@@ -282,6 +283,8 @@ impl<'p> Run<'p> {
                 let cursor = self.feed.take().map(|feed| feed.cursor());
                 self.writers.clear();
                 self.db = None;
+                // Mostly on, so that catalogues are read as often as written.
+                self.options.saved_catalogue = self.rng.below(4) != 0;
                 let db = InfiniteDb::open_with(self.path, self.options.clone())
                     .map_err(|e| fail("reopen", &e))?;
                 // The chart catalog is not stored: a caller admits its charts
@@ -292,7 +295,8 @@ impl<'p> Run<'p> {
                 self.feed = cursor.and_then(|cursor| db.subscribe(&cursor).ok());
                 self.db = Some(db);
                 self.compare()?;
-                Ok("reopen".into())
+                let saved = self.options.saved_catalogue;
+                Ok(format!("reopen, saved catalogue: {saved}"))
             }
             _ => {
                 // Hand over half the writers without committing.

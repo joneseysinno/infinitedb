@@ -11,6 +11,7 @@ use crate::block_cache::BlockCache;
 use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
+use crate::saved::{self, ShardBase};
 use crate::shard_view::RevisionMeta;
 use std::collections::{BTreeMap, HashSet};
 
@@ -19,13 +20,18 @@ const MAGIC: &[u8; 8] = b"IDB_BLK6";
 /// The canonical claim bytes inside a page do not change.
 const MAGIC_COMPRESSED: &[u8; 8] = b"IDB_BLK7";
 const SUM_MAGIC: &[u8; 8] = b"IDB_BSUM";
-const TRAILER_LEN: usize = 8 + 32;
+pub(crate) const TRAILER_LEN: usize = 8 + 32;
 /// Block format 8 (D-050-91), in an encrypted database: a sealed file's
 /// header, then a sealed record that starts with this and holds what comes
 /// before the pages of format 7 with the table of the pages, then each
 /// compressed page as a sealed piece. The pieces carry their own checks, so
 /// there is no trailer.
 const MAGIC_SEALED: &[u8; 8] = b"IDB_BLK8";
+
+/// The checksum in the last bytes of a plain block file, if it has one.
+pub(crate) fn trailer_sum(trailer: &[u8; TRAILER_LEN]) -> Option<[u8; 32]> {
+    trailer.strip_prefix(SUM_MAGIC)?.try_into().ok()
+}
 
 /// Write `block` durably at `path`, plain, and return its page layout.
 pub fn write_block(path: &Path, block: &SealedBlock) -> io::Result<Layout> {
@@ -601,6 +607,10 @@ pub struct ShardBlocks {
     pub(crate) rows: Vec<Vec<IdRow>>,
     /// The oldest and newest revision of each block in `blocks`, same order.
     pub(crate) spans: Vec<Option<(RevisionId, RevisionId)>>,
+    /// The rows of all of `blocks`, when their catalogues have them
+    /// (D-050-88). Then no block was read, and `files`, `rows` and `spans`
+    /// are empty.
+    pub(crate) saved: Option<Arc<ShardBase>>,
 }
 
 impl ShardBlocks {
@@ -611,8 +621,21 @@ impl ShardBlocks {
         let Some((lo, hi)) = span_of(keys.iter().map(|key| key.1)) else {
             return out;
         };
+        let apart = |span: Option<(RevisionId, RevisionId)>| {
+            span.is_none_or(|(oldest, newest)| newest < lo || hi < oldest)
+        };
+        if let Some(base) = &self.saved {
+            if !base.summaries().all(|summary| apart(summary.span)) {
+                let held = |key: &&Key| {
+                    let history = base.history(key.0);
+                    history.is_some_and(|history| history.find(key.1).is_some())
+                };
+                out.extend(keys.iter().filter(held));
+            }
+            return out;
+        }
         for (rows, span) in self.rows.iter().zip(&self.spans) {
-            if span.is_none_or(|(oldest, newest)| newest < lo || hi < oldest) {
+            if apart(*span) {
                 continue;
             }
             for (id, row) in rows {
@@ -628,6 +651,12 @@ impl ShardBlocks {
     /// The newest sealed revision of each session.
     pub(crate) fn newest_by_session(&self) -> BTreeMap<u32, RevisionId> {
         let mut out: BTreeMap<u32, RevisionId> = BTreeMap::new();
+        for summary in self.saved.iter().flat_map(|base| base.summaries()) {
+            for (session, newest) in &summary.newest {
+                let held = out.entry(*session).or_insert(*newest);
+                *held = (*newest).max(*held);
+            }
+        }
         for rows in &self.rows {
             // Neighbours are often of one session: look it up when it changes.
             for run in rows.chunk_by(|a, b| a.1.session() == b.1.session()) {
@@ -690,20 +719,24 @@ fn local_from_name(name: &str) -> Option<u64> {
 /// checksum) is quarantined: reported in [`ShardBlocks::corrupt`] and left
 /// on disk, and the rest of the shard opens (M6).
 pub fn load_shard_blocks(root: &(impl Root + ?Sized), shard: u16) -> io::Result<ShardBlocks> {
-    let mut loaded = load_blocks(root, &[shard], None, 1)?;
+    let mut loaded = load_blocks(root, &[shard], None, 1, false)?;
     Ok(loaded.pop().expect("one shard was asked for"))
 }
 
 /// [`load_shard_blocks`] of several shards, reading their files on up to
 /// `threads` threads (D-050-87). With a bounded `cache`, each block's claims
 /// go to it as soon as the block is read, so no more blocks are decoded at
-/// once than there are threads.
+/// once than there are threads. With `catalogues`, a shard whose blocks all
+/// have one reads those and no block (D-050-88).
 pub(crate) fn load_blocks(
     root: &(impl Root + ?Sized),
     shards: &[u16],
     cache: Option<&Arc<BlockCache>>,
     threads: usize,
+    catalogues: bool,
 ) -> io::Result<Vec<ShardBlocks>> {
+    let saved_in = cache.filter(|_| catalogues);
+    let mut out: Vec<ShardBlocks> = shards.iter().map(|_| ShardBlocks::default()).collect();
     let cache = cache.filter(|cache| cache.is_bounded());
     let mut files = Vec::new();
     for (at, shard) in shards.iter().enumerate() {
@@ -715,12 +748,27 @@ pub(crate) fn load_blocks(
         if !dir.exists() {
             continue;
         }
-        for entry in fs::read_dir(dir)? {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "blk") {
-                files.push((at, path));
+                paths.push(path);
             }
         }
+        let name = |path: &PathBuf| local_from_name(&path.file_name()?.to_string_lossy());
+        let locals: Vec<Option<u64>> = paths.iter().map(name).collect();
+        saved::sweep(&dir, &locals)?;
+        if let (Some(cache), Some(locals)) =
+            (saved_in, locals.into_iter().collect::<Option<Vec<_>>>())
+        {
+            if let Some(opened) = ShardBase::open(root, *shard, &locals, cache) {
+                out[at].newest_local = locals.iter().max().copied();
+                out[at].blocks = opened.blocks;
+                out[at].saved = Some(Arc::new(opened.base));
+                continue;
+            }
+        }
+        files.extend(paths.into_iter().map(|path| (at, path)));
     }
     let read = crate::parallel::map(threads, files, |(at, path)| {
         let found = read_block_in(root, &path).map(|(block, layout)| {
@@ -732,7 +780,6 @@ pub(crate) fn load_blocks(
         });
         (at, path, found)
     });
-    let mut out: Vec<ShardBlocks> = shards.iter().map(|_| ShardBlocks::default()).collect();
     let mut found: Vec<Vec<Loaded>> = shards.iter().map(|_| Vec::new()).collect();
     for (at, path, read) in read {
         let text = path
@@ -948,7 +995,7 @@ mod tests {
                 write_block(&block_path(dir.path(), block.id()), block).unwrap();
             }
             let cache = Arc::new(BlockCache::new(budget));
-            let loaded = load_blocks(dir.path(), &[4, 5], Some(&cache), 3).unwrap();
+            let loaded = load_blocks(dir.path(), &[4, 5], Some(&cache), 3, false).unwrap();
             assert!(loaded[0].blocks.is_empty());
             let shard = &loaded[1];
             let locals: Vec<u64> = shard.blocks.iter().map(|block| block.id().local).collect();
