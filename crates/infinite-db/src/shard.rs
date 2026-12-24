@@ -4,11 +4,11 @@
 //! I/O thread. Readers load the published `Arc` and do not take that thread's
 //! queue.
 
-use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::block::SealedBlock;
 use crate::block_cache::BlockCache;
@@ -17,6 +17,7 @@ use crate::catalog::CompactionPolicy;
 use crate::claim::Claim;
 use crate::gc;
 use crate::live_tail::LiveTail;
+use crate::shard_log::ShardLog;
 use crate::shard_view::ShardViewHandle;
 
 /// `sync_all` calls from [`ShardState::flush_held`]. Test-only.
@@ -37,7 +38,16 @@ pub struct ShardState {
     /// group it may hold is flushed first (D-050-52).
     window: Option<Arc<crate::durability::DurabilityWindow>>,
     cache: Arc<BlockCache>,
+    /// A failed seal is not tried again by a commit before this.
+    retry_seal: Option<Instant>,
+    /// The log lost records the tail or a held batch still has: a seal
+    /// cleared it and could not write them back. [`Self::sync`] repairs it
+    /// before a checkpoint may count on it.
+    log_behind: bool,
 }
+
+/// Commits past a failed seal wait this long before they try another.
+const SEAL_RETRY: Duration = Duration::from_secs(1);
 
 struct HeldBatch {
     claims: Vec<Claim>,
@@ -87,6 +97,8 @@ impl ShardState {
             held: std::collections::BTreeMap::new(),
             window: None,
             cache,
+            retry_seal: None,
+            log_behind: false,
         };
         state.publish();
         // Every block came from its file, so each is durable: from here its
@@ -115,17 +127,17 @@ impl ShardState {
         );
     }
 
-    pub fn flush_held(&mut self, token: u64, tail_file: &mut File, sync: bool) -> io::Result<()> {
+    pub fn flush_held(&mut self, token: u64, log: &mut ShardLog, sync: bool) -> io::Result<()> {
         let Some(batch) = self.held.get_mut(&token) else {
             return Ok(());
         };
         if batch.flushed {
             return Ok(());
         }
-        append_records(tail_file, &batch.claims)?;
+        log.append(&batch.claims)?;
         if sync {
             TEST_SHARD_FLUSH_FSYNC_COUNT.fetch_add(1, Ordering::SeqCst);
-            tail_file.sync_all()?;
+            log.sync()?;
         }
         batch.flushed = true;
         Ok(())
@@ -144,11 +156,6 @@ impl ShardState {
         self.held.remove(&token);
     }
 
-    /// The number the next sealed block gets. Block numbers only grow.
-    pub fn next_block(&self) -> u64 {
-        self.next_local
-    }
-
     pub fn set_window(&mut self, window: Option<Arc<crate::durability::DurabilityWindow>>) {
         self.window = window;
     }
@@ -162,37 +169,77 @@ impl ShardState {
 
     pub fn should_seal(&self) -> bool {
         self.tail.should_seal(self.seal_claims, self.seal_bytes)
+            && self.retry_seal.is_none_or(|at| Instant::now() >= at)
     }
 
-    pub fn seal(&mut self, tail_file: &mut File) -> io::Result<()> {
+    /// Move the tail into a block. On an error every claim is still in the
+    /// tail and its log, or in a block that is durable (D-050-74).
+    pub fn seal(&mut self, log: &mut ShardLog) -> io::Result<()> {
         if self.tail.is_empty() {
             return Ok(());
         }
+        let sealed = self.write_tail_block();
+        self.retry_seal = sealed.is_err().then(|| Instant::now() + SEAL_RETRY);
+        sealed?;
+        // A batch another commit has flushed but not yet published lived on
+        // the bytes just truncated, and it is not in the block: the block
+        // holds published claims only. Write it back, or a checkpoint after
+        // its publish records it as resident in a file that lost it.
+        self.log_behind |= self.held.values().any(|batch| batch.flushed);
+        log.clear()?;
+        self.catch_up(log)
+    }
+
+    fn write_tail_block(&mut self) -> io::Result<()> {
         self.flush_window()?;
-        let claims = self.tail.take();
-        let block = SealedBlock::seal(self.shard, self.next_local, claims);
+        let block = SealedBlock::seal(self.shard, self.next_local, self.tail.take());
+        // The number is spent even if the write fails: the file may exist.
         self.next_local = self.next_local.saturating_add(1);
         let path = block_codec::block_path(&self.root, block.id());
-        let layout = block_codec::write_block_in(&self.root, &block)?;
-        truncate_tail(tail_file)?;
+        let layout = match block_codec::write_block_in(&self.root, &block) {
+            Ok(layout) => layout,
+            Err(err) => {
+                self.tail = LiveTail::from_claims(block.decoded().claims().to_vec());
+                return Err(err);
+            }
+        };
         self.blocks.push(block.clone());
         self.view.publish_sealed(&self.blocks, &block);
         // Synced, renamed and the directory synced: the block is durable,
         // so its decoded claims may now leave memory (D-050-51).
         block.make_evictable(path, layout, &self.cache);
-        // A batch another commit has flushed but not yet published lived on
-        // the bytes just truncated, and it is not in the block: the block
-        // holds published claims only. Write it back, or a checkpoint after
-        // its publish records it as resident in a file that lost it.
-        let mut rewrote = false;
-        for batch in self.held.values().filter(|batch| batch.flushed) {
-            append_records(tail_file, &batch.claims)?;
-            rewrote = true;
-        }
-        if rewrote {
-            tail_file.sync_all()?;
-        }
         Ok(())
+    }
+
+    /// Write back what a seal cleared from the log and no block holds.
+    fn catch_up(&mut self, log: &mut ShardLog) -> io::Result<()> {
+        if !self.log_behind {
+            return Ok(());
+        }
+        // Records the log still has are written twice; open keeps one.
+        let missing: Vec<Claim> = self
+            .tail
+            .claims()
+            .iter()
+            .chain(
+                self.held
+                    .values()
+                    .filter(|batch| batch.flushed)
+                    .flat_map(|batch| &batch.claims),
+            )
+            .cloned()
+            .collect();
+        log.append(&missing)?;
+        log.sync()?;
+        self.log_behind = false;
+        Ok(())
+    }
+
+    /// Fsync the log for a checkpoint: its length and the next block number.
+    pub fn sync(&mut self, log: &mut ShardLog) -> io::Result<(u64, u64)> {
+        self.catch_up(log)?;
+        log.sync()?;
+        Ok((log.len()?, self.next_local))
     }
 
     /// Rebuild the published tag index and scope sets under the current filters (D-050-56).
@@ -208,8 +255,8 @@ impl ShardState {
         self.view.reindex();
     }
 
-    pub fn compact(&mut self, policy: CompactionPolicy, tail_file: &mut File) -> io::Result<()> {
-        self.seal(tail_file)?;
+    pub fn compact(&mut self, policy: CompactionPolicy, log: &mut ShardLog) -> io::Result<()> {
+        self.seal(log)?;
         let rewritten = crate::compaction::rewrite(
             &self.blocks,
             policy,
@@ -241,38 +288,4 @@ impl ShardState {
     fn publish(&self) {
         self.view.publish_full(&self.blocks, self.tail.claims());
     }
-}
-
-/// Append `claims` as length-prefixed records at the end of the tail file.
-/// On a failed write the file is cut back to where it was: later appends
-/// must not land after a torn record, because the tail loader stops at the
-/// first bad record and a checkpoint past it would make the shard
-/// unopenable (H3).
-fn append_records(tail_file: &mut File, claims: &[Claim]) -> io::Result<()> {
-    let start = tail_file.seek(SeekFrom::End(0))?;
-    let written = (|| {
-        for claim in claims {
-            let bytes = crate::claim_codec::encode_claim(claim);
-            let len = u32::try_from(bytes.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32")
-            })?;
-            tail_file.write_all(&len.to_le_bytes())?;
-            tail_file.write_all(&bytes)?;
-        }
-        Ok(())
-    })();
-    if let Err(err) = written {
-        let _ = tail_file.set_len(start);
-        let _ = tail_file.seek(SeekFrom::Start(start));
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn truncate_tail(file: &mut File) -> io::Result<()> {
-    file.set_len(8)?;
-    file.seek(SeekFrom::Start(8))?;
-    file.flush()?;
-    file.sync_all()?;
-    Ok(())
 }

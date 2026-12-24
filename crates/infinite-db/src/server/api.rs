@@ -4,6 +4,10 @@
 //! `Commit` means the batch is durable and visible to the next read on that
 //! connection. Seal, then pass the cut token, for a repeatable cut.
 //! See D-050-18.
+//!
+//! A connection reads the scopes it has a grant for and no others
+//! (D-050-78). A claim in another scope is left out of an answer as if it
+//! were not there, so an answer does not say that it is.
 
 use std::time::Duration;
 
@@ -13,12 +17,13 @@ use infinite_db_vkey::scalar::{BoxQuery, LaneSpan};
 use crate::InfiniteDb;
 use crate::branch::BranchId;
 use crate::claim::Claim;
+use crate::feed::FeedFilter;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::merge::MergeStrategy;
 use crate::presence::Presence;
 use crate::provenance::FrameId;
-use crate::sealed_cut::ReadView;
+use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::VersionVector;
 
 use super::session::Session;
@@ -139,7 +144,7 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
         )),
         Request::Assert(claim) => assert_claim(db, session, *claim),
         Request::Tombstone { id, scope, kind } => {
-            if !session.can_write(scope) {
+            if !session.can_write(scope) || !may_replace(db, session, id) {
                 return Response::Error(ApiError::Unauthorized);
             }
             let mut writer = session.writer();
@@ -169,18 +174,22 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                 }
             }
         }
-        Request::Fetch { id } => Response::Claims(db.fetch(id, ReadView::Live)),
+        Request::Fetch { id } => {
+            let mut claims = db.fetch(id, ReadView::Live);
+            claims.retain(|claim| session.can_read(claim.scope()));
+            Response::Claims(claims)
+        }
         Request::Incident {
             node,
             polarity,
             kind,
         } => match db.incident(node, polarity, kind.as_ref(), ReadView::Live) {
-            Ok(rows) => Response::Ids(rows.into_iter().map(|(id, _)| id).collect()),
+            Ok(rows) => readable_ids(db, session, rows.into_iter().map(|(id, _)| id).collect()),
             Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
         },
         Request::ChartCell { container, cell } => {
             match db.chart_cell(container, &cell, ReadView::Live) {
-                Ok(ids) => Response::Ids(ids),
+                Ok(ids) => readable_ids(db, session, ids),
                 Err(crate::engine_error::EngineError::BehindRetention { .. }) => {
                     Response::Error(ApiError::BehindRetention)
                 }
@@ -199,7 +208,7 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                     .collect(),
             };
             match db.chart_box(container, &region, ReadView::Live) {
-                Ok(ids) => Response::Ids(ids),
+                Ok(ids) => readable_ids(db, session, ids),
                 Err(crate::engine_error::EngineError::BehindRetention { .. }) => {
                     Response::Error(ApiError::BehindRetention)
                 }
@@ -208,6 +217,7 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
         }
         Request::Presence { id, token } => match require_cut(session, token) {
             Ok(cut) => match db.presence(id, &cut) {
+                Ok(_) if hidden(db, session, id, &cut) => Response::Presence(Presence::Silent),
                 Ok(presence) => Response::Presence(presence),
                 Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
             },
@@ -219,6 +229,7 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
             kind,
             token,
         } => match require_cut(session, token) {
+            Ok(_) if !session.can_read(scope) => Response::Error(ApiError::Unauthorized),
             Ok(cut) => match db.iterate_kind(frame, scope, &kind, &cut) {
                 Ok(claims) => Response::Claims(claims),
                 Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
@@ -231,24 +242,28 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
             },
             Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
         },
-        Request::Subscribe { cursor, limit } => match db.subscribe(&cursor) {
-            Ok(mut stream) => {
-                let count = if limit == 0 {
-                    usize::MAX
-                } else {
-                    limit as usize
-                };
-                Response::Feed(stream.next_chunk(count))
+        Request::Subscribe { cursor, limit } => {
+            match db.subscribe_where(&cursor, FeedFilter::scopes(session.readable_scopes())) {
+                Ok(mut stream) => {
+                    let count = if limit == 0 {
+                        usize::MAX
+                    } else {
+                        limit as usize
+                    };
+                    Response::Feed(stream.next_chunk(count))
+                }
+                Err(crate::feed::FeedError::BehindRetention { .. }) => {
+                    Response::Error(ApiError::BehindRetention)
+                }
+                Err(crate::feed::FeedError::NotCaughtUp) => Response::Error(ApiError::Rejected(
+                    "feed index did not catch up before the deadline".into(),
+                )),
             }
-            Err(crate::feed::FeedError::BehindRetention { .. }) => {
-                Response::Error(ApiError::BehindRetention)
-            }
-            Err(crate::feed::FeedError::NotCaughtUp) => Response::Error(ApiError::Rejected(
-                "feed index did not catch up before the deadline".into(),
-            )),
-        },
+        }
         Request::Fork { name, scopes } => {
-            if !session.can_manage_branches() {
+            if !session.can_manage_branches()
+                || !scopes.iter().all(|scope| session.can_read(*scope))
+            {
                 return Response::Error(ApiError::Unauthorized);
             }
             match db.fork_branch(&name, scopes.into_iter().collect()) {
@@ -258,6 +273,20 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
         }
         Request::Merge { branch, strategy } => {
             if !session.can_manage_branches() {
+                return Response::Error(ApiError::Unauthorized);
+            }
+            // A merge writes what the branch wrote.
+            let view = match db.branch_view(branch) {
+                Ok(view) => view,
+                Err(err) => return Response::Error(ApiError::Rejected(err.to_string())),
+            };
+            let allowed = view.changed().all(|id| {
+                view.revisions(id)
+                    .iter()
+                    .all(|claim| session.can_write(claim.scope()))
+                    && may_replace(db, session, id)
+            });
+            if !allowed {
                 return Response::Error(ApiError::Unauthorized);
             }
             match db.merge_branch(branch, strategy) {
@@ -270,8 +299,33 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
     }
 }
 
+/// Whether `session` may write a new revision of `id`: the claim that is
+/// there now, if any, must be in a scope it can write. Without this a claim
+/// in one's own scope could replace anyone's by using its id.
+fn may_replace(db: &InfiniteDb, session: &Session, id: NodeId) -> bool {
+    db.inner()
+        .latest_scope(id)
+        .is_none_or(|scope| session.can_write(scope))
+}
+
+fn readable_ids(db: &InfiniteDb, session: &Session, mut ids: Vec<NodeId>) -> Response {
+    ids.retain(|id| {
+        db.inner()
+            .latest_scope(*id)
+            .is_some_and(|scope| session.can_read(scope))
+    });
+    Response::Ids(ids)
+}
+
+/// Whether what `cut` holds for `id` is in a scope `session` cannot read.
+fn hidden(db: &InfiniteDb, session: &Session, id: NodeId, cut: &SealedCut) -> bool {
+    db.fetch(id, ReadView::Sealed(cut))
+        .last()
+        .is_some_and(|claim| !session.can_read(claim.scope()))
+}
+
 fn assert_claim(db: &InfiniteDb, session: &Session, claim: Claim) -> Response {
-    if !session.can_write(claim.scope()) {
+    if !session.can_write(claim.scope()) || !may_replace(db, session, claim.id()) {
         return Response::Error(ApiError::Unauthorized);
     }
     let mut writer = session.writer();
@@ -298,10 +352,7 @@ fn ensure_writer<'a>(
     Ok(slot.as_ref().expect("writer was just installed"))
 }
 
-fn require_cut(
-    session: &Session,
-    token: Option<u128>,
-) -> Result<crate::sealed_cut::SealedCut, Response> {
+fn require_cut(session: &Session, token: Option<u128>) -> Result<SealedCut, Response> {
     let Some(token) = token else {
         return Err(Response::Error(ApiError::CutRequired));
     };

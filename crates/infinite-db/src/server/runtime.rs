@@ -146,6 +146,7 @@ struct Connection {
 
 impl Connection {
     async fn serve(self, mut stream: TcpStream) -> io::Result<()> {
+        stream.set_nodelay(true)?;
         let grants = match &self.auth {
             None => self.grants.clone(),
             Some(auth) => match self.authenticate(&mut stream, auth).await? {
@@ -227,6 +228,7 @@ impl Connection {
 
 pub async fn client_roundtrip(addr: SocketAddr, request: Request) -> io::Result<Response> {
     let mut stream = TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
     write_request_async(&mut stream, &request).await?;
     read_response_async(&mut stream).await
 }

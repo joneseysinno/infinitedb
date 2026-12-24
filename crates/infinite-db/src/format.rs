@@ -20,6 +20,12 @@ pub const FORMAT_VERSION_V8: u32 = 8;
 /// opened with `OpenOptions::block_compression = Some(true)`.
 pub const FORMAT_VERSION_V9: u32 = 9;
 
+/// Format 9 plus checksums on every record of a shard's tail log and on the
+/// small state files (D-050-76). New databases start here; an older one
+/// moves here only when opened with `OpenOptions::log_checksums =
+/// Some(true)`.
+pub const FORMAT_VERSION_V10: u32 = 10;
+
 const FILE_NAME: &str = "format_version.bin";
 
 fn marker(root: &Path) -> std::path::PathBuf {
@@ -47,7 +53,7 @@ pub fn read_format(root: &Path) -> io::Result<Option<u32>> {
 pub fn ensure_v6(root: &Path) -> io::Result<()> {
     if matches!(
         read_format(root)?,
-        Some(FORMAT_VERSION_V6..=FORMAT_VERSION_V9)
+        Some(FORMAT_VERSION_V6..=FORMAT_VERSION_V10)
     ) {
         return Ok(());
     }
@@ -77,6 +83,95 @@ pub fn ensure_v9(root: &Path) -> io::Result<()> {
         return Ok(());
     }
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V9.to_le_bytes())
+}
+
+/// Whether the database at `root` checksums its logs and state files.
+pub(crate) fn is_checked(root: &Path) -> io::Result<bool> {
+    Ok(read_format(root)?.is_some_and(|found| found >= FORMAT_VERSION_V10))
+}
+
+fn pending_checks(root: &Path) -> std::path::PathBuf {
+    root.join("meta").join("checksums.pending")
+}
+
+/// Write format 10, so an older build refuses the database from here on.
+/// Until [`finish_checks`], files without a checksum are still accepted, so
+/// a crash in the middle leaves a database that opens and carries on.
+pub(crate) fn begin_checks(root: &Path) -> io::Result<()> {
+    if is_checked(root)? {
+        return Ok(());
+    }
+    crate::fsio::write_atomic(&pending_checks(root), &[])?;
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V10.to_le_bytes())
+}
+
+/// Whether files from before format 10 are still being rewritten.
+pub(crate) fn checks_pending(root: &Path) -> bool {
+    pending_checks(root).exists()
+}
+
+/// Every file has its checksum.
+pub(crate) fn finish_checks(root: &Path) -> io::Result<()> {
+    crate::fsio::remove_file(&pending_checks(root)).map(|_| ())
+}
+
+const STATE_TAG: &[u8; 8] = b"IDB_SUM1";
+const STATE_SUM: usize = 8;
+
+/// Replace the state file `path` of the database at `root`. From format 10
+/// it ends in a checksum and a tag that says so.
+pub(crate) fn write_state(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if !is_checked(root)? {
+        return crate::fsio::write_atomic(path, bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + STATE_SUM + STATE_TAG.len());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&blake3::hash(bytes).as_bytes()[..STATE_SUM]);
+    out.extend_from_slice(STATE_TAG);
+    crate::fsio::write_atomic(path, &out)
+}
+
+/// What [`write_state`] was given, once its checksum agrees.
+pub(crate) fn read_state(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = fs::read(path)?;
+    let damaged = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} {what}", path.display()),
+        )
+    };
+    if !bytes.ends_with(STATE_TAG) {
+        if is_checked(root)? && !checks_pending(root) {
+            return Err(damaged("is damaged: its checksum is missing"));
+        }
+        return Ok(bytes);
+    }
+    let Some(body) = bytes.len().checked_sub(STATE_TAG.len() + STATE_SUM) else {
+        return Err(damaged("is damaged: it is cut short"));
+    };
+    if blake3::hash(&bytes[..body]).as_bytes()[..STATE_SUM] != bytes[body..body + STATE_SUM] {
+        return Err(damaged("is damaged: its checksum does not match"));
+    }
+    bytes.truncate(body);
+    Ok(bytes)
+}
+
+/// Give the state files from before format 10 their checksums.
+pub(crate) fn check_state_files(root: &Path) -> io::Result<()> {
+    let mut paths = vec![
+        crate::persisted_counters::counters_path(root),
+        root.join("branches").join("registry.bin"),
+        root.join("meta").join(SYSTEM_KINDS_FILE),
+        crate::replica::replica_path(root),
+        crate::replica::WriterMap::path(root),
+    ];
+    paths.extend(crate::snapshot_store::snapshot_paths(root)?);
+    for path in paths {
+        if path.exists() {
+            write_state(root, &path, &read_state(root, &path)?)?;
+        }
+    }
+    Ok(())
 }
 
 const SHARD_COUNT_FILE: &str = "shard_count.bin";
@@ -145,7 +240,7 @@ pub(crate) fn settle_system_kind_names(
     use crate::storage_error::StorageError;
     let path = root.join("meta").join(SYSTEM_KINDS_FILE);
     let stored = if path.exists() {
-        let bytes = fs::read(&path)?;
+        let bytes = read_state(root, &path)?;
         let [byte] = bytes.as_slice() else {
             return Err(StorageError::Corrupt(
                 "system_kinds.bin must be 1 byte".into(),
@@ -172,7 +267,7 @@ pub(crate) fn settle_system_kind_names(
                     requested,
                 });
             }
-            crate::fsio::write_atomic(&path, &[requested.to_byte()])?;
+            write_state(root, &path, &[requested.to_byte()])?;
             Ok(requested)
         }
     }

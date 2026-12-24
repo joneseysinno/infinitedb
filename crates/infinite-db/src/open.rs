@@ -22,7 +22,7 @@ use crate::error_record::{
     ERROR_SCOPE, ErrorKind, ErrorRecordEntry, OperationErrorRecord, OperationRevisionRange,
 };
 use crate::error_record_codec::encode_error_record;
-use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V9};
+use crate::format::{self, FORMAT_VERSION_V6, FORMAT_VERSION_V10};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
@@ -34,10 +34,10 @@ use crate::session_wal::{
     HEADER_LEN, SessionWalFrame, SessionWalReader, SessionWalWriter, list_session_wal_ids,
 };
 use crate::session_wal_store::SessionWalStore;
+use crate::shard_log::{self, LogFormat, ShardLog, shard_path};
 use crate::snapshot_store;
 use crate::storage_error::StorageError;
 use crate::timed_fast_path::TimedFastPathPolicy;
-use crate::write_queue::{append_claims, load_shard_tolerant, shard_path, truncate_shard};
 
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -116,6 +116,14 @@ pub struct OpenOptions {
     /// longer open it. `Some(false)` creates a database with plain blocks;
     /// once a database compresses, it keeps compressing.
     pub block_compression: Option<bool>,
+    /// Checksum every record of the shards' tail logs and the small state
+    /// files, so that damage is reported and not read as data (D-050-76).
+    /// `None` (the default): a new database does, an existing one stays as
+    /// it is. `Some(true)` rewrites an existing database's logs once, at
+    /// this open, and moves it to format 10, which builds before 0.7.0
+    /// refuse. Format 10 also compresses new blocks. `Some(false)` never
+    /// takes checksums away.
+    pub log_checksums: Option<bool>,
     /// Threads and cache to share with other open databases (D-050-70).
     /// `None` (the default) starts threads for this one alone. With a
     /// runtime, `io_threads` is ignored, `index_partitions` says how the
@@ -141,6 +149,7 @@ impl Default for OpenOptions {
             index_memory_bytes: None,
             system_kind_names: None,
             block_compression: None,
+            log_checksums: None,
             index_partitions: 0,
             durability_window: None,
             io_threads: 0,
@@ -166,10 +175,10 @@ pub(crate) struct Recovered {
 pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
     if root.exists() {
         if let Some(found) = format::read_format(root)? {
-            if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V9).contains(&found) {
+            if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V10).contains(&found) {
                 return Err(StorageError::UnsupportedFormat {
                     found,
-                    supported: FORMAT_VERSION_V9,
+                    supported: FORMAT_VERSION_V10,
                 }
                 .into());
             }
@@ -180,6 +189,16 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     format::ensure_v6(root)?;
     if options.block_compression.unwrap_or(creating) {
         format::ensure_v9(root)?;
+    }
+    // Format 10 includes 9, so a caller that wants no compression gets no
+    // checksums either unless it asks for them.
+    let checked = creating && options.block_compression != Some(false);
+    if options.log_checksums.unwrap_or(checked) {
+        format::begin_checks(root)?;
+    }
+    let adding_checks = format::checks_pending(root);
+    if adding_checks {
+        format::check_state_files(root)?;
     }
     crate::checkpoint::discard_tmp(root);
     crate::commit_log::discard_tmp(root);
@@ -225,19 +244,28 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
             // A durability window wrote tails before their logs were
             // durable. Past the checkpoint, the cut logs are the truth:
             // drop the tail there and let replay rebuild it (D-050-52).
-            let keep = synced.unwrap_or(crate::write_queue::SHARD_MAGIC.len() as u64);
-            if fs::metadata(&path).is_ok_and(|meta| meta.len() > keep) {
-                truncate_shard(&path, keep)?;
+            // A log that already got its checksums was cut before that.
+            let keep = synced.unwrap_or(shard_log::MAGIC_LEN);
+            let cut = adding_checks && shard_log::is_checked(&path)?;
+            if !cut && fs::metadata(&path).is_ok_and(|meta| meta.len() > keep) {
+                shard_log::truncate(&path, keep)?;
             }
         }
-        let (mut tail, valid_len) = load_shard_tolerant(&path, id, synced)?;
+        let loaded = shard_log::load(&path, id, synced)?;
+        let mut tail = loaded.claims;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        if valid_len < file_len {
-            truncate_shard(&path, valid_len)?;
+        if loaded.end < file_len {
+            shard_log::truncate(&path, loaded.end)?;
+        }
+        if loaded.format == Some(LogFormat::Plain) && adding_checks {
+            shard_log::rewrite_checked(&path, &tail)?;
         }
         tail.retain(|claim| present.insert(claim.residence_key()));
         debug_assert_eq!(tails.len(), index);
         tails.push(tail);
+    }
+    if adding_checks {
+        format::finish_checks(root)?;
     }
     let store = SessionWalStore::open(root.to_path_buf(), options.replication);
     let watermarks = SessionWatermarks::open(root)?;
@@ -292,11 +320,14 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
 
     // Shards and `commits.bin` become durable before the WAL is truncated.
     // A crash between those steps still has the WAL as the recovery source.
+    let log_format = LogFormat::of_database(root)?;
     for (index, claims) in fresh.iter().enumerate() {
-        append_claims(
-            &shard_path(root, usize::from(router.shard_id(index))),
-            claims,
-        )?;
+        if !claims.is_empty() {
+            let path = shard_path(root, usize::from(router.shard_id(index)));
+            let mut log = ShardLog::open(&path, log_format)?;
+            log.append(claims)?;
+            log.sync()?;
+        }
     }
     let commits_floor = if converted_v1 {
         None
@@ -309,6 +340,9 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     }
     for (sid, revision) in sealed_sessions {
         note_session(&mut highest, sid, revision);
+    }
+    for revision in highest.values() {
+        watermarks.stamp_floor().raise(revision.stamp());
     }
     let next_commit_seq = rebuild_commit_log(root, &wal_commits, commits_floor, &highest)?;
     for session in recovered_sessions {

@@ -279,3 +279,22 @@ fn hello_without_auth_is_rejected_and_grants_stay_the_bind_grants() {
         ));
     });
 }
+
+#[test]
+fn a_request_does_not_wait_for_a_delayed_acknowledgement() {
+    let (addr, _db) = serve(ServerConfig::default(), admin_grants(&[1]));
+    Runtime::new().unwrap().block_on(async {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let started = std::time::Instant::now();
+        for id in 0..50 {
+            let id = NodeId::from_raw(id);
+            assert_eq!(
+                call(&mut stream, Request::Fetch { id }).await,
+                Response::Claims(Vec::new())
+            );
+        }
+        // Replies sent in two writes took about 44 ms each.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "50 lookups took {took:?}");
+    });
+}

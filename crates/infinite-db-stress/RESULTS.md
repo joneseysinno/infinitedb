@@ -4,6 +4,23 @@ infinite-db main at `d210e0e` (0.7.0 and reader 0.3.0, unpublished), one cloud
 machine with 4 CPUs, 15 GB of memory and a virtual disk. Mostly single runs:
 trust the growth and the yes/no answers more than exact times.
 
+**Update, same day.** The four problems under "Wrong or lost data", the 44 ms
+wait and the commit freezes are fixed (D-050-74 to D-050-79). The text below
+is as measured before. The same commands afterwards, single runs:
+
+| Test | Before | After |
+| --- | --- | --- |
+| Full disk, room again, carry on (12 MB) | 11,712 of 82,355 claims lost | 0 of 78,162 |
+| Bit flips in shard logs, unreported harm | 29 of 48 | 0 of 48, all refused |
+| Company 0 asks for company 1's claim | gets it | gets nothing |
+| Edit after a day-fast clock | hidden | seen |
+| One lookup over TCP | 44 ms | 0.09 ms |
+| Longest pause, 70,000 one-session commits | 411 ms | 34 ms |
+| Noisy neighbour, a database each: p99 save | 160 ms | 82 ms |
+
+Still open: a noisy company on one shared database (p99 near 1 s), and silent
+connections that use up a server's slots.
+
 ## Wrong or lost data
 
 1. **A full disk can lose saved commits for good.** `Shard::seal` takes the

@@ -6,7 +6,7 @@
 //! Each session's record sits behind that session's mutex. The map lock is
 //! taken to find the record, not to append a claim.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -117,6 +117,10 @@ pub struct SessionWalStore {
     /// Sessions whose WAL holds a durable intent that is not yet on the shards.
     /// Checkpoint must not truncate or gc these logs.
     retain_wal: Mutex<BTreeSet<u32>>,
+    /// Closed sessions whose log a checkpoint has yet to cover.
+    closed: Mutex<Vec<SessionId>>,
+    /// Closed sessions whose log a checkpoint covers: files to delete.
+    covered: Mutex<VecDeque<SessionId>>,
     policy: ReplicationGatePolicy,
     defer_persist: bool,
 }
@@ -146,6 +150,8 @@ impl SessionWalStore {
             writers: Mutex::new(BTreeMap::new()),
             held: Mutex::new(BTreeSet::new()),
             retain_wal: Mutex::new(BTreeSet::new()),
+            closed: Mutex::new(Vec::new()),
+            covered: Mutex::new(VecDeque::new()),
             policy,
             defer_persist: policy == ReplicationGatePolicy::NotApplicable,
         });
@@ -290,11 +296,9 @@ impl SessionWalStore {
     }
 
     pub fn truncate_live_wals(&self) -> io::Result<()> {
-        let writers: Vec<_> = unwrap_lock(&self.writers)
-            .iter()
-            .filter_map(|(id, writer)| writer.upgrade().map(|writer| (*id, writer)))
-            .collect();
-        for (id, writer) in writers {
+        // Sessions that closed leave a dead entry each.
+        unwrap_lock(&self.writers).retain(|_, writer| writer.strong_count() > 0);
+        for (id, writer) in self.live_writers() {
             if self.is_held(SessionId(id)) || self.is_retained(SessionId(id)) {
                 continue;
             }
@@ -324,6 +328,13 @@ impl SessionWalStore {
 
     pub fn mark_idle(&self, session: SessionId) {
         unwrap_lock(&self.live).remove(&session.0);
+    }
+
+    /// `session` closed and its log stays, until a checkpoint covers it.
+    pub(crate) fn note_closed(&self, session: SessionId) {
+        if self.defer_persist {
+            unwrap_lock(&self.closed).push(session);
+        }
     }
 
     pub fn is_live(&self, session: SessionId) -> bool {
@@ -386,58 +397,60 @@ impl SessionWalStore {
         Ok(removed)
     }
 
-    /// After a checkpoint, delete idle logs whose last frame is an intent.
-    /// A durable tail with no intent stays so reopen can record
-    /// `InterruptedSessionIntent`.
-    pub fn gc_checkpointed_logs(&self) -> io::Result<()> {
-        let dir = self.root.join("sessions");
-        if !dir.exists() {
-            return Ok(());
-        }
-        let quarantined = self.quarantined();
+    /// A checkpoint is written: the logs closed so far are covered by it.
+    /// Called with the commit gate held, so it only moves ids. The files go
+    /// afterwards, in [`Self::drop_covered_logs`] (D-050-77).
+    pub(crate) fn cover_closed_logs(&self) {
+        let closed = std::mem::take(&mut *unwrap_lock(&self.closed));
+        unwrap_lock(&self.covered).extend(closed);
+    }
+
+    /// Delete up to `limit` logs a checkpoint covers. A crash before that
+    /// leaves them to recovery, which finds their claims on the shards and
+    /// deletes them.
+    pub(crate) fn drop_covered_logs(&self, limit: usize) -> io::Result<()> {
         let mut removed_any = false;
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            let Some(stem) = text.strip_suffix(".wal") else {
-                continue;
+        for _ in 0..limit {
+            let Some(session) = unwrap_lock(&self.covered).pop_front() else {
+                break;
             };
-            let Ok(id) = stem.parse::<u32>() else {
-                continue;
-            };
-            if quarantined.contains_key(&id) {
-                continue;
-            }
-            let session = SessionId(id);
-            if self.is_live(session) || self.is_held(session) || self.is_retained(session) {
-                continue;
-            }
-            let frames = match crate::session_wal::SessionWalReader::open(&self.root, session)
-                .and_then(|reader| reader.read_committed_frames())
-            {
-                Ok(frames) => frames,
+            match self.drop_covered_log(session) {
+                Ok(removed) => removed_any |= removed,
                 Err(err) => {
-                    return Err(io::Error::new(
-                        err.kind(),
-                        format!("session {id} wal unreadable during gc: {err}"),
-                    ));
+                    unwrap_lock(&self.covered).push_back(session);
+                    return Err(err);
                 }
-            };
-            // Header-only logs are finished. An unreadable log is not empty.
-            let finished = frames.is_empty()
-                || matches!(
-                    frames.last(),
-                    Some(crate::session_wal::SessionWalFrame::Intent(_))
-                );
-            if finished && self.remove_log_files_unsynced(session).unwrap_or(false) {
-                removed_any = true;
             }
         }
-        if removed_any {
-            crate::fsio::sync_dir(&dir)?;
+        if removed_any && limit == usize::MAX {
+            crate::fsio::sync_dir(&self.root.join("sessions"))?;
         }
         Ok(())
+    }
+
+    /// Delete the log of `session` unless reopen needs it: a commit in it is
+    /// not on the shards, or claims after its last intent are to be reported
+    /// (`InterruptedSessionIntent`). One that cannot be read is kept.
+    fn drop_covered_log(&self, session: SessionId) -> io::Result<bool> {
+        if self.is_retained(session) {
+            return Ok(false);
+        }
+        let frames = crate::session_wal::SessionWalReader::open(&self.root, session)
+            .and_then(|reader| reader.read_committed_frames())
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("session {} wal unreadable during gc: {err}", session.0),
+                )
+            })?;
+        let committed = matches!(
+            frames.last(),
+            None | Some(crate::session_wal::SessionWalFrame::Intent(_))
+        );
+        if !committed {
+            return Ok(false);
+        }
+        self.remove_log_files_unsynced(session)
     }
 
     /// After recovery, drop finished logs. Quarantined files stay.

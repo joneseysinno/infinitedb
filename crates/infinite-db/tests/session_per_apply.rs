@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use infinite_db::session_wal::{HEADER_LEN, TEST_WAL_FSYNC_COUNT};
-use infinite_db::{Claim, Database, Kind, NodeId, ReadView, RevisionId, SpaceId};
+use infinite_db::{Claim, Database, Kind, NodeId, OpenOptions, ReadView, RevisionId, SpaceId};
 
 fn member(id: u128) -> Claim {
     Claim::new(
@@ -143,4 +143,37 @@ fn a_log_that_never_synced_reads_as_empty() {
         .filter(|name| name.starts_with("90"))
         .collect();
     assert!(left.is_empty(), "never-synced logs left behind: {left:?}");
+}
+
+#[test]
+fn commits_delete_covered_session_logs_a_few_at_a_time() {
+    let _serial = SERIAL.lock().unwrap_or_else(|held| held.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_with(
+        dir.path(),
+        OpenOptions {
+            checkpoint_commits: 50,
+            checkpoint_overhead: None,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let logs = || {
+        std::fs::read_dir(dir.path().join("sessions"))
+            .unwrap()
+            .count()
+    };
+    let mut before = 0;
+    for id in 0..500 {
+        let session = db.open_session().unwrap();
+        db.assert_claim(&session, member(id)).unwrap();
+        db.commit(&session).unwrap();
+        drop(session);
+        let now = logs();
+        assert!(before <= now + 2, "commit {id} deleted {}", before - now);
+        assert!(now <= 101, "{now} logs are waiting after commit {id}");
+        before = now;
+    }
+    db.checkpoint().unwrap();
+    assert_eq!(logs(), 0, "an explicit checkpoint deletes them all");
 }

@@ -4,149 +4,28 @@
 //! its sealed blocks. Writers only send on this shard's channel. Readers load
 //! the published view and do not take the queue.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::claim::Claim;
-use crate::claim_codec::{decode_claim, encode_claim};
 use crate::group_commit::{
     CommitOneResult, IoCommand, MAX_GROUP_BYTES, MAX_GROUP_FRAMES, drain_write_group,
 };
 use crate::ids::NodeId;
 use crate::lock_audit::{LockSite, note_lock, unwrap_lock};
 use crate::shard::ShardState;
+use crate::shard_log::{LogFormat, ShardLog, shard_path};
 use crate::shard_view::{ShardViewHandle, claims_for};
-
-pub(crate) const SHARD_MAGIC: &[u8; 8] = b"IDB_SHRD";
 
 /// `NodeId` bytes mixed into a shard slot. Stable for a given `n`.
 pub fn shard_index(id: NodeId, shard_count: usize) -> usize {
     debug_assert!(shard_count > 0);
     let mixed = id.raw().wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (mixed as usize) % shard_count
-}
-
-pub(crate) fn shard_path(root: &Path, index: usize) -> PathBuf {
-    root.join("shards").join(format!("{index}.log"))
-}
-
-/// Decode shard records until the first incomplete, empty, or undecodable
-/// record. A stop at or past `synced_len` (or with no checkpoint) is a torn
-/// tail. A stop below `synced_len` is corruption.
-pub(crate) fn load_shard_tolerant(
-    path: &Path,
-    index: u16,
-    synced_len: Option<u64>,
-) -> io::Result<(Vec<Claim>, u64)> {
-    if !path.exists() {
-        return Ok((Vec::new(), 0));
-    }
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    if file_len == 0 {
-        return finish_shard_load(index, synced_len, Vec::new(), 0);
-    }
-    let mut magic = [0u8; 8];
-    if file.read_exact(&mut magic).is_err() || &magic != SHARD_MAGIC {
-        if file_len < 8 {
-            return finish_shard_load(index, synced_len, Vec::new(), 0);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "shard log magic mismatch",
-        ));
-    }
-    let mut out = Vec::new();
-    let mut offset = 8u64;
-    loop {
-        let record_start = offset;
-        let mut len_buf = [0u8; 4];
-        match file.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                return finish_shard_load(index, synced_len, out, record_start);
-            }
-            Err(err) => return Err(err),
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        // Bound the length by the bytes left before allocating for it (M6).
-        if len == 0 || len as u64 > file_len.saturating_sub(record_start + 4) {
-            return finish_shard_load(index, synced_len, out, record_start);
-        }
-        let mut buf = vec![0u8; len];
-        if file.read_exact(&mut buf).is_err() {
-            return finish_shard_load(index, synced_len, out, record_start);
-        }
-        match decode_claim(&buf) {
-            Ok(claim) => {
-                out.push(claim);
-                offset = record_start + 4 + len as u64;
-            }
-            Err(_) => {
-                return finish_shard_load(index, synced_len, out, record_start);
-            }
-        }
-    }
-}
-
-fn finish_shard_load(
-    index: u16,
-    synced_len: Option<u64>,
-    claims: Vec<Claim>,
-    stop: u64,
-) -> io::Result<(Vec<Claim>, u64)> {
-    if let Some(floor) = synced_len {
-        if stop < floor {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("shard {index} corrupt below its checkpointed length"),
-            ));
-        }
-    }
-    Ok((claims, stop))
-}
-
-pub(crate) fn truncate_shard(path: &Path, len: u64) -> io::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(len)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn append_claims(path: &Path, claims: &[Claim]) -> io::Result<()> {
-    if claims.is_empty() {
-        return Ok(());
-    }
-    let (mut file, created) = crate::fsio::open_or_create(path)?;
-    if file.metadata()?.len() == 0 {
-        file.write_all(SHARD_MAGIC)?;
-    }
-    if created {
-        crate::fsio::sync_parent(path)?;
-    }
-    file.seek(SeekFrom::End(0))?;
-    for claim in claims {
-        write_claim(&mut file, claim)?;
-    }
-    file.sync_all()?;
-    Ok(())
-}
-
-fn write_claim(file: &mut File, claim: &Claim) -> io::Result<()> {
-    let bytes = encode_claim(claim);
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "claim encoding exceeds u32"))?;
-    file.write_all(&len.to_le_bytes())?;
-    file.write_all(&bytes)?;
-    Ok(())
 }
 
 fn broken() -> io::Error {
@@ -166,7 +45,7 @@ impl Pending {
 struct Actor {
     rx: Receiver<IoCommand>,
     state: ShardState,
-    file: File,
+    log: ShardLog,
     interval: Duration,
     carried: Option<IoCommand>,
 }
@@ -405,15 +284,7 @@ impl ShardQueue {
         filters: crate::shard_view::ViewFilters,
     ) -> io::Result<Arc<Self>> {
         let path = shard_path(root, index);
-        let (mut file, created) = crate::fsio::open_or_create(&path)?;
-        if file.metadata()?.len() == 0 {
-            file.write_all(SHARD_MAGIC)?;
-            file.sync_all()?;
-        }
-        if created {
-            crate::fsio::sync_parent(&path)?;
-        }
-        file.seek(SeekFrom::End(0))?;
+        let log = ShardLog::open(&path, LogFormat::of_database(root)?)?;
         let view = Arc::new(ShardViewHandle::with_filters(filters));
         let mut state = ShardState::open(
             root,
@@ -431,7 +302,7 @@ impl ShardQueue {
             actor: Mutex::new(Some(Actor {
                 rx,
                 state,
-                file,
+                log,
                 interval,
                 carried: None,
             })),
@@ -624,7 +495,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
     let Actor {
         rx,
         state,
-        file,
+        log,
         interval,
         carried,
     } = actor;
@@ -658,7 +529,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 continue;
             }
             IoCommand::FlushHold { token, sync, done } => {
-                let _ = done.send(state.flush_held(token, file, sync));
+                let _ = done.send(state.flush_held(token, log, sync));
                 continue;
             }
             IoCommand::PublishHold { token, done } => {
@@ -670,7 +541,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
             }
             IoCommand::MaybeSeal { done } => {
                 let result = if state.should_seal() {
-                    state.seal(file)
+                    state.seal(log)
                 } else {
                     Ok(())
                 };
@@ -684,7 +555,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 done,
             } => {
                 state.hold(token, claims);
-                let published = state.flush_held(token, file, sync);
+                let published = state.flush_held(token, log, sync);
                 if published.is_err() {
                     state.abort_held(token);
                     let _ = done.send(CommitOneResult {
@@ -697,7 +568,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 // can see half of it, and no publish gate is needed.
                 state.publish_held(token);
                 let seal_error = if state.should_seal() {
-                    state.seal(file).err()
+                    state.seal(log).err()
                 } else {
                     None
                 };
@@ -718,7 +589,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                 let mut failed: Option<io::Error> = None;
                 let mut accepted = Vec::with_capacity(group.claims.len());
                 for claim in group.claims {
-                    if let Err(err) = write_claim(file, &claim) {
+                    if let Err(err) = log.append(std::slice::from_ref(&claim)) {
                         failed = Some(err);
                         break;
                     }
@@ -728,7 +599,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                     state.push_all(accepted);
                 }
                 if failed.is_none() && state.should_seal() {
-                    if let Err(err) = state.seal(file) {
+                    if let Err(err) = state.seal(log) {
                         failed = Some(err);
                     }
                 }
@@ -736,10 +607,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                     Some(IoCommand::Sync { done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => file
-                                .sync_all()
-                                .and_then(|()| file.seek(SeekFrom::End(0)))
-                                .map(|len| (len, state.next_block())),
+                            None => state.sync(log),
                         };
                         let _ = done.send(result);
                         false
@@ -747,7 +615,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                     Some(IoCommand::Seal { done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => state.seal(file),
+                            None => state.seal(log),
                         };
                         let _ = done.send(result);
                         false
@@ -781,7 +649,7 @@ fn turn(actor: &mut Actor, budget: usize) -> Turn {
                     Some(IoCommand::Compact { policy, done }) => {
                         let result = match failed.take() {
                             Some(err) => Err(err),
-                            None => state.compact(policy, file),
+                            None => state.compact(policy, log),
                         };
                         let _ = done.send(result);
                         false
@@ -914,7 +782,9 @@ mod tests {
             assert!(live.contains(&100), "{live:?}");
         }
         // Reopen the shard from disk alone.
-        let (tail, _) = load_shard_tolerant(&shard_path(dir.path(), 0), 0, None).unwrap();
+        let tail = crate::shard_log::load(&shard_path(dir.path(), 0), 0, None)
+            .unwrap()
+            .claims;
         let queue = ShardQueue::spawn(
             dir.path(),
             0,
