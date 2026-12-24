@@ -253,9 +253,11 @@ fn a_torn_commit_is_left_out_and_written_over() {
         let db = open(&dir);
         let view = db.branch_view(branch).unwrap();
         assert_eq!(view.changed().collect::<Vec<_>>(), [id(1)]);
+        assert!(db.inner().torn_branch_logs()[&branch].contains("ends early"));
         commit_on(&db, branch, vec![step(4, 0, &[])]);
         drop(db);
         let db = open(&dir);
+        assert!(db.inner().torn_branch_logs().is_empty());
         let view = db.branch_view(branch).unwrap();
         assert_eq!(view.changed().collect::<Vec<_>>(), [id(1), id(4)]);
     }
@@ -264,6 +266,107 @@ fn a_torn_commit_is_left_out_and_written_over() {
     damaged[whole as usize - 1] ^= 1;
     std::fs::write(&path, &damaged).unwrap();
     assert!(InfiniteDb::open(dir.path()).is_err());
+}
+
+/// D-050-86.
+#[test]
+fn a_damaged_last_commit_is_reported_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let branch = fork(&db, "what if");
+    let other = fork(&db, "fine");
+    commit_on(&db, other, vec![step(9, 0, &[])]);
+    commit_on(&db, branch, vec![step(1, 0, &[])]);
+    let path = dir.path().join(format!("branches/{}.ovl", branch.0));
+    let whole = std::fs::metadata(&path).unwrap().len() as usize;
+    commit_on(&db, branch, vec![step(2, 0, &[])]);
+    drop(db);
+    let full = std::fs::read(&path).unwrap();
+    for at in whole..full.len() {
+        let mut damaged = full.clone();
+        damaged[at] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        // Reading does not change the log, so every open says so.
+        for _ in 0..2 {
+            let db = open(&dir);
+            let torn = db.inner().torn_branch_logs();
+            assert_eq!(torn.keys().collect::<Vec<_>>(), [&branch], "byte {at}");
+            let view = db.branch_view(branch).unwrap();
+            assert_eq!(view.changed().collect::<Vec<_>>(), [id(1)]);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+    let copy = |n| {
+        dir.path()
+            .join(format!("branches/{}.ovl.damaged{n}", branch.0))
+    };
+    assert!(!copy(1).exists());
+    let damaged = std::fs::read(&path).unwrap();
+    let db = open(&dir);
+    commit_on(&db, branch, vec![step(3, 0, &[])]);
+    commit_on(&db, branch, vec![step(4, 0, &[])]);
+    assert_eq!(std::fs::read(copy(1)).unwrap(), damaged);
+    assert!(!copy(2).exists());
+    drop(db);
+    let db = open(&dir);
+    assert!(db.inner().torn_branch_logs().is_empty());
+    let view = db.branch_view(branch).unwrap();
+    assert_eq!(view.changed().collect::<Vec<_>>(), [id(1), id(3), id(4)]);
+    db.drop_branch(branch).unwrap();
+    assert!(!copy(1).exists());
+}
+
+/// A damaged length hid every commit after it.
+#[test]
+fn damage_before_a_whole_commit_is_refused_wherever_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let branch = fork(&db, "what if");
+    commit_on(&db, branch, vec![step(1, 0, &[])]);
+    let path = dir.path().join(format!("branches/{}.ovl", branch.0));
+    let whole = std::fs::metadata(&path).unwrap().len() as usize;
+    commit_on(&db, branch, vec![step(2, 0, &[1])]);
+    drop(db);
+    let full = std::fs::read(&path).unwrap();
+    for at in 8..whole {
+        for bit in [0, 7] {
+            let mut damaged = full.clone();
+            damaged[at] ^= 1 << bit;
+            std::fs::write(&path, &damaged).unwrap();
+            let refused = InfiniteDb::open(dir.path()).err().expect("refused");
+            assert!(
+                refused.to_string().contains("whole commits follow"),
+                "byte {at}"
+            );
+        }
+    }
+}
+
+/// A crash in a large commit is an ordinary thing, so the search for what
+/// follows it must not make the next open slow.
+#[test]
+fn a_large_torn_commit_opens_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let branch = fork(&db, "what if");
+    commit_on(&db, branch, vec![step(1, 0, &[])]);
+    commit_on(
+        &db,
+        branch,
+        (2..60_000)
+            .map(|n| step(n, 0, &[1]).with_payload(vec![0; 40]))
+            .collect(),
+    );
+    drop(db);
+    let path = dir.path().join(format!("branches/{}.ovl", branch.0));
+    let full = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &full[..full.len() - 1]).unwrap();
+    let start = std::time::Instant::now();
+    let db = open(&dir);
+    let took = start.elapsed();
+    assert_eq!(db.inner().torn_branch_logs().len(), 1);
+    println!("{} MB in {took:?}", full.len() >> 20);
+    assert!(took.as_secs() < 5, "{took:?}");
 }
 
 /// Overlays before 0.7.0 were bare claims, one after another.

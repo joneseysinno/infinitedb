@@ -277,6 +277,10 @@ fn files(at: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Commits on the branch the damage test forks, and where their ids start.
+const DRAFTED: u64 = 4;
+const BIG_GROUP: u64 = 1_000_000;
+
 /// Damage one file at a time, `tries` ways each, and see what is said.
 pub fn damage(tries: u64) {
     println!("\n# damage: {tries} bit flips and {tries} cuts in each file");
@@ -293,7 +297,14 @@ pub fn damage(tries: u64) {
                 db.inner().seal().unwrap();
             }
         }
-        db.fork_branch("draft", [S].into()).unwrap();
+        let draft = db.fork_branch("draft", [S].into()).unwrap();
+        for group in 0..DRAFTED {
+            let mut session = db.open_branch_session(draft).unwrap();
+            for at in 0..GROUP {
+                session.assert_claim(member(BIG_GROUP + group, at)).unwrap();
+            }
+            session.commit().unwrap();
+        }
         // A copy of the open files is what a killed process leaves behind.
         let kept = tempfile::tempdir().unwrap();
         if crashed {
@@ -341,14 +352,24 @@ pub fn damage(tries: u64) {
                         let told = !db.inner().quarantined_blocks().is_empty()
                             || !db.inner().quarantined_session_wals().is_empty()
                             || !db.inner().torn_session_wals().is_empty()
+                            || !db.inner().torn_branch_logs().is_empty()
                             || db.checkpoint_health().is_some();
-                        let fork = db.branches().iter().any(|b| b.name == "draft");
+                        let fork = db.branches().into_iter().find(|b| b.name == "draft");
+                        let fork = match fork.map(|b| db.branch_view(b.id)) {
+                            Some(Err(err)) => {
+                                return format!("branch refused: {}", family(&err.to_string()));
+                            }
+                            Some(Ok(view)) => {
+                                view.changed().count() as u64 == DRAFTED * GROUP as u64
+                            }
+                            None => false,
+                        };
                         match groups(&db) {
                             Ok(found) if found.len() as u64 == count && fork => {
                                 "no harm done".into()
                             }
                             Ok(found) if found.len() as u64 == count => {
-                                format!("BRANCH LOST, told={told}")
+                                format!("BRANCH COMMITS LOST, told={told}")
                             }
                             Ok(_) => format!("COMMITS LOST, told={told}"),
                             Err(err) if err.contains("changed") => {
@@ -395,7 +416,9 @@ fn kind_of(name: &str) -> String {
 }
 
 fn family(text: &str) -> String {
-    let folded = kind_of(text);
+    // Without paths: each try has its own directory.
+    let words: Vec<_> = text.split(' ').filter(|w| !w.contains('/')).collect();
+    let folded = kind_of(&words.join(" "));
     folded.chars().take(70).collect()
 }
 
