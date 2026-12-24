@@ -56,6 +56,7 @@ pub struct CommitRecord {
     pub vector: VersionVector,
 }
 
+#[derive(PartialEq, Eq)]
 struct Stored {
     session: SessionId,
     first: RevisionId,
@@ -435,6 +436,21 @@ pub fn load_with_floor(
     }
     let stored = read_records(root, synced_len)?;
     Ok(records_to_public(&stored))
+}
+
+/// Write the records of `old` as the log of `new`. Returns whether they read
+/// back the same.
+pub(crate) fn copy(old: &impl Root, new: &impl Root) -> io::Result<bool> {
+    let len = fs::metadata(log_path(old))?.len();
+    let records = read_records(old, Some(len))?;
+    let (mut bytes, cipher) = fresh(new)?;
+    let mut nonces = Nonces::new(records.len());
+    for record in &records {
+        let at = bytes.len() as u64;
+        put_record(&mut bytes, record, cipher.as_ref(), at, &mut nonces)?;
+    }
+    crate::fsio::write_atomic(&log_path(new), &bytes)?;
+    Ok(read_records(new, Some(bytes.len() as u64))? == records)
 }
 
 /// Write back the records that still read and move the checkpoint's floor

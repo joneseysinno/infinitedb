@@ -91,6 +91,11 @@ pub fn ensure_v9(root: &(impl Root + ?Sized)) -> io::Result<()> {
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V9.to_le_bytes())
 }
 
+/// Mark a new plain database as format 10 before it has any file.
+pub(crate) fn write_v10(root: &(impl Root + ?Sized)) -> io::Result<()> {
+    crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V10.to_le_bytes())
+}
+
 /// Mark a new database as encrypted. Its keys are on disk before this.
 pub(crate) fn write_v11(root: &(impl Root + ?Sized)) -> io::Result<()> {
     crate::fsio::write_atomic(&marker(root), &FORMAT_VERSION_V11.to_le_bytes())

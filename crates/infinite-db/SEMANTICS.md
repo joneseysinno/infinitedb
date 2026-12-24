@@ -2009,6 +2009,7 @@ history is never dropped, so nothing could be made unreadable later.
 3. **New databases only.** An encrypted database is format 11, which older
    builds refuse. An existing one is not encrypted in place: the disk could keep
    the old plain bytes, and a crash halfway would leave some of each.
+   `copy_database` makes an encrypted copy (D-050-92).
 4. **Keys can change.** A new master key locks the data keys again and touches
    no other file. A new data key is used for files written from then on. An
    optional recovery key is a public key: the database can lock with it, and
@@ -2042,3 +2043,25 @@ stay visible.
 
 `INFINITE_DB_TEST_ENCRYPTION=1` with the feature `fault-injection` runs the test
 suite on encrypted databases; `scripts/check.sh` does so.
+
+### D-050-92 — A database is encrypted by copying it
+
+`copy_database` turns a plain database into an encrypted one, moves an encrypted
+one to new keys, and takes encryption away.
+
+1. **File by file.** Each file goes through the database's own reader and writer,
+   so sessions, revisions, commits, branches, snapshots and block numbers stay
+   what they were. Each is read back and compared. Older formats come out as
+   format 10 or 11.
+2. **Compared at the end.** Both are opened, and every revision, every commit and
+   everything on every branch must agree.
+3. **Whole or not there.** The copy is built as `{to}.partial` and takes its name
+   when it is complete.
+4. **Nothing is lost in silence.** A block or session log that cannot be read, or
+   a file this build does not know, stops the copy. The unreadable end of a
+   branch log is left out and reported, as an open does.
+5. **The old database is opened once and closed,** which finishes what a crash
+   left, so that no session log has to be translated.
+
+The copy is the same replica as the original, so only one of the two may be
+written from then on. Deleting the original does not wipe the disk under it.

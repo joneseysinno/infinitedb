@@ -337,6 +337,18 @@ fn read_block_in(root: &(impl Root + ?Sized), path: &Path) -> io::Result<(Sealed
     Ok((SealedBlock::from_decoded(id, Arc::new(decoded)), layout))
 }
 
+/// Write the block at `path` of `old` into `new`. Returns whether it reads
+/// back the same.
+pub(crate) fn copy_block(old: &impl Root, new: &impl Root, path: &Path) -> io::Result<bool> {
+    let (block, _) = read_block_in(old, path)?;
+    if block_path(old, block.id()) != path {
+        return Err(corrupt("block file names a different block"));
+    }
+    write_block_in(new, &block)?;
+    let (copy, _) = read_block_in(new, &block_path(new, block.id()))?;
+    Ok(copy.id() == block.id() && copy.decoded().claims() == block.decoded().claims())
+}
+
 fn with_layout(bytes: &[u8]) -> io::Result<(SealedBlock, Layout)> {
     let (id, decoded, paging) = decode_block(bytes)?;
     let layout = match &paging {

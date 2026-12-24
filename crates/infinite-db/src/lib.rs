@@ -36,6 +36,7 @@ pub mod commit_log;
 pub mod commit_note;
 pub mod compaction;
 pub mod computation;
+pub mod copy;
 pub mod db;
 pub mod durability;
 pub mod encryption;

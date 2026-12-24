@@ -816,6 +816,11 @@ impl Database {
         claims
     }
 
+    /// The session and revisions of every commit, in order.
+    pub(crate) fn commit_spans(&self) -> Result<Vec<crate::scope_commit::Span>, EngineError> {
+        Ok(self.commits.spans()?)
+    }
+
     /// Session, revision and id of every stored claim. Reads no claim body.
     pub(crate) fn revision_keys(&self) -> Vec<crate::commit_backfill::UnrecordedClaim> {
         let layout = self.layout();

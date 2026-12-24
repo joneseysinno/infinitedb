@@ -73,7 +73,8 @@ impl std::fmt::Display for StorageError {
                 write!(f, "the database's key files are unusable: {why}")
             }
             StorageError::NotEncrypted => f.write_str(
-                "the database is not encrypted, and an existing database is not encrypted in place",
+                "the database is not encrypted, and an existing one is not encrypted in place; \
+                 make an encrypted copy with copy_database",
             ),
             StorageError::Corrupt(message) => f.write_str(message),
             StorageError::Io(err) => write!(f, "{err}"),

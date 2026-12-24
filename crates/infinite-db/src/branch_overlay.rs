@@ -612,6 +612,43 @@ fn read_overlay(root: &(impl Root + ?Sized), id: BranchId) -> io::Result<Stored>
     Ok(stored)
 }
 
+/// Write the log of branch `id` of `old` into `new`, frame by frame.
+/// Returns why the end was left out, if it cannot be read.
+pub(crate) fn copy_log(
+    old: &impl Root,
+    new: &impl Root,
+    id: BranchId,
+) -> io::Result<Option<String>> {
+    let stored = read_overlay(old, id)?;
+    let bytes = std::fs::read(overlay_path(old, id))?;
+    let path = overlay_path(new, id);
+    let (mut out, cipher) = match sealed::start(new, &path, FileKind::BranchLog)? {
+        Some((header, cipher)) => (header.to_vec(), Some(cipher)),
+        None => (OVERLAY_MAGIC.to_vec(), None),
+    };
+    let mut put = |payload: &[u8]| {
+        let at = out.len() as u64;
+        put_frame(payload, cipher.as_ref(), at, &mut out)
+    };
+    if stored.cipher.is_none() && !bytes.starts_with(OVERLAY_MAGIC) {
+        if !bytes.is_empty() {
+            put(&[&[FRAME_CLAIMS], bytes.as_slice()].concat())?;
+        }
+    } else {
+        let mut at = match stored.cipher {
+            Some(_) => sealed::HEADER,
+            None => OVERLAY_MAGIC.len(),
+        };
+        while (at as u64) < stored.end {
+            let (payload, len) = take_frame(&bytes, at, stored.cipher.as_ref()).map_err(corrupt)?;
+            put(&payload)?;
+            at += len;
+        }
+    }
+    crate::fsio::write_atomic(&path, &out)?;
+    Ok(stored.torn.map(|torn| torn.what))
+}
+
 /// The payload of the frame at byte `at` of the log `bytes`, and the
 /// frame's length, or why there is none.
 fn take_frame<'a>(
@@ -762,6 +799,14 @@ impl Database {
     /// `branches/{id}.ovl.damaged{n}`.
     pub fn torn_branch_logs(&self) -> BTreeMap<BranchId, String> {
         self.branches.torn()
+    }
+
+    /// Every revision written on `branch`, by id and oldest first.
+    pub(crate) fn branch_claims(&self, branch: BranchId) -> Vec<Claim> {
+        let overlay = self.branches.overlay(branch);
+        overlay.map_or_else(Vec::new, |overlay| {
+            overlay.claims.values().flatten().cloned().collect()
+        })
     }
 
     /// Forget `branch` and everything written on it. Main is not touched:

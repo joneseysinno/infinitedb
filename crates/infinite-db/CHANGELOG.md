@@ -34,7 +34,7 @@ Breaking changes, in short:
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses it ("truncated branch file") until 0.7.0 drops that branch.
 
-Encryption (D-050-90, D-050-91).
+Encryption (D-050-90 to D-050-92).
 
 - `OpenOptions::encryption` encrypts a new database: every file but the format
   number, with AES-256-GCM. The master key stays with the caller, behind the
@@ -44,6 +44,8 @@ Encryption (D-050-90, D-050-91).
   file. `KeysDamaged` and `NotEncrypted` are new too.
 - `encryption::change_master_key`, `set_recovery_key`, `recover_master_key` and
   `add_data_key` work on a closed database.
+- `copy::copy_database` copies an existing database into a new encrypted one,
+  under other keys, or back to a plain one. It compares the two at the end.
 - An encrypted database is format 11. An existing database is not encrypted in
   place, and one opened without `encryption` keeps its format and its files.
 - `OpenOptions` has a field `encryption`. The same applies as to `runtime`.

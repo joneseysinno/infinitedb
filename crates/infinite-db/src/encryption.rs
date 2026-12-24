@@ -622,7 +622,8 @@ pub fn set_recovery_key(
 /// Give the closed database at `root` a new data key and return its number.
 /// Files written from now on use it. Files that exist keep theirs until they
 /// are written again; a compaction does that for blocks. To leave the old
-/// keys behind at once, copy the database.
+/// keys behind at once, copy the database with
+/// [`crate::copy::copy_database`].
 pub fn add_data_key(
     root: impl AsRef<Path>,
     provider: &dyn KeyProvider,

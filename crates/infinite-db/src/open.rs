@@ -134,7 +134,8 @@ pub struct OpenOptions {
     /// this key; a wrong key is an error that changes nothing. `None` (the
     /// default) creates a plain database and cannot open an encrypted one.
     /// Giving a key for an existing plain database is an error, because it
-    /// is not encrypted in place. Encryption brings its own checks and always
+    /// is not encrypted in place: [`crate::copy::copy_database`] makes an
+    /// encrypted copy of it. Encryption brings its own checks and always
     /// compresses, so `block_compression` and `log_checksums` say nothing
     /// here.
     pub encryption: Option<crate::encryption::Encryption>,
