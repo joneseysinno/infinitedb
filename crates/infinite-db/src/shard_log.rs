@@ -391,10 +391,17 @@ pub(crate) fn repair(root: &Path) -> io::Result<Vec<ShardRepair>> {
     Ok(repairs)
 }
 
+/// Where [`keep_copy`] puts the copy number `n` of `path`.
+pub(crate) fn damaged_name(path: &Path, n: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".damaged{n}"));
+    name.into()
+}
+
 /// Copy `path` beside itself under a name no earlier copy has.
-fn keep_copy(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn keep_copy(path: &Path) -> io::Result<PathBuf> {
     let copy = (1..)
-        .map(|n| path.with_extension(format!("log.damaged{n}")))
+        .map(|n| damaged_name(path, n))
         .find(|copy| !copy.exists())
         .expect("a free name");
     std::fs::copy(path, &copy)?;

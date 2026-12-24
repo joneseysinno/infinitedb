@@ -7,7 +7,8 @@
 //!
 //! `branches/{id}.ovl` is a log. Each commit appends one checksummed frame
 //! and syncs it, so a commit costs what it writes and is kept whole or not
-//! at all. Overlays from before 0.7.0 are read, and rewritten as a log by
+//! at all. A last frame that is not whole is left out and reported
+//! (D-050-86). Overlays from before 0.7.0 are read, and rewritten as a log by
 //! the first append.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -66,6 +67,15 @@ struct Stored {
     /// Bytes of whole frames. An append starts here, over whatever a crash
     /// or a failed write left behind. Zero: the log is not written yet.
     end: u64,
+    torn: Option<TornEnd>,
+}
+
+/// A log that did not end in a whole frame when it was opened.
+struct TornEnd {
+    what: String,
+    /// The bytes past the whole frames are still only in the log, so it is
+    /// copied before anything is written over them.
+    uncopied: bool,
 }
 
 /// What a branch wrote. Clones share structure.
@@ -301,7 +311,12 @@ impl BranchStore {
         write_registry(self.database(), &registry)?;
         state.registry = registry;
         state.overlays.remove(&branch);
-        crate::fsio::remove_file(&overlay_path(&self.root, branch))?;
+        let path = overlay_path(&self.root, branch);
+        crate::fsio::remove_file(&path)?;
+        let copies = (1..).map(|n| crate::shard_log::damaged_name(&path, n));
+        for copy in copies.take_while(|copy| copy.exists()) {
+            crate::fsio::remove_file(&copy)?;
+        }
         Ok(())
     }
 
@@ -312,6 +327,14 @@ impl BranchStore {
     /// Every branch, main first.
     pub fn list(&self) -> Vec<Branch> {
         unwrap_lock(&self.inner).registry.iter().cloned().collect()
+    }
+
+    fn torn(&self) -> BTreeMap<BranchId, String> {
+        unwrap_lock(&self.inner)
+            .overlays
+            .iter()
+            .filter_map(|(id, stored)| Some((*id, stored.torn.as_ref()?.what.clone())))
+            .collect()
     }
 
     /// Add `claims` as one commit.
@@ -362,6 +385,10 @@ impl BranchStore {
             }
             crate::fsio::write_atomic(&path, &bytes)?;
             stored.end = bytes.len() as u64;
+        }
+        if let Some(torn) = stored.torn.as_mut().filter(|torn| torn.uncopied) {
+            crate::shard_log::keep_copy(&path)?;
+            torn.uncopied = false;
         }
         let mut file = File::options().write(true).open(&path)?;
         file.set_len(stored.end)?;
@@ -529,19 +556,29 @@ fn read_overlay(path: &Path) -> io::Result<Stored> {
         return Ok(stored);
     }
     let mut at = OVERLAY_MAGIC.len();
-    while let Some(header) = bytes.get(at..at + HEADER_BYTES) {
-        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        let start = at + HEADER_BYTES;
-        // A frame past the end of the file is a commit that never returned.
-        let Some(payload) = bytes.get(start..start + len) else {
-            break;
-        };
-        if blake3::hash(payload).as_bytes()[..SUM_BYTES] != header[4..] {
-            if start + len == bytes.len() {
+    while at < bytes.len() {
+        let payload = match take_frame(&bytes[at..]) {
+            Ok(payload) => payload,
+            // Commits are synced in order, so a commit that never returned
+            // is the last thing in the file. The damage can be in the
+            // length, so what follows is searched for.
+            Err(why) if (at + 1..bytes.len()).any(|next| is_commit(&bytes[next..])) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is damaged: the commit at byte {at} {why}, and whole commits follow it",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(why) => {
+                stored.torn = Some(TornEnd {
+                    what: format!("the last commit, at byte {at}, {why}"),
+                    uncopied: true,
+                });
                 break;
             }
-            return Err(corrupt("a damaged frame inside a branch log"));
-        }
+        };
         match payload.split_first() {
             Some((&FRAME_CLAIMS, claims)) => read_claims(claims, &mut stored.overlay)?,
             Some((&FRAME_MERGED, mut pairs)) => {
@@ -556,10 +593,45 @@ fn read_overlay(path: &Path) -> io::Result<Stored> {
             }
             _ => return Err(corrupt("an unknown frame in a branch log")),
         }
-        at = start + len;
+        at += HEADER_BYTES + payload.len();
     }
     stored.end = at as u64;
     Ok(stored)
+}
+
+/// The payload of the frame at the start of `bytes`, or why there is none.
+fn take_frame(bytes: &[u8]) -> Result<&[u8], &'static str> {
+    const SHORT: &str = "ends early";
+    let (header, rest) = bytes.split_at_checked(HEADER_BYTES).ok_or(SHORT)?;
+    let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+    let payload = rest.get(..len).ok_or(SHORT)?;
+    if blake3::hash(payload).as_bytes()[..SUM_BYTES] != header[4..] {
+        return Err("fails its checksum");
+    }
+    Ok(payload)
+}
+
+/// Whether a whole frame starts `bytes`. Asked at every byte after a bad
+/// frame, so what the payload must look like is checked before its sum.
+fn is_commit(bytes: &[u8]) -> bool {
+    let Some((header, rest)) = bytes.split_at_checked(HEADER_BYTES) else {
+        return false;
+    };
+    let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+    let shaped = match rest.get(..len).and_then(<[u8]>::split_first) {
+        Some((&FRAME_CLAIMS, mut claims)) => loop {
+            let Some((len, rest)) = claims.split_first_chunk() else {
+                break claims.is_empty();
+            };
+            match rest.split_at_checked(u32::from_le_bytes(*len) as usize) {
+                Some((claim, rest)) if !claim.is_empty() => claims = rest,
+                _ => break false,
+            }
+        },
+        Some((&FRAME_MERGED, pairs)) => pairs.len() % 32 == 0,
+        _ => false,
+    };
+    shaped && take_frame(bytes).is_ok()
 }
 
 fn read_claims(bytes: &[u8], overlay: &mut Overlay) -> io::Result<()> {
@@ -643,6 +715,18 @@ impl Database {
     /// Every branch, main first.
     pub fn branches(&self) -> Vec<Branch> {
         self.branches.list()
+    }
+
+    /// Branches whose log did not end in a whole commit when this database
+    /// was opened, with the reason. What is left out was the last commit: one
+    /// a crash interrupted before it returned, or one that returned and was
+    /// damaged since. The bytes cannot always tell which.
+    ///
+    /// The log is reported at each open until the branch is written on
+    /// again. That first copies it, as found, to
+    /// `branches/{id}.ovl.damaged{n}`.
+    pub fn torn_branch_logs(&self) -> BTreeMap<BranchId, String> {
+        self.branches.torn()
     }
 
     /// Forget `branch` and everything written on it. Main is not touched:

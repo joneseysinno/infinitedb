@@ -34,6 +34,14 @@ Breaking changes, in short:
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses it ("truncated branch file") until 0.7.0 drops that branch.
 
+Damaged branch logs (D-050-86).
+
+- New: `Database::torn_branch_logs`. A last commit on a branch that is cut
+  short or damaged was dropped without a word. It is now reported at each open,
+  and the log is copied before anything is written over it.
+- Fixed: a damaged length inside a branch log hid every commit after it. The
+  open is refused, as for other damage there.
+
 Memory, connections and large data (D-050-82 to D-050-85).
 
 - A link takes about 0.9 KB of memory; it took 2.3 KB. A process that loads a

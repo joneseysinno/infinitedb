@@ -1796,6 +1796,7 @@ tail logs did not.
 
 A branch's log already had checksums, but its last frame is dropped without a
 word when it is damaged, because it looks like a commit that never returned.
+D-050-86 reports it.
 
 ### D-050-77 — Finished session logs are deleted outside the commit gate
 
@@ -1932,3 +1933,23 @@ Three costs that some commit, or the whole process, paid for others.
    count at once, one runs the checkpoint.
 3. **Closing a database ends its shard I/O threads.** Each held the pool that was
    to end it, so none ended.
+
+### D-050-86 — A branch log that ends badly says so
+
+A frame that failed its checksum at the end of `branches/{id}.ovl`, or ran past
+the end, was dropped without a word. That is right for a commit a crash
+interrupted. It also hid a commit that returned and was damaged later, and a
+damaged length in the middle of a log hid every commit after it.
+
+1. **At the end, it is reported.** `Database::torn_branch_logs` names the branch,
+   the byte and the reason. The bytes cannot always tell a crash from damage, so
+   both are reported, as `torn_session_wals` does.
+2. **Nothing is thrown away.** Opening does not change the log, so it is
+   reported again at the next open. The first commit on the branch copies the
+   log to `{id}.ovl.damaged{n}` before it writes over the end. Dropping the
+   branch deletes the copies.
+3. **Before a whole commit, it is refused.** Commits are synced in order, so one
+   that never returned has nothing after it. After a bad frame the rest of the
+   log is searched for a whole one, because the damaged part can be the length.
+
+A log cut exactly between two commits still reads as a shorter log.
