@@ -111,6 +111,27 @@ impl<T: Clone> SharedVec<T> {
         }
     }
 
+    /// Adds a row where its key says, unless a row with that key is there.
+    /// The rows must be in key order already. Adding the newest is an append.
+    pub fn insert_once<K: Ord>(&mut self, value: T, key: impl Fn(&T) -> K) {
+        let new = key(&value);
+        if self.last().is_none_or(|last| key(last) < new) {
+            self.push_back(value);
+            return;
+        }
+        let found = match &*self.0 {
+            Rows::Short(rows) => rows.binary_search_by(|row| key(row).cmp(&new)),
+            Rows::Long(rows) => rows.binary_search_by(|row| key(row).cmp(&new)),
+        };
+        let Err(at) = found else {
+            return;
+        };
+        match Arc::make_mut(&mut self.0) {
+            Rows::Short(rows) => rows.insert(at, value),
+            Rows::Long(rows) => rows.insert(at, value),
+        }
+    }
+
     pub fn push(&mut self, value: T) {
         self.push_back(value);
     }
@@ -231,5 +252,18 @@ mod tests {
         assert_eq!(list.len(), 100);
         assert!(list.contains(&198));
         assert!(!list.contains(&199));
+    }
+
+    #[test]
+    fn insert_once_keeps_order_short_and_long() {
+        let mut list = SharedVec::default();
+        // 0, 7, 14, ... mod 200: mostly out of order, past the spill.
+        for step in 0..200u32 {
+            list.insert_once((step * 7 % 200, step), |row| row.0);
+        }
+        list.insert_once((50, 999), |row| row.0);
+        let keys: Vec<u32> = list.iter().map(|row| row.0).collect();
+        assert_eq!(keys, (0..200).collect::<Vec<_>>());
+        assert!(list.iter().all(|row| row.1 != 999), "a repeat adds nothing");
     }
 }

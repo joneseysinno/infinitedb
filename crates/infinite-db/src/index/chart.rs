@@ -21,6 +21,7 @@ use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{SystemKind, SystemKindNames};
 use crate::session::VersionVector;
+use crate::shard_view::IdSet;
 
 #[derive(Debug, Clone)]
 pub struct ChartHit {
@@ -39,11 +40,11 @@ struct ContainerChart {
     /// current still uses it.
     trie: Trie,
     latest: OrdMap<NodeId, ChartHit>,
-    by_key: OrdMap<Vec<u8>, SharedVec<NodeId>>,
+    by_key: OrdMap<Vec<u8>, IdSet>,
     known: OrdSet<Vec<u8>>,
     /// Keys retained above the floor. Old cuts answer from this.
     history_trie: Trie,
-    ever_by_key: OrdMap<Vec<u8>, SharedVec<NodeId>>,
+    ever_by_key: OrdMap<Vec<u8>, IdSet>,
     /// Revisions oldest-first. `None` is a tombstone.
     history: OrdMap<NodeId, SharedVec<(RevisionId, SessionId, Option<ChartHit>)>>,
     /// Claims that lost at least one revision to the floor.
@@ -92,29 +93,13 @@ fn is_tip(bucket: &ContainerChart, admits: &impl Fn(SessionId, RevisionId) -> bo
         .all(|(&session, revision)| admits(SessionId(session), *revision))
 }
 
-/// Whether `key` is already in this claim's revisions.
-///
-/// That list is a handful of revisions. The key's own claim list is not: a
-/// clamped cell is shared by every point that landed on it, and scanning it
-/// on each admit is quadratic.
-fn revision_list_has_key<'a>(
-    revisions: impl IntoIterator<Item = &'a (RevisionId, SessionId, Option<ChartHit>)>,
-    key: &VectorKey,
-) -> bool {
-    revisions.into_iter().any(|(_, _, previous)| {
-        previous
-            .as_ref()
-            .is_some_and(|previous| &previous.key == key)
-    })
-}
-
 fn detach_live(bucket: &mut ContainerChart, id: NodeId, key: &VectorKey) {
     let encoded = codec::encode(key);
     let empty = bucket
         .by_key
         .get_mut(&encoded)
         .map(|ids| {
-            ids.retain(|existing| *existing != id);
+            ids.remove(&id);
             ids.is_empty()
         })
         .unwrap_or(false);
@@ -192,22 +177,31 @@ impl ChartIndex {
         } else {
             place_key(claim.payload())
         };
+        // Commits can arrive in another order than their stamps. Only the
+        // newest stamp moves the live key; an older one is history (D-050-73).
+        let newest = bucket
+            .history
+            .get(&claim.id())
+            .and_then(|revisions| revisions.last())
+            .is_none_or(|(revision, _, _)| *revision <= claim.revision());
         let keep_live_key = bucket
             .latest
             .get(&claim.id())
             .is_some_and(|old| new_key.as_ref() == Some(&old.key));
-        // The removal runs either way; only the detach depends on the flag.
-        if let Some(old) = bucket.latest.remove(&claim.id()) {
-            if !keep_live_key {
-                detach_live(bucket, claim.id(), &old.key);
+        if newest {
+            // The removal runs either way; only the detach depends on the flag.
+            if let Some(old) = bucket.latest.remove(&claim.id()) {
+                if !keep_live_key {
+                    detach_live(bucket, claim.id(), &old.key);
+                }
             }
         }
         if claim.tombstone() {
-            bucket.history.entry(claim.id()).or_default().push((
-                claim.revision(),
-                claim.session(),
-                None,
-            ));
+            bucket
+                .history
+                .entry(claim.id())
+                .or_default()
+                .insert_once((claim.revision(), claim.session(), None), |row| row.0);
             note_frontier(bucket, claim.session(), claim.revision());
             return;
         }
@@ -242,34 +236,26 @@ impl ChartIndex {
         if !bucket.ever_by_key.contains_key(&encoded) {
             let _ = bucket.history_trie.insert(hit.key.clone());
         }
-        let already = bucket
-            .history
-            .get(&hit.claim)
-            .is_some_and(|revisions| revision_list_has_key(revisions, &hit.key));
-        if !already {
-            bucket
-                .ever_by_key
-                .entry(encoded.clone())
-                .or_default()
-                .push_back(hit.claim);
-        }
-        if !keep_live_key {
+        bucket
+            .ever_by_key
+            .entry(encoded.clone())
+            .or_default()
+            .insert(hit.claim);
+        if newest && !keep_live_key {
             if bucket.known.insert(encoded.clone()).is_none() {
                 let _ = bucket.trie.insert(hit.key.clone());
             }
-            bucket
-                .by_key
-                .entry(encoded)
-                .or_default()
-                .push_back(hit.claim);
+            bucket.by_key.entry(encoded).or_default().insert(hit.claim);
         }
-        bucket.history.entry(hit.claim).or_default().push((
-            hit.revision,
-            hit.session,
-            Some(hit.clone()),
-        ));
+        bucket
+            .history
+            .entry(hit.claim)
+            .or_default()
+            .insert_once((hit.revision, hit.session, Some(hit.clone())), |row| row.0);
         note_frontier(bucket, hit.session, hit.revision);
-        bucket.latest.insert(hit.claim, hit);
+        if newest {
+            bucket.latest.insert(hit.claim, hit);
+        }
     }
 
     /// Drop revisions at or below the floor, then rebuild the tries from what
@@ -313,34 +299,27 @@ impl ChartIndex {
                 if retained.is_empty() {
                     continue;
                 }
-                for (index, (revision, session, hit)) in retained.iter().enumerate() {
+                for (revision, session, hit) in &retained {
                     note_frontier(&mut rebuilt, *session, *revision);
                     if let Some(hit) = hit {
                         let encoded = codec::encode(&hit.key);
                         if !rebuilt.ever_by_key.contains_key(&encoded) {
                             let _ = rebuilt.history_trie.insert(hit.key.clone());
                         }
-                        if !revision_list_has_key(&retained[..index], &hit.key) {
-                            rebuilt
-                                .ever_by_key
-                                .entry(encoded)
-                                .or_default()
-                                .push_back(claim_id);
-                        }
+                        rebuilt
+                            .ever_by_key
+                            .entry(encoded)
+                            .or_default()
+                            .insert(claim_id);
                     }
                 }
-                if let Some((_, _, Some(hit))) =
-                    retained.iter().rev().find(|(_, _, hit)| hit.is_some())
-                {
+                // A tombstone in last place means there is no live key.
+                if let Some((_, _, Some(hit))) = retained.last() {
                     let encoded = codec::encode(&hit.key);
                     if rebuilt.known.insert(encoded.clone()).is_none() {
                         let _ = rebuilt.trie.insert(hit.key.clone());
                     }
-                    rebuilt
-                        .by_key
-                        .entry(encoded)
-                        .or_default()
-                        .push_back(claim_id);
+                    rebuilt.by_key.entry(encoded).or_default().insert(claim_id);
                     rebuilt.latest.insert(claim_id, hit.clone());
                 }
                 rebuilt
@@ -363,9 +342,9 @@ impl ChartIndex {
             .collect()
     }
 
-    pub fn keys_by_subject(&self) -> BTreeMap<NodeId, VectorKey> {
+    pub fn keys_by_subject(&self, keep: impl Fn(&ChartHit) -> bool) -> BTreeMap<NodeId, VectorKey> {
         let mut best: BTreeMap<NodeId, (RevisionId, VectorKey)> = BTreeMap::new();
-        for hit in self.hits() {
+        for hit in self.hits().into_iter().filter(|hit| keep(hit)) {
             best.entry(hit.subject)
                 .and_modify(|current| {
                     if hit.revision > current.0 {
@@ -516,12 +495,18 @@ impl ChartIndex {
     }
 
     /// Block write order. The query answer stays id-sorted either way.
-    pub fn block_order(&self, container: NodeId, order: Order) -> Vec<VectorKey> {
+    pub fn block_order(
+        &self,
+        container: NodeId,
+        order: Order,
+        keep: impl Fn(&ChartHit) -> bool,
+    ) -> Vec<VectorKey> {
         let mut keys: Vec<VectorKey> = self
             .by_container
             .get(&container)
             .into_iter()
             .flat_map(|bucket| bucket.latest.values())
+            .filter(|hit| keep(hit))
             .map(|hit| hit.key.clone())
             .collect();
         sort_cells(&mut keys, order);

@@ -250,6 +250,11 @@ impl Database {
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open_in(&recovered.root, runtime.logs())?;
         let floor = crate::index::read_floor(&recovered.root);
+        let layout = Arc::new(arc_swap::ArcSwap::from_pointee(Layout {
+            router: Arc::new(recovered.router),
+            shards,
+        }));
+        let views = ViewSource(Arc::downgrade(&layout));
         let db = Self {
             root: recovered.root,
             catalog: ScopeCatalog::with_kind_names(
@@ -257,10 +262,7 @@ impl Database {
             ),
             watermarks: recovered.watermarks,
             store: recovered.store,
-            layout: Arc::new(arc_swap::ArcSwap::from_pointee(Layout {
-                router: Arc::new(recovered.router),
-                shards,
-            })),
+            layout,
             quarantined_blocks: recovered.quarantined_blocks.clone(),
             block_cache,
             branches,
@@ -270,6 +272,7 @@ impl Database {
                 recovered.options.reverse_index.clone(),
                 spill,
                 recovered.options.system_kind_names.unwrap_or_default(),
+                Some(views),
             ),
             io: recovered.options.io,
             fast_path: recovered.options.fast_path,
@@ -1084,8 +1087,6 @@ impl Database {
         // two commits racing on one id, the one that publishes second then
         // always sees the first; computed before publish, both could see
         // neither. This intent's own revisions are not prior writes.
-        let ours: std::collections::HashSet<(NodeId, RevisionId)> =
-            claims.iter().map(Claim::residence_key).collect();
         let mut newest: std::collections::HashMap<NodeId, RevisionId> =
             std::collections::HashMap::with_capacity(claims.len());
         for claim in &claims {
@@ -1097,27 +1098,17 @@ impl Database {
         let mut superseded = Vec::new();
         let collisions = collision::evaluate_with(&claims, |id| {
             let index = layout.router.route(id);
-            let rows: Vec<(SessionId, RevisionId)> = layout.shards[index]
+            let history = layout.shards[index]
                 .view()
                 .revisions
                 .get(&id)
-                .map(|rows| {
-                    rows.iter()
-                        .map(|meta| (meta.session, meta.revision))
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
-            let newest_ours = newest.get(&id).copied();
             // History is in revision order: the last row is the newest.
-            if rows
-                .last()
-                .is_some_and(|(_, revision)| Some(*revision) > newest_ours)
-            {
+            if history.last().map(|meta| meta.revision) > newest.get(&id).copied() {
                 superseded.push(id);
             }
-            rows.into_iter()
-                .filter(|(_, revision)| !ours.contains(&(id, *revision)))
-                .collect()
+            history
         });
         session.retire_commit(claims.iter().map(Claim::revision));
         if let Some(newest) = claims
@@ -2251,6 +2242,11 @@ impl Database {
         layout.shards.iter().map(|shard| shard.view()).collect()
     }
 
+    /// Every shard's view, with the router that says which holds an id.
+    pub(crate) fn routed_views(&self) -> ShardViews {
+        ShardViews::of_layout(&self.layout())
+    }
+
     fn all_claims(&self) -> Vec<Claim> {
         let layout = self.layout();
         layout
@@ -2335,6 +2331,36 @@ impl SplitWriter {
 pub(crate) struct Layout {
     pub(crate) router: Arc<Router>,
     pub(crate) shards: Vec<Arc<ShardQueue>>,
+}
+
+/// The shard views at one moment, looked up by id.
+pub(crate) struct ShardViews {
+    router: Arc<Router>,
+    views: Vec<Arc<crate::shard_view::ShardView>>,
+}
+
+impl ShardViews {
+    fn of_layout(layout: &Layout) -> Self {
+        Self {
+            router: Arc::clone(&layout.router),
+            views: layout.shards.iter().map(|shard| shard.view()).collect(),
+        }
+    }
+
+    pub(crate) fn of(&self, id: NodeId) -> &crate::shard_view::ShardView {
+        &self.views[self.router.route(id)]
+    }
+}
+
+/// Lets the index workers look at the shard views. Weak, so a worker does not
+/// keep the shards of a closed database.
+pub(crate) struct ViewSource(std::sync::Weak<arc_swap::ArcSwap<Layout>>);
+
+impl ViewSource {
+    pub(crate) fn load(&self) -> Option<ShardViews> {
+        let layout = self.0.upgrade()?.load_full();
+        Some(ShardViews::of_layout(&layout))
+    }
 }
 
 /// Resolves feed keys to claims. Cheap to clone; a feed stream keeps one.

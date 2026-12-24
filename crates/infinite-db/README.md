@@ -72,9 +72,7 @@ Every claim lives in memory: sealed blocks are loaded at open, and open
 rebuilds the derived maps from every claim. The largest database is bounded
 by RAM, and open time grows with the ledger. That is the embedded trade-off;
 `memory_gate` records the bytes per claim. `export_claims` and
-`query_operation_errors` scan every claim. A commit's
-collision report lists every earlier revision of each id it writes, so a
-commit to an id with a long history costs time in proportion to it.
+`query_operation_errors` scan every claim.
 
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue

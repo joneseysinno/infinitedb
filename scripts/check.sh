@@ -29,7 +29,7 @@ cargo test -p infinite-db --release --offline --test crash_checkpoint concurrent
 if [[ "$ci" -eq 0 ]]; then
   cargo test -p infinite-db --release --offline --test reader_clone_gate -- --ignored --test-threads=1
   cargo test -p infinite-db --release --offline --test memory_gate -- --ignored --test-threads=1
-  cargo test -p infinite-db --release --offline --test scale_gate commit_p50_at_100k_ids_is_at_most_twice_1k -- --test-threads=1
+  cargo test -p infinite-db --release --offline --test scale_gate -- --test-threads=1 commit_p50_at_100k_ids_is_at_most_twice_1k commits_to_one_id a_claim_with_many_endpoints
 fi
 
 ledger="docs/spec_ledger.md"

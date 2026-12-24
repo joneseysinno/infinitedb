@@ -64,6 +64,7 @@ use crate::sealed_cut::SealedCut;
 use crate::session::{SessionWatermarks, VersionVector};
 use crate::task_pool::{Step, Task, TaskPool, Worker};
 use crate::write::{Database, FeedResolver};
+use crate::write::{ShardViews, ViewSource};
 
 /// The bus subscribers. The id index lives with the blocks and is not one of these.
 pub const CLOSED_SUBSCRIBERS: [&str; 4] = crate::derivation::CLOSED_SUBSCRIBERS;
@@ -197,7 +198,10 @@ impl IndexState {
 /// the numbers are a shared clock even though each worker runs at its own
 /// pace. Writers send 0; the global worker fills it in.
 enum Cmd {
-    Admit(u64, Vec<Claim>),
+    Admit(Vec<Claim>),
+    /// A partition's share of an admitted batch: claims, and revisions it has
+    /// to know of that are newer than one of them (D-050-73).
+    AdmitPart(u64, Vec<Claim>, Vec<incidence::Revision>),
     Floor(u64, VersionVector, mpsc::Sender<()>),
     /// Replace every row with these claims' rows, under a new reverse
     /// policy if one is given (D-050-56).
@@ -440,8 +444,7 @@ impl IndexHandle {
 }
 
 /// Memory one incidence row costs while it is held in memory: the row in
-/// `by_node` and in `by_node_kind`, its `by_claim` entry and the map nodes
-/// around them. Spilling 2.1M rows on HITOS freed about 0.85 GiB, about
+/// `by_node` and in `by_node_kind` and the map nodes around them. Spilling 2.1M rows on HITOS freed about 0.85 GiB, about
 /// 430 bytes a row (D-050-58).
 const ROW_MEMORY: u64 = 400;
 
@@ -542,6 +545,7 @@ impl Indexes {
             ReverseIndex::All,
             None,
             SystemKindNames::default(),
+            None,
         )
     }
 
@@ -556,6 +560,7 @@ impl Indexes {
         policy: ReverseIndex,
         spill: Option<Arc<runs::Spill>>,
         names: SystemKindNames,
+        views: Option<ViewSource>,
     ) -> Self {
         let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
         let mut stopped = Vec::with_capacity(partitions + 1);
@@ -596,6 +601,7 @@ impl Indexes {
             working: IndexState::empty(names),
             seq: 0,
             held: HashMap::new(),
+            views,
         });
         Self {
             inner,
@@ -659,7 +665,7 @@ impl Indexes {
         if claims.is_empty() {
             return;
         }
-        self.inner.submit(Cmd::Admit(0, claims.to_vec()));
+        self.inner.submit(Cmd::Admit(claims.to_vec()));
     }
 
     pub(crate) fn set_floor(&self, floor: &VersionVector) {
@@ -810,6 +816,9 @@ struct GlobalWorker {
     /// Claim id -> partitions holding rows of any revision of it. A new
     /// revision goes there too, so rows it replaces stop being live.
     held: HashMap<NodeId, u64>,
+    /// Where the revisions of an id can be looked up. `None` in tests that
+    /// run the workers without a database.
+    views: Option<ViewSource>,
 }
 
 impl Worker for GlobalWorker {
@@ -829,14 +838,14 @@ impl Worker for GlobalWorker {
         self.seq += 1;
         match cmd {
             Cmd::Shutdown => unreachable!("handled above"),
-            Cmd::Admit(_, claims) => self.admit(&claims),
+            Cmd::Admit(claims) => self.admit(&claims),
             Cmd::Floor(_, floor, done) => {
                 self.inner.dispatched.note_applied(self.seq);
                 self.working.set_floor(&floor);
                 self.inner.global.publish(self.seq, &self.working, false);
                 let _ = done.send(());
             }
-            Cmd::RebuildPart(..) => unreachable!("partitions only"),
+            Cmd::RebuildPart(..) | Cmd::AdmitPart(..) => unreachable!("partitions only"),
             Cmd::Rebuild(source, plan, done) => self.rebuild(source, plan, done),
         }
         Step::Done
@@ -846,21 +855,46 @@ impl Worker for GlobalWorker {
 impl GlobalWorker {
     fn admit(&mut self, claims: &[Claim]) {
         let parts = self.inner.partitions.len();
-        let mut groups: Vec<Vec<Claim>> = vec![Vec::new(); parts];
+        let mut groups: Vec<(Vec<Claim>, Vec<incidence::Revision>)> =
+            vec![Default::default(); parts];
+        let views = self.views.as_ref().and_then(ViewSource::load);
         for claim in claims {
             let mask = rows_mask(claim, &self.policy, parts);
             let entry = self.held.entry(claim.id()).or_insert(0);
+            let new_to = mask & !*entry;
             *entry |= mask;
             let send = *entry;
             if send == 0 {
                 self.held.remove(&claim.id());
                 continue;
             }
-            for_each_bit(send, |part| groups[part].push(claim.clone()));
+            for_each_bit(send, |part| groups[part].0.push(claim.clone()));
+            if new_to == 0 {
+                continue;
+            }
+            // A commit can land after one with a newer stamp. That one was
+            // not sent to the partitions this claim is the first to reach,
+            // so they would take this claim for the latest (D-050-73).
+            let history = views
+                .as_ref()
+                .and_then(|views| views.of(claim.id()).revisions.get(&claim.id()));
+            let newer = history
+                .into_iter()
+                .flat_map(|rows| rows.iter().rev())
+                .take_while(|meta| meta.revision > claim.revision());
+            for meta in newer {
+                let revision = incidence::Revision {
+                    id: claim.id(),
+                    revision: meta.revision,
+                    session: meta.session,
+                    tombstone: meta.tombstone,
+                };
+                for_each_bit(new_to, |part| groups[part].1.push(revision));
+            }
         }
-        for (part, group) in self.inner.partitions.iter().zip(groups) {
-            if !group.is_empty() {
-                part.send(self.seq, Cmd::Admit(self.seq, group));
+        for (part, (claims, newer)) in self.inner.partitions.iter().zip(groups) {
+            if !claims.is_empty() {
+                part.send(self.seq, Cmd::AdmitPart(self.seq, claims, newer));
             }
         }
         self.inner.dispatched.note_applied(self.seq);
@@ -963,11 +997,14 @@ impl Worker for PartitionWorker {
         let keep = move |node: NodeId| route(node, parts) == index;
         match self.inbox.next(handle) {
             None | Some(Cmd::Shutdown) => return Step::Stop,
-            Some(Cmd::Admit(seq, claims)) => {
+            Some(Cmd::AdmitPart(seq, claims, newer)) => {
                 for claim in &claims {
                     self.working
                         .incidence
                         .admit_one_with(claim, &self.policy, keep);
+                }
+                for revision in newer {
+                    self.working.incidence.note(revision);
                 }
                 self.working.incidence.maybe_spill();
                 handle.publish(seq, &self.working, false);
@@ -976,7 +1013,9 @@ impl Worker for PartitionWorker {
                 handle.publish(seq, &self.working, false);
                 let _ = done.send(());
             }
-            Some(Cmd::Rebuild(..)) => unreachable!("the global worker resolves rebuilds"),
+            Some(Cmd::Rebuild(..) | Cmd::Admit(..)) => {
+                unreachable!("the global worker resolves these")
+            }
             Some(Cmd::RebuildPart(seq, claims, next_plan, done)) => {
                 if let Some(next) = next_plan {
                     self.policy = Arc::new(next.reverse.clone());
@@ -1100,11 +1139,42 @@ impl Database {
         std::borrow::Cow::Owned(chart::ChartIndex::from_claims_named(&places, state.names))
     }
 
+    /// Whether a chart hit still stands among the revisions `admits` lets
+    /// through (D-050-73).
+    ///
+    /// A container's chart is only told of place claims in that container. A
+    /// place that moved to another container, or whose id became another
+    /// kind, is still in it, so the revision rows have the last word. A newer
+    /// place in the same container keeps the hit: the chart learns of that
+    /// one itself, and may be a batch behind `views`.
+    fn chart_hit_stands(
+        &self,
+        views: &ShardViews,
+        hit: &chart::ChartHit,
+        admits: impl Fn(crate::hlc::SessionId, crate::ids::RevisionId) -> bool,
+    ) -> bool {
+        let view = views.of(hit.claim);
+        let Some(latest) = crate::shard_view::latest_admitted_meta(view, hit.claim, admits) else {
+            return true;
+        };
+        if latest.revision <= hit.revision {
+            return true;
+        }
+        let names = self.system_kind_names();
+        !latest.tombstone
+            && names.is(latest.kind.as_str(), SystemKind::Place)
+            && crate::shard_view::claim_at(view, hit.claim, latest.revision)
+                .and_then(|claim| chart::container_of_named(&claim, names))
+                == Some(hit.container)
+    }
+
     pub fn chart_cell(&self, container: NodeId, cell: &VectorKey) -> Vec<NodeId> {
+        let views = self.routed_views();
         let state = self.indexes.load_for_live_read();
         self.chart_in(&state, Some(container))
             .cell_candidates(container, cell)
             .into_iter()
+            .filter(|hit| self.chart_hit_stands(&views, hit, |_, _| true))
             .map(|hit| hit.claim)
             .collect()
     }
@@ -1115,6 +1185,7 @@ impl Database {
         cell: &VectorKey,
         cut: &SealedCut,
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
+        let views = self.routed_views();
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
         match self.chart_in(&state, Some(container)).cell_candidates_at(
@@ -1122,7 +1193,15 @@ impl Database {
             cell,
             |session, revision| cut.admits_revision(session, revision),
         ) {
-            Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
+            Ok(hits) => Ok(hits
+                .into_iter()
+                .filter(|hit| {
+                    self.chart_hit_stands(&views, hit, |session, revision| {
+                        cut.admits_revision(session, revision)
+                    })
+                })
+                .map(|hit| hit.claim)
+                .collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
             }),
@@ -1130,10 +1209,12 @@ impl Database {
     }
 
     pub fn chart_box(&self, container: NodeId, region: &BoxQuery) -> Vec<NodeId> {
+        let views = self.routed_views();
         let state = self.indexes.load_for_live_read();
         self.chart_in(&state, Some(container))
             .box_candidates(container, region)
             .into_iter()
+            .filter(|hit| self.chart_hit_stands(&views, hit, |_, _| true))
             .map(|hit| hit.claim)
             .collect()
     }
@@ -1144,6 +1225,7 @@ impl Database {
         region: &BoxQuery,
         cut: &SealedCut,
     ) -> Result<Vec<NodeId>, crate::engine_error::EngineError> {
+        let views = self.routed_views();
         self.indexes.wait_caught_up()?;
         let state = self.indexes.load();
         match self.chart_in(&state, Some(container)).box_candidates_at(
@@ -1151,7 +1233,15 @@ impl Database {
             region,
             |session, revision| cut.admits_revision(session, revision),
         ) {
-            Ok(hits) => Ok(hits.into_iter().map(|hit| hit.claim).collect()),
+            Ok(hits) => Ok(hits
+                .into_iter()
+                .filter(|hit| {
+                    self.chart_hit_stands(&views, hit, |session, revision| {
+                        cut.admits_revision(session, revision)
+                    })
+                })
+                .map(|hit| hit.claim)
+                .collect()),
             Err(oldest) => Err(crate::engine_error::EngineError::BehindRetention {
                 oldest_available: oldest,
             }),
@@ -1159,9 +1249,12 @@ impl Database {
     }
 
     pub fn chart_block_order(&self, container: NodeId, order: Order) -> Vec<VectorKey> {
+        let views = self.routed_views();
         let state = self.indexes.load_for_live_read();
         self.chart_in(&state, Some(container))
-            .block_order(container, order)
+            .block_order(container, order, |hit| {
+                self.chart_hit_stands(&views, hit, |_, _| true)
+            })
     }
 
     pub fn judgments_for(&self, node: NodeId) -> Vec<NodeId> {
@@ -1175,8 +1268,11 @@ impl Database {
     }
 
     pub fn judgments_at_key(&self, key: &VectorKey) -> Vec<NodeId> {
+        let views = self.routed_views();
         let state = self.indexes.load_for_live_read();
-        let keys = self.chart_in(&state, None).keys_by_subject();
+        let keys = self
+            .chart_in(&state, None)
+            .keys_by_subject(|hit| self.chart_hit_stands(&views, hit, |_, _| true));
         state
             .judgment
             .at_key(key, |node| keys.get(&node).cloned())
