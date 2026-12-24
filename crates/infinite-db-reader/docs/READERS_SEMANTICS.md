@@ -32,7 +32,7 @@ its own crate only if its dependencies diverge (G-R-SPLIT).
 ## D-R2 — Independent versioning
 
 The crate starts at `0.1.0`. Version `0.2.0` depends on `infinite-db` 0.6.0
-and `infinite-db-vkey` 0.6.0. 0.1 publishes when G-R-PUBLISH is green.
+and `infinite-db-vkey` 0.6.0; `0.3.0` depends on 0.7.0 and 0.6.1. 0.1 publishes when G-R-PUBLISH is green.
 
 ## D-R3 — The reader never writes, except profile claims
 

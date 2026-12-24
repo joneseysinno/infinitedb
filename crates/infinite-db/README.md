@@ -5,7 +5,8 @@ Every structure built from claims is a lens. Graph, place forest, zoom, and
 space-filling curves are not stored.
 
 Decisions are in [`SEMANTICS.md`](SEMANTICS.md). The stored shape is the storage
-contract. Format on disk is V6.
+contract. New databases are format 10 on disk, or 11 when encrypted; formats 6
+to 9 open as they are.
 
 ## The claim ledger
 
@@ -68,10 +69,12 @@ power loss. A commit that returns `Err` is not admitted later, unless the
 error is `EngineError::CommittedWithError` (`err.is_committed()`): the WAL
 fsync landed, reopen admits the intent, and a retry would write it twice.
 
-Every claim lives in memory: sealed blocks are loaded at open, and open
-rebuilds the derived maps from every claim. The largest database is bounded
-by RAM, and open time grows with the ledger. That is the embedded trade-off;
-`memory_gate` records the bytes per claim. `export_claims` and
+By default every claim is indexed in memory: open reads every sealed block and
+rebuilds the derived maps, so the largest database is bounded by RAM and open
+time grows with the ledger. `memory_gate` records the bytes per claim.
+`OpenOptions::saved_catalogue` keeps the index rows of sealed blocks on disk
+instead, so a large database opens fast and small, for more disk and slower
+lookups. `export_claims` and
 `query_operation_errors` scan every claim.
 
 `OpenOptions::encryption` encrypts a new database's files under a master key

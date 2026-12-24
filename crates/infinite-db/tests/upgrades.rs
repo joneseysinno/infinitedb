@@ -7,7 +7,7 @@ use std::time::Duration;
 use infinite_db::commit_log;
 use infinite_db::{Claim, CommitSpan, EngineError, InfiniteDb, NodeId, ReadView};
 
-const VERSIONS: [&str; 4] = ["0.5.0", "0.5.1", "0.6.0", "0.6.1"];
+const VERSIONS: [&str; 5] = ["0.5.0", "0.5.1", "0.6.0", "0.6.1", "0.7.0"];
 const COMMITS: u8 = 12;
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -94,7 +94,7 @@ fn versions_with_a_commit_log_answer_for_every_commit() {
     if infinite_db::open::testing_encrypted() {
         return; // About the bytes of a plain database.
     }
-    for version in ["0.5.1", "0.6.0", "0.6.1"] {
+    for version in ["0.5.1", "0.6.0", "0.6.1", "0.7.0"] {
         let dir = ledger(version);
         let db = InfiniteDb::open(dir.path()).unwrap();
         assert!(db.inner().unrecorded_claims().unwrap().is_empty());
