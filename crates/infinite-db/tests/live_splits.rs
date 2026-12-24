@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use infinite_db::{Claim, Database, Kind, NodeId, OpenOptions, ReadView, SpaceId};
 
-use common::crash::{capture_checkpointed, lose_unsynced};
+use common::crash::{capture_checkpointed, die, lose_unsynced};
 
 fn member(id: u128, payload: Vec<u8>) -> Claim {
     Claim::new(
@@ -178,7 +178,7 @@ fn a_crash_right_after_a_split_recovers_from_the_logs() {
     let parent = db.routing().leaves()[1].shard;
     db.split_live(parent).unwrap();
     write(&db, 140..170, 1);
-    std::mem::forget(db);
+    die(db);
     lose_unsynced(dir.path());
 
     let db = Database::open_with(dir.path(), options()).unwrap();
@@ -209,7 +209,7 @@ fn a_split_under_a_durability_window_never_keeps_half_a_commit() {
     db.split_live(parent).unwrap();
     write_in(&db, &session, 80..100, 1);
     std::mem::forget(session);
-    std::mem::forget(db);
+    die(db);
     lose_unsynced(dir.path());
 
     let db = Database::open_with(dir.path(), opts).unwrap();

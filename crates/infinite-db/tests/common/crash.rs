@@ -33,6 +33,20 @@ fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
+/// Leave `db` as a killed process would: nothing is flushed or closed.
+///
+/// The threads of a forgotten database run on, unlike a dead one's, and a
+/// seal behind the last commit still writes its block and shortens its shard
+/// log. This waits for it, so that nobody changes the files under the next
+/// open.
+#[allow(dead_code)]
+pub fn die(db: infinite_db::Database) {
+    while db.testing_is_sealing() {
+        std::thread::yield_now();
+    }
+    std::mem::forget(db);
+}
+
 /// Record the lengths a later crash is allowed to keep.
 pub fn capture_checkpointed(root: &Path) {
     if let Ok(Some(record)) = infinite_db::checkpoint::load(&infinite_db::open::testing_root(root))

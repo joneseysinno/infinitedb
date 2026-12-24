@@ -1975,3 +1975,20 @@ all claims to rebuild the indexes, and lists grew by a copy for each row.
 
 Files, answers and the rules of recovery are as before. An open still reads
 every claim, so its time grows with the ledger.
+
+### D-050-88 — A sealed block's index rows can be saved beside it
+
+An open is still as long as the ledger, because every index is made again from
+the claims. A sealed block never changes, so the rows made from it can be kept.
+
+1. **Derived, never trusted alone.** A catalogue file names the blocks it covers
+   by number and checksum. If one is missing, damaged or of another block, the
+   rows are made from the block again.
+2. **Read by the piece.** Rows sit in key order in 16 KiB pages, compressed,
+   each with a checksum of its own. An open reads the footer and a summary; a
+   lookup reads the table's page index and filter once, then a page.
+3. **Merged without the blocks.** Catalogues of one shard merge into one, so a
+   lookup need not ask every block.
+
+Only the file, with the revision rows, exists so far (`sidecar`). No database
+writes or reads one yet.

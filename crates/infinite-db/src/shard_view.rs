@@ -145,6 +145,24 @@ impl<'a> IntoIterator for &'a RevisionList {
 }
 
 impl RevisionMeta {
+    pub(crate) fn from_parts(
+        revision: RevisionId,
+        session: SessionId,
+        tombstone: bool,
+        scope: SpaceId,
+        kind: Kind,
+        block: u64,
+        tags: TagSet,
+    ) -> Self {
+        Self {
+            stamp: PackedRevision::new(revision, session, tombstone),
+            scope,
+            kind,
+            block,
+            tags,
+        }
+    }
+
     pub(crate) fn from_claim(claim: &Claim, block: u64) -> Self {
         Self {
             stamp: PackedRevision::new(claim.revision(), claim.session(), claim.tombstone()),

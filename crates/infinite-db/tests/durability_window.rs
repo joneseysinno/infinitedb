@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use infinite_db::{Claim, Database, Kind, NodeId, OpenOptions, ReadView, SpaceId};
 
-use common::crash::{capture_checkpointed, lose_unsynced};
+use common::crash::{capture_checkpointed, die, lose_unsynced};
 
 fn member(id: u128, payload: Vec<u8>) -> Claim {
     Claim::new(
@@ -44,15 +44,10 @@ fn present(db: &Database, i: u128) -> bool {
 }
 
 fn crash(db: Database, sessions: Vec<infinite_db::WriteSession>) {
-    // The threads of a forgotten database run on, unlike a crashed one's:
-    // let the block being written land first.
-    while db.testing_is_sealing() {
-        std::thread::yield_now();
-    }
     for session in sessions {
         std::mem::forget(session);
     }
-    std::mem::forget(db);
+    die(db);
 }
 
 #[test]
