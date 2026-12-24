@@ -168,7 +168,14 @@ impl Database {
     }
 
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
-        let recovered = open::recover(path.as_ref(), options)?;
+        let own_cache = options
+            .block_cache_bytes
+            .or(options.memory_budget.map(|budget| budget / 2));
+        let block_cache = Arc::new(match &options.runtime {
+            Some(shared) => shared.cache(own_cache),
+            None => crate::block_cache::BlockCache::new(own_cache),
+        });
+        let recovered = open::recover(path.as_ref(), options, &block_cache)?;
         let window = match recovered.options.durability_window {
             Some(window)
                 if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
@@ -208,14 +215,6 @@ impl Database {
             )?,
         };
         let io_pool = Arc::clone(runtime.io());
-        let block_cache = Arc::new(
-            runtime.cache(
-                recovered
-                    .options
-                    .block_cache_bytes
-                    .or(recovered.options.memory_budget.map(|b| b / 2)),
-            ),
-        );
         // Index rows past the memory budget go to sorted runs: half of it
         // for incidence (D-050-58), half for tags and scopes (D-050-60).
         let (spill, key_spill) = crate::index::spill_for(
@@ -232,22 +231,31 @@ impl Database {
                 crate::index_recipe::read_cached_filters(&recovered.root),
                 key_spill,
             ));
-        let mut shards = Vec::with_capacity(recovered.tails.len());
-        for (index, tail) in recovered.tails.into_iter().enumerate() {
-            shards.push(ShardQueue::spawn_in(
-                &io_pool,
-                &recovered.root,
-                usize::from(recovered.router.shard_id(index)),
-                tail,
-                recovered.options.io.write_queue_capacity,
-                recovered.options.io.wal_group_commit_interval,
-                recovered.options.io.hot_segment_seal_threshold,
-                recovered.options.io.hot_segment_seal_bytes,
-                Arc::clone(&block_cache),
-                window.clone(),
-                Arc::clone(&view_filters),
-            )?);
-        }
+        let threads = open::threads(&recovered.options);
+        let (root, router, io) = (&recovered.root, &recovered.router, &recovered.options.io);
+        let loaded = recovered.tails.into_iter().zip(recovered.blocks);
+        let shards = crate::parallel::map(
+            threads,
+            loaded.enumerate().collect(),
+            |(index, (tail, blocks))| {
+                ShardQueue::spawn_in(
+                    &io_pool,
+                    root,
+                    usize::from(router.shard_id(index)),
+                    blocks,
+                    tail,
+                    io.write_queue_capacity,
+                    io.wal_group_commit_interval,
+                    io.hot_segment_seal_threshold,
+                    io.hot_segment_seal_bytes,
+                    Arc::clone(&block_cache),
+                    window.clone(),
+                    Arc::clone(&view_filters),
+                )
+            },
+        )
+        .into_iter()
+        .collect::<std::io::Result<Vec<_>>>()?;
         let branches = crate::branch_overlay::BranchStore::open(&recovered.root)?;
         let commits = CommitLog::open_in(&recovered.root, runtime.logs())?;
         let floor = crate::index::read_floor(&recovered.root);
@@ -320,7 +328,7 @@ impl Database {
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
         };
-        db.open_indexes()?;
+        db.open_indexes(threads)?;
         if !floor.is_empty() {
             db.set_feed_floor(floor)?;
         }
@@ -512,6 +520,7 @@ impl Database {
                 &self.io_pool,
                 &self.root,
                 usize::from(child),
+                crate::block_codec::load_shard_blocks(&self.root, child)?,
                 Vec::new(),
                 self.io.write_queue_capacity,
                 self.io.wal_group_commit_interval,
@@ -1492,19 +1501,22 @@ impl Database {
 
     /// Open: build every index under the plan the ledger declares, before
     /// the database is handed out.
-    fn open_indexes(&self) -> Result<(), EngineError> {
-        let claims = self.export_claims();
-        self.open_scope_commits(&claims)?;
+    fn open_indexes(&self, threads: usize) -> Result<(), EngineError> {
+        let runs = crate::index::claim_runs(&self.shard_views(), threads);
+        self.open_scope_commits(&runs, threads)?;
         {
             let mut recipes = self.recipes.lock().unwrap_or_else(|p| p.into_inner());
-            for group in claims.chunk_by(|a, b| a.id() == b.id()) {
-                let latest = group.last().expect("chunk is not empty");
-                if self
-                    .system_kind_names()
-                    .is(latest.kind().as_str(), SystemKind::IndexRecipe)
-                {
-                    recipes.insert(latest.id(), latest.clone());
-                }
+            let names = self.system_kind_names();
+            let found = crate::parallel::map(threads, runs.iter().collect(), |claims| {
+                claims
+                    .chunk_by(|a, b| a.id() == b.id())
+                    .map(|group| group.last().expect("chunk is not empty"))
+                    .filter(|latest| names.is(latest.kind().as_str(), SystemKind::IndexRecipe))
+                    .cloned()
+                    .collect::<Vec<Claim>>()
+            });
+            for latest in found.into_iter().flatten() {
+                recipes.insert(latest.id(), latest);
             }
         }
         let plan = self.plan_from_recipes();
@@ -1517,7 +1529,7 @@ impl Database {
         }
         crate::index_recipe::write_cached_filters(&self.root, &filters)?;
         let done = self.indexes.start_rebuild(
-            crate::index::RebuildSource::Claims(claims),
+            crate::index::RebuildSource::Runs(runs),
             Some(plan.derive_plan()),
         );
         done.recv()
@@ -1788,9 +1800,9 @@ impl Database {
     }
 
     /// Open: work out the last commit of each scope again.
-    fn open_scope_commits(&self, claims: &[Claim]) -> Result<(), EngineError> {
+    fn open_scope_commits(&self, runs: &[Vec<Claim>], threads: usize) -> Result<(), EngineError> {
         let spans = self.commits.spans()?;
-        let rebuilt = crate::scope_commit::rebuild(claims, &spans);
+        let rebuilt = crate::scope_commit::rebuild(runs, &spans, threads);
         let mut wanted: Vec<usize> = rebuilt.records.values().copied().collect();
         wanted.sort_unstable();
         wanted.dedup();

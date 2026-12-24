@@ -95,6 +95,9 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     // The threads that write sealed blocks take their next job under it. A
     // shard's I/O thread hands one over when its tail is full (D-050-80).
     "seal_pool.rs",
+    // Hands work out to the threads of one open or rebuild (D-050-87). No
+    // commit takes it.
+    "parallel.rs",
     // Holds the signal that the log's worker has stopped, for drop.
     "commit_log.rs",
 ];

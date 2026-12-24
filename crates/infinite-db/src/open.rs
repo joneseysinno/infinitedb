@@ -13,8 +13,10 @@ use std::collections::{BTreeMap, HashSet};
 use crate::hlc::GLOBAL_SESSION;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::block_codec::load_shard_blocks;
+use crate::block_cache::BlockCache;
+use crate::block_codec::{Key, ShardBlocks, load_blocks};
 use crate::claim::Claim;
 use crate::commit_log::{self, CommitRecord};
 use crate::engine_error::EngineError;
@@ -27,6 +29,7 @@ use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::intent::IntentCheckpoint;
 use crate::io_thread::IoThreadConfig;
+use crate::parallel;
 use crate::replication_gate::ReplicationGatePolicy;
 use crate::routing::{self, Router};
 use crate::session::SessionWatermarks;
@@ -163,6 +166,9 @@ pub(crate) struct Recovered {
     /// Which shard holds which ids; `tails[i]` belongs to its `leaves()[i]`.
     pub router: Router,
     pub tails: Vec<Vec<Claim>>,
+    /// Each shard's blocks, in the same order as `tails`. Open reads block
+    /// files here and nowhere else (D-050-87).
+    pub blocks: Vec<ShardBlocks>,
     pub watermarks: std::sync::Arc<SessionWatermarks>,
     pub store: std::sync::Arc<SessionWalStore>,
     pub options: OpenOptions,
@@ -172,7 +178,21 @@ pub(crate) struct Recovered {
     pub quarantined_blocks: Vec<(crate::block::BlockId, String)>,
 }
 
-pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, EngineError> {
+/// Threads open works on: what `io_threads` or the shared runtime allows
+/// for shard I/O, and one per CPU when neither says.
+pub(crate) fn threads(options: &OpenOptions) -> usize {
+    match (&options.runtime, options.io_threads) {
+        (Some(runtime), _) => runtime.io().io_threads().min(parallel::cpus()),
+        (None, 0) => parallel::cpus(),
+        (None, n) => n.min(parallel::cpus()),
+    }
+}
+
+pub(crate) fn recover(
+    root: &Path,
+    options: OpenOptions,
+    cache: &Arc<BlockCache>,
+) -> Result<Recovered, EngineError> {
     if root.exists() {
         if let Some(found) = format::read_format(root)? {
             if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V10).contains(&found) {
@@ -217,29 +237,22 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         creating,
     )?);
     let window_cut = crate::durability::read_cut(root)?;
-    let mut tails = Vec::with_capacity(shard_count);
-    let mut present: HashSet<(NodeId, RevisionId)> = HashSet::new();
-    let mut sealed_sessions: Vec<(u32, RevisionId)> = Vec::new();
+    let threads = threads(&options);
+    let ids: Vec<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();
+    let mut blocks = load_blocks(root, &ids, Some(cache), threads)?;
     let mut next_blocks = Vec::with_capacity(shard_count);
     let mut quarantined_blocks = Vec::new();
-    for (index, leaf) in router.leaves().iter().enumerate() {
-        let id = leaf.shard;
-        let loaded = load_shard_blocks(root, id)?;
-        let newest_block = loaded.newest_local;
-        quarantined_blocks.extend(loaded.corrupt);
-        for block in &loaded.blocks {
-            for claim in block.decoded().claims() {
-                present.insert(claim.residence_key());
-                sealed_sessions.push((claim.session().0, claim.revision()));
-            }
-        }
+    for (id, loaded) in ids.iter().zip(&mut blocks) {
+        quarantined_blocks.append(&mut loaded.corrupt);
         // Matches `ShardState::open`: one past the newest block, else 1.
-        next_blocks.push((id, newest_block.unwrap_or(0).saturating_add(1)));
+        next_blocks.push((*id, loaded.newest_local.unwrap_or(0).saturating_add(1)));
+    }
+    let load_tail = |(id, blocks): (u16, &ShardBlocks)| -> Result<Vec<Claim>, EngineError> {
         let path = shard_path(root, usize::from(id));
         // A seal after the checkpoint truncated the tail it measured (C2).
         let synced = checkpoint
             .as_ref()
-            .and_then(|record| record.tail_floor(id, newest_block));
+            .and_then(|record| record.tail_floor(id, blocks.newest_local));
         if window_cut.is_some() {
             // A durability window wrote tails before their logs were
             // durable. Past the checkpoint, the cut logs are the truth:
@@ -260,10 +273,16 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         if loaded.format == Some(LogFormat::Plain) && adding_checks {
             shard_log::rewrite_checked(&path, &tail)?;
         }
-        tail.retain(|claim| present.insert(claim.residence_key()));
-        debug_assert_eq!(tails.len(), index);
-        tails.push(tail);
-    }
+        retain_new(blocks, &mut tail);
+        Ok(tail)
+    };
+    let mut tails = parallel::map(
+        threads,
+        ids.iter().copied().zip(&blocks).collect(),
+        load_tail,
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     if adding_checks {
         format::finish_checks(root)?;
     }
@@ -273,6 +292,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     if let Some(cut) = &window_cut {
         crate::durability::apply_cut(root, cut, &wal_ids)?;
     }
+    // What the session logs give each shard, less what it has.
     let mut fresh = vec![Vec::new(); shard_count];
     let mut wal_commits = Vec::new();
     let mut recovered_sessions = Vec::new();
@@ -293,29 +313,33 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
                 }
                 let frames = recovered.frames;
                 let (groups, trailing) = split_frames(frames);
+                let mut stage = |claim: Claim| fresh[router.route(claim.id())].push(claim);
                 for (group, checkpoint) in groups {
                     wal_commits.push(WalCommit {
                         session,
                         checkpoint,
                     });
-                    stage(&router, &mut tails, &mut fresh, &mut present, group);
+                    group.into_iter().for_each(&mut stage);
                 }
                 if !trailing.is_empty() {
-                    stage(
-                        &router,
-                        &mut tails,
-                        &mut fresh,
-                        &mut present,
-                        vec![interrupted_claim(
-                            session,
-                            &trailing,
-                            options.system_kind_names.unwrap_or_default(),
-                        )],
-                    );
+                    stage(interrupted_claim(
+                        session,
+                        &trailing,
+                        options.system_kind_names.unwrap_or_default(),
+                    ));
                 }
                 recovered_sessions.push(session);
             }
         }
+    }
+    for ((claims, tail), blocks) in fresh.iter_mut().zip(&mut tails).zip(&blocks) {
+        if claims.is_empty() {
+            continue;
+        }
+        let held: HashSet<Key> = tail.iter().map(Claim::residence_key).collect();
+        claims.retain(|claim| !held.contains(&claim.residence_key()));
+        retain_new(blocks, claims);
+        tail.extend(claims.iter().cloned());
     }
 
     // Shards and `commits.bin` become durable before the WAL is truncated.
@@ -338,7 +362,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
     for claim in tails.iter().flatten() {
         note_session(&mut highest, claim.session().0, claim.revision());
     }
-    for (sid, revision) in sealed_sessions {
+    for (sid, revision) in blocks.iter().flat_map(ShardBlocks::newest_by_session) {
         note_session(&mut highest, sid, revision);
     }
     for revision in highest.values() {
@@ -392,6 +416,7 @@ pub(crate) fn recover(root: &Path, options: OpenOptions) -> Result<Recovered, En
         root: root.to_path_buf(),
         router,
         tails,
+        blocks,
         watermarks,
         store,
         options,
@@ -540,21 +565,13 @@ fn settle_router(root: &Path, base: usize) -> Result<Router, EngineError> {
     Ok(router)
 }
 
-fn stage(
-    router: &Router,
-    tails: &mut [Vec<Claim>],
-    fresh: &mut [Vec<Claim>],
-    present: &mut HashSet<(NodeId, RevisionId)>,
-    claims: Vec<Claim>,
-) {
-    for claim in claims {
-        if !present.insert(claim.residence_key()) {
-            continue;
-        }
-        let index = router.route(claim.id());
-        tails[index].push(claim.clone());
-        fresh[index].push(claim);
+/// Keep the first copy of each of `claims` that no block holds.
+fn retain_new(blocks: &ShardBlocks, claims: &mut Vec<Claim>) {
+    let mut wanted: HashSet<Key> = claims.iter().map(Claim::residence_key).collect();
+    for sealed in blocks.sealed_among(&wanted) {
+        wanted.remove(&sealed);
     }
+    claims.retain(|claim| wanted.remove(&claim.residence_key()));
 }
 
 fn interrupted_claim(

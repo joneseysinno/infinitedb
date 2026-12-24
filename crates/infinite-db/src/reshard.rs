@@ -15,7 +15,7 @@ use std::io;
 use std::path::Path;
 
 use crate::block::SealedBlock;
-use crate::block_codec::{load_shard_blocks, write_block_in};
+use crate::block_codec::write_block_in;
 use crate::claim::Claim;
 use crate::engine_error::EngineError;
 use crate::open::{OpenOptions, recover};
@@ -34,21 +34,17 @@ pub fn split_shard(
     options: OpenOptions,
     shard: u16,
 ) -> Result<(u16, u16), EngineError> {
-    let recovered = recover(root, options)?;
-    let router = recovered.router;
+    let cache = std::sync::Arc::new(crate::block_cache::BlockCache::new(None));
+    let mut recovered = recover(root, options, &cache)?;
+    let router = recovered.router.clone();
     let position = router.position(shard).ok_or_else(|| {
         EngineError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("shard {shard} is not a live shard"),
         ))
     })?;
-    let tail = recovered
-        .tails
-        .into_iter()
-        .nth(position)
-        .unwrap_or_default();
-
-    let loaded = load_shard_blocks(root, shard)?;
+    let tail = recovered.tails.swap_remove(position);
+    let loaded = recovered.blocks.swap_remove(position);
     if let Some((id, reason)) = loaded.corrupt.first() {
         return Err(EngineError::Io(io::Error::new(
             io::ErrorKind::InvalidData,

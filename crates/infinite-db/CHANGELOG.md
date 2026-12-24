@@ -34,6 +34,14 @@ Breaking changes, in short:
   wrote, commit notes included. Once something is written on a branch, 0.6.1
   refuses it ("truncated branch file") until 0.7.0 drops that branch.
 
+Opening large databases (D-050-87).
+
+- Opening is nearly six times faster on 4 CPUs: 4 million links take 3.9 s,
+  they took 22 s. On one CPU it is three times faster. It used to read every block
+  twice, one shard at a time. Files do not change.
+- `ShardQueue::spawn_in` and `ShardState::open` take the shard's blocks, from
+  `block_codec::load_shard_blocks`.
+
 Damaged branch logs (D-050-86).
 
 - New: `Database::torn_branch_logs`. A last commit on a branch that is cut

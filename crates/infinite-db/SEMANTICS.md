@@ -1953,3 +1953,25 @@ damaged length in the middle of a log hid every commit after it.
    log is searched for a whole one, because the damaged part can be the length.
 
 A log cut exactly between two commits still reads as a shorter log.
+
+### D-050-87 — Open reads each block file once, on every core
+
+An open read and decoded every block twice, one shard at a time: once to learn
+which claims are sealed, and again to build the shards. Then one thread sorted
+all claims to rebuild the indexes, and lists grew by a copy for each row.
+
+1. **One read.** Recovery decodes the blocks and hands them, with their revision
+   rows, to the shards. With a bounded cache a block's claims go to the cache as
+   soon as it is read, so an open holds no more decoded blocks than it has
+   threads.
+2. **Every core.** Block files, shard logs, shard views and index rows are worked
+   on side by side. `io_threads`, or the shared runtime's, is the limit for the
+   first three, `index_partitions` for the last.
+3. **Repeats are looked for where they can be.** A crash can leave a claim in two
+   blocks, or in a block and a log. Both copies have one revision, so only
+   revisions that two blocks cover, or a block and the log, are compared.
+4. **Lists are made whole.** Index rows are sorted first and each list is made
+   once, at its length.
+
+Files, answers and the rules of recovery are as before. An open still reads
+every claim, so its time grows with the ledger.

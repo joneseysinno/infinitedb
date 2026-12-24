@@ -27,6 +27,7 @@ use crate::index::runs::{
 use crate::index::shared_vec::{self, SharedVec};
 
 use crate::block::SealedBlock;
+use crate::block_codec::{IdRow, block_rows};
 use crate::claim::Claim;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
@@ -632,16 +633,20 @@ impl ShardViewHandle {
     /// compaction use this; each block is decoded once, in turn, and its
     /// claims are not kept.
     pub fn publish_full(&self, blocks: &[SealedBlock], tail: &[Claim]) {
+        let rows = blocks.iter().map(block_rows).collect();
+        self.publish_rows(blocks, rows, tail);
+    }
+
+    /// [`Self::publish_full`], given the revision rows of each block.
+    pub(crate) fn publish_rows(
+        &self,
+        blocks: &[SealedBlock],
+        rows: Vec<Vec<IdRow>>,
+        tail: &[Claim],
+    ) {
         let segments = split_segment(tail);
-        let mut metas: Vec<(NodeId, RevisionMeta)> = Vec::new();
-        for block in blocks {
-            let local = block.id().local;
-            let decoded = block.decoded();
-            metas.reserve(decoded.len());
-            for claim in decoded.claims() {
-                metas.push((claim.id(), RevisionMeta::from_claim(claim, local)));
-            }
-        }
+        let mut metas = Vec::with_capacity(rows.iter().map(Vec::len).sum::<usize>() + tail.len());
+        metas.extend(rows.into_iter().flatten());
         for claim in tail {
             metas.push((claim.id(), RevisionMeta::from_claim(claim, IN_TAIL)));
         }

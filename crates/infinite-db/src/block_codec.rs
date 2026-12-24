@@ -2,12 +2,16 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::block::{BlockId, CompressedPage, DecodedBlock, Layout, PageRef, SealedBlock};
+use crate::block_cache::BlockCache;
+use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
 use crate::ids::{NodeId, RevisionId};
-use std::collections::HashSet;
+use crate::shard_view::RevisionMeta;
+use std::collections::{BTreeMap, HashSet};
 
 const MAGIC: &[u8; 8] = b"IDB_BLK6";
 /// Block format 7 (D-050-63): the same claims, in LZ4-compressed pages.
@@ -345,27 +349,29 @@ fn decode_block(bytes: &[u8]) -> io::Result<(BlockId, DecodedBlock, Paging)> {
     if sorted_ids(&claims) != ids {
         return Err(corrupt("block id filter does not match its claims"));
     }
-    // Files are written in block order, so this keeps record i at claim i.
+    let claims = match DecodedBlock::from_ordered(claims) {
+        Ok(decoded) => return Ok((BlockId { shard, local }, decoded, paging)),
+        Err(claims) => claims,
+    };
+    // Files are written in block order, which keeps record i at claim i.
     // A file in another order (none is written) is re-sorted, and its spans
     // are reordered with it.
-    let decoded = DecodedBlock::new(claims.clone());
-    if decoded.claims() != claims.as_slice() {
-        let Paging::Plain(mut spans) = paging else {
-            // Pages cover runs of claims in block order; nothing re-sorts them.
-            return Err(corrupt("compressed block is not in block order"));
-        };
-        let mut order: Vec<usize> = (0..claims.len()).collect();
-        let position: std::collections::HashMap<_, _> = decoded
-            .claims()
-            .iter()
-            .enumerate()
-            .map(|(at, claim)| (claim.residence_key(), at))
-            .collect();
-        order.sort_by_key(|at| position[&claims[*at].residence_key()]);
-        spans = order.into_iter().map(|at| spans[at]).collect();
-        return Ok((BlockId { shard, local }, decoded, Paging::Plain(spans)));
-    }
-    Ok((BlockId { shard, local }, decoded, paging))
+    let Paging::Plain(mut spans) = paging else {
+        // Pages cover runs of claims in block order; nothing re-sorts them.
+        return Err(corrupt("compressed block is not in block order"));
+    };
+    let keys: Vec<_> = claims.iter().map(Claim::residence_key).collect();
+    let decoded = DecodedBlock::new(claims);
+    let position: std::collections::HashMap<_, _> = decoded
+        .claims()
+        .iter()
+        .enumerate()
+        .map(|(at, claim)| (claim.residence_key(), at))
+        .collect();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|at| position[&keys[*at]]);
+    spans = order.into_iter().map(|at| spans[at]).collect();
+    Ok((BlockId { shard, local }, decoded, Paging::Plain(spans)))
 }
 
 pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
@@ -375,19 +381,100 @@ pub fn block_path(root: &Path, id: BlockId) -> std::path::PathBuf {
         .join(format!("{:016x}.blk", id.local))
 }
 
+/// A revision's row and the id it belongs to.
+pub(crate) type IdRow = (NodeId, RevisionMeta);
+
+/// A claim's residence key.
+pub(crate) type Key = (NodeId, RevisionId);
+
 /// A shard's blocks as `load_shard_blocks` found them.
 #[derive(Debug, Default)]
 pub struct ShardBlocks {
     /// Readable blocks in id order, each claim once.
     pub blocks: Vec<SealedBlock>,
     /// The file and page layout of each block in `blocks`, same order.
-    pub files: Vec<(std::path::PathBuf, Layout)>,
+    pub files: Vec<(PathBuf, Layout)>,
     /// Blocks that failed to read, by the id their file name gives, with
     /// the reason. Their files stay where they are.
     pub corrupt: Vec<(BlockId, String)>,
     /// The highest block number any file uses, readable or not. New blocks
     /// are numbered past it so a corrupt file is never overwritten.
     pub newest_local: Option<u64>,
+    /// The revision rows of each block in `blocks`, same order, so that a
+    /// shard's view is built without reading a block again (D-050-87).
+    pub(crate) rows: Vec<Vec<IdRow>>,
+    /// The oldest and newest revision of each block in `blocks`, same order.
+    pub(crate) spans: Vec<Option<(RevisionId, RevisionId)>>,
+}
+
+impl ShardBlocks {
+    /// Which of `keys` a block holds. Blocks are sealed in time order, so
+    /// the keys of a later tail miss nearly every block on its span alone.
+    pub(crate) fn sealed_among(&self, keys: &HashSet<Key>) -> HashSet<Key> {
+        let mut out = HashSet::new();
+        let Some((lo, hi)) = span_of(keys.iter().map(|key| key.1)) else {
+            return out;
+        };
+        for (rows, span) in self.rows.iter().zip(&self.spans) {
+            if span.is_none_or(|(oldest, newest)| newest < lo || hi < oldest) {
+                continue;
+            }
+            for (id, row) in rows {
+                let revision = row.revision();
+                if lo <= revision && revision <= hi && keys.contains(&(*id, revision)) {
+                    out.insert((*id, revision));
+                }
+            }
+        }
+        out
+    }
+
+    /// The newest sealed revision of each session.
+    pub(crate) fn newest_by_session(&self) -> BTreeMap<u32, RevisionId> {
+        let mut out: BTreeMap<u32, RevisionId> = BTreeMap::new();
+        for rows in &self.rows {
+            // Neighbours are often of one session: look it up when it changes.
+            for run in rows.chunk_by(|a, b| a.1.session() == b.1.session()) {
+                let newest = run.iter().map(|(_, row)| row.revision()).max();
+                let newest = newest.expect("a run is not empty");
+                let held = out.entry(run[0].1.session().0).or_insert(newest);
+                *held = newest.max(*held);
+            }
+        }
+        out
+    }
+}
+
+fn span_of(mut revisions: impl Iterator<Item = RevisionId>) -> Option<(RevisionId, RevisionId)> {
+    let first = revisions.next()?;
+    Some(revisions.fold((first, first), |(lo, hi), at| (lo.min(at), hi.max(at))))
+}
+
+/// Revisions more than one of `spans` covers, as disjoint ranges in order.
+/// Only a claim in one of them can be in two blocks.
+fn overlaps(
+    spans: impl Iterator<Item = (RevisionId, RevisionId)>,
+) -> Vec<(RevisionId, RevisionId)> {
+    let mut spans: Vec<_> = spans.collect();
+    spans.sort_unstable();
+    let mut out: Vec<(RevisionId, RevisionId)> = Vec::new();
+    let mut covered: Option<RevisionId> = None;
+    for (lo, hi) in spans {
+        if let Some(until) = covered.filter(|until| lo <= *until) {
+            let shared = hi.min(until);
+            match out.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(shared),
+                _ => out.push((lo, shared)),
+            }
+        }
+        covered = covered.max(Some(hi));
+    }
+    out
+}
+
+fn in_ranges(ranges: &[(RevisionId, RevisionId)], revision: RevisionId) -> bool {
+    let after = ranges.partition_point(|(lo, _)| *lo <= revision);
+    after > 0 && revision <= ranges[after - 1].1
 }
 
 fn local_from_name(name: &str) -> Option<u64> {
@@ -407,85 +494,182 @@ fn local_from_name(name: &str) -> Option<u64> {
 /// checksum) is quarantined: reported in [`ShardBlocks::corrupt`] and left
 /// on disk, and the rest of the shard opens (M6).
 pub fn load_shard_blocks(root: &Path, shard: u16) -> io::Result<ShardBlocks> {
-    let dir = root.join("shards").join(shard.to_string()).join("blocks");
-    let mut out = ShardBlocks::default();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    let mut blocks = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let text = name.to_string_lossy();
-        if !text.ends_with(".blk") {
+    let mut loaded = load_blocks(root, &[shard], None, 1)?;
+    Ok(loaded.pop().expect("one shard was asked for"))
+}
+
+/// [`load_shard_blocks`] of several shards, reading their files on up to
+/// `threads` threads (D-050-87). With a bounded `cache`, each block's claims
+/// go to it as soon as the block is read, so no more blocks are decoded at
+/// once than there are threads.
+pub(crate) fn load_blocks(
+    root: &Path,
+    shards: &[u16],
+    cache: Option<&Arc<BlockCache>>,
+    threads: usize,
+) -> io::Result<Vec<ShardBlocks>> {
+    let cache = cache.filter(|cache| cache.is_bounded());
+    let mut files = Vec::new();
+    for (at, shard) in shards.iter().enumerate() {
+        let dir = root.join("shards").join(shard.to_string()).join("blocks");
+        if !dir.exists() {
             continue;
         }
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "blk") {
+                files.push((at, path));
+            }
+        }
+    }
+    let read = crate::parallel::map(threads, files, |(at, path)| {
+        let found = read_block_with_layout(&path).map(|(block, layout)| {
+            let block = Loaded::new(block, path.clone(), layout);
+            if let Some(cache) = cache {
+                block.evict(cache);
+            }
+            block
+        });
+        (at, path, found)
+    });
+    let mut out: Vec<ShardBlocks> = shards.iter().map(|_| ShardBlocks::default()).collect();
+    let mut found: Vec<Vec<Loaded>> = shards.iter().map(|_| Vec::new()).collect();
+    for (at, path, read) in read {
+        let text = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let named = local_from_name(&text);
-        match read_block_with_layout(&entry.path()) {
+        let newest = &mut out[at].newest_local;
+        *newest = (*newest).max(named);
+        match read {
             Ok(block) => {
-                out.newest_local = out.newest_local.max(Some(block.0.id().local)).max(named);
-                blocks.push((entry.path(), block));
+                *newest = (*newest).max(Some(block.block.id().local));
+                found[at].push(block);
             }
             Err(err) => {
-                out.newest_local = out.newest_local.max(named);
-                let local = named.unwrap_or(u64::MAX);
-                out.corrupt
-                    .push((BlockId { shard, local }, format!("{text}: {err}")));
+                let id = BlockId {
+                    shard: shards[at],
+                    local: named.unwrap_or(u64::MAX),
+                };
+                out[at].corrupt.push((id, format!("{text}: {err}")));
             }
         }
     }
-    out.corrupt.sort_by_key(|(id, _)| *id);
-    blocks.sort_by_key(|(_, (block, _))| block.id().local);
-    let mut seen: HashSet<(NodeId, RevisionId)> = HashSet::new();
-    let mut kept = Vec::with_capacity(blocks.len());
-    for (path, (block, layout)) in blocks.into_iter().rev() {
-        let decoded = block.decoded();
-        let fresh = decoded
-            .claims()
+    let shards = out.into_iter().zip(found).collect();
+    crate::parallel::map(threads, shards, |(mut out, found)| {
+        out.corrupt.sort_by_key(|(id, _)| *id);
+        for block in each_claim_once(root, found, cache)? {
+            out.blocks.push(block.block);
+            out.files.push((block.path, block.layout));
+            out.rows.push(block.rows);
+            out.spans.push(block.span);
+        }
+        Ok(out)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// A block read from its file, and what the open keeps of it.
+struct Loaded {
+    block: SealedBlock,
+    path: PathBuf,
+    layout: Layout,
+    rows: Vec<IdRow>,
+    span: Option<(RevisionId, RevisionId)>,
+}
+
+impl Loaded {
+    fn new(block: SealedBlock, path: PathBuf, layout: Layout) -> Self {
+        let rows = block_rows(&block);
+        let span = span_of(rows.iter().map(|(_, row)| row.revision()));
+        Self {
+            block,
+            path,
+            layout,
+            rows,
+            span,
+        }
+    }
+
+    fn evict(&self, cache: &Arc<BlockCache>) {
+        self.block
+            .make_evictable(self.path.clone(), self.layout.clone(), cache);
+    }
+}
+
+/// The revision rows of `block`'s claims, in block order.
+pub(crate) fn block_rows(block: &SealedBlock) -> Vec<IdRow> {
+    let local = block.id().local;
+    let decoded = block.decoded();
+    let rows = decoded.claims().iter();
+    rows.map(|claim| (claim.id(), RevisionMeta::from_claim(claim, local)))
+        .collect()
+}
+
+/// `found` in id order, less every claim that a newer block holds too.
+fn each_claim_once(
+    root: &Path,
+    mut found: Vec<Loaded>,
+    cache: Option<&Arc<BlockCache>>,
+) -> io::Result<Vec<Loaded>> {
+    found.sort_by_key(|loaded| loaded.block.id().local);
+    let shared = overlaps(found.iter().filter_map(|loaded| loaded.span));
+    if shared.is_empty() {
+        return Ok(found);
+    }
+    let mut seen: HashSet<Key> = HashSet::new();
+    let mut kept = Vec::with_capacity(found.len());
+    for loaded in found.into_iter().rev() {
+        let suspects: Vec<Key> = loaded
+            .rows
             .iter()
-            .filter(|claim| !seen.contains(&claim.residence_key()))
-            .count();
-        if fresh == 0 && !decoded.is_empty() {
-            crate::fsio::remove_file(&path)?;
+            .map(|(id, row)| (*id, row.revision()))
+            .filter(|key| in_ranges(&shared, key.1))
+            .collect();
+        let repeated = suspects.iter().filter(|key| seen.contains(key)).count();
+        if repeated == loaded.rows.len() && repeated > 0 {
+            // Pinned first, so that no page of it stays in the cache.
+            loaded.block.pin();
+            crate::fsio::remove_file(&loaded.path)?;
             continue;
         }
-        let (block, layout) = if fresh == decoded.len() {
-            (block, layout)
+        let loaded = if repeated == 0 {
+            loaded
         } else {
-            let claims = decoded
+            // Pinned, so that no page of the old file stays in the cache
+            // under the number the rewritten block has too.
+            let claims = loaded.block.pin();
+            let claims = claims
                 .claims()
                 .iter()
                 .filter(|claim| !seen.contains(&claim.residence_key()))
                 .cloned()
                 .collect();
-            let trimmed = SealedBlock::seal(block.id().shard, block.id().local, claims);
+            let id = loaded.block.id();
+            let trimmed = SealedBlock::seal(id.shard, id.local, claims);
             // The file must hold what memory holds: an evicted block is
             // read back from it (D-050-51). The claims dropped here are
             // durable in a newer block, so rewriting in place loses none.
             let layout = write_block_in(root, &trimmed)?;
-            (trimmed, layout)
+            let trimmed = Loaded::new(trimmed, loaded.path, layout);
+            if let Some(cache) = cache {
+                trimmed.evict(cache);
+            }
+            trimmed
         };
-        seen.extend(
-            block
-                .decoded()
-                .claims()
-                .iter()
-                .map(|claim| claim.residence_key()),
-        );
-        kept.push((path, block, layout));
+        seen.extend(suspects);
+        kept.push(loaded);
     }
     kept.reverse();
-    for (path, block, layout) in kept {
-        out.files.push((path, layout));
-        out.blocks.push(block);
-    }
-    Ok(out)
+    Ok(kept)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claim::Claim;
     use crate::ids::{RevisionId, SpaceId};
     use crate::kind::Kind;
 
@@ -530,5 +714,65 @@ mod tests {
         let reread = read_block(&block_path(dir.path(), older.id())).unwrap();
         assert_eq!(reread.decoded().claims(), &[claim(1, 1)]);
         assert_eq!(loaded.files[0].0, block_path(dir.path(), older.id()));
+    }
+
+    #[test]
+    fn overlaps_are_what_two_spans_share() {
+        let rev = RevisionId::legacy;
+        let of = |spans: &[(u64, u64)]| -> Vec<(u64, u64)> {
+            overlaps(spans.iter().map(|(lo, hi)| (rev(*lo), rev(*hi))))
+                .into_iter()
+                .map(|(lo, hi)| (lo.legacy_sequence(), hi.legacy_sequence()))
+                .collect()
+        };
+        assert_eq!(of(&[(1, 4), (5, 9), (10, 10)]), vec![]);
+        assert_eq!(of(&[(5, 9), (1, 5)]), vec![(5, 5)]);
+        assert_eq!(of(&[(1, 20), (2, 4), (3, 6), (8, 9)]), vec![(2, 6), (8, 9)]);
+        let ranges = [(rev(2), rev(6)), (rev(8), rev(9))];
+        let inside: Vec<u64> = (0..12).filter(|n| in_ranges(&ranges, rev(*n))).collect();
+        assert_eq!(inside, vec![2, 3, 4, 5, 6, 8, 9]);
+    }
+
+    #[test]
+    fn a_crashed_compaction_reads_once_under_any_cache() {
+        for budget in [None, Some(0), Some(1 << 20)] {
+            let dir = tempfile::tempdir().unwrap();
+            // 1 is wholly in 3, 2 is half in 3, 3 repeats them, 4 is newer.
+            let blocks = [
+                SealedBlock::seal(5, 1, vec![claim(1, 1), claim(2, 2)]),
+                SealedBlock::seal(5, 2, vec![claim(3, 3), claim(4, 9)]),
+                SealedBlock::seal(5, 3, vec![claim(1, 1), claim(2, 2), claim(3, 3)]),
+                SealedBlock::seal(5, 4, vec![claim(5, 10)]),
+            ];
+            for block in &blocks {
+                write_block(&block_path(dir.path(), block.id()), block).unwrap();
+            }
+            let cache = Arc::new(BlockCache::new(budget));
+            let loaded = load_blocks(dir.path(), &[4, 5], Some(&cache), 3).unwrap();
+            assert!(loaded[0].blocks.is_empty());
+            let shard = &loaded[1];
+            let locals: Vec<u64> = shard.blocks.iter().map(|block| block.id().local).collect();
+            assert_eq!(locals, vec![2, 3, 4], "{budget:?}");
+            assert!(!block_path(dir.path(), blocks[0].id()).exists());
+            assert_eq!(shard.newest_local, Some(4));
+            let half = &shard.blocks[0];
+            assert_eq!(half.decoded().claims(), &[claim(4, 9)]);
+            let id = |raw| NodeId::from_raw(raw);
+            assert_eq!(half.find(id(4), RevisionId::legacy(9)), Some(claim(4, 9)));
+            assert_eq!(half.find(id(3), RevisionId::legacy(3)), None);
+            assert_eq!(
+                shard.rows.iter().map(Vec::len).collect::<Vec<_>>(),
+                [1, 3, 1]
+            );
+
+            let keys = [claim(4, 9), claim(4, 10), claim(9, 9), claim(1, 1)];
+            let keys = keys.iter().map(Claim::residence_key).collect();
+            let sealed = shard.sealed_among(&keys);
+            assert_eq!(sealed.len(), 2);
+            assert!(sealed.contains(&claim(4, 9).residence_key()));
+            assert!(sealed.contains(&claim(1, 1).residence_key()));
+            let newest = shard.newest_by_session();
+            assert_eq!(newest.values().copied().max(), Some(RevisionId::legacy(10)));
+        }
     }
 }

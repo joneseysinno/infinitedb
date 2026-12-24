@@ -70,6 +70,26 @@ impl Row {
     }
 }
 
+/// One end of a claim, before its row is made.
+struct End<'a> {
+    node: PackedId,
+    claim: &'a Claim,
+    /// Which of the claim's endpoints it is.
+    at: usize,
+}
+
+impl End<'_> {
+    /// By node and kind as the map is, then as the claims were admitted.
+    fn order(a: &Self, b: &Self) -> std::cmp::Ordering {
+        let node = |end: &Self| NodeId::from(end.node);
+        node(a)
+            .cmp(&node(b))
+            .then_with(|| a.claim.kind().cmp(b.claim.kind()))
+            .then_with(|| a.claim.residence_key().cmp(&b.claim.residence_key()))
+            .then_with(|| a.at.cmp(&b.at))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
     rows: OrdMap<(NodeId, Kind), SharedVec<Row>>,
@@ -101,33 +121,75 @@ impl IncidenceIndex {
         policy: &crate::options::ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
     ) -> Self {
-        Self::from_claims_spilling(claims, policy, keep, None)
+        let mut claims = claims.to_vec();
+        claims.sort_by_key(Claim::residence_key);
+        Self::from_runs(vec![claims], policy, keep, None)
     }
 
-    /// [`Self::from_claims_with`], writing rows to runs under `spill` as
-    /// they pass its row budget, so a rebuild never holds them all.
-    pub(crate) fn from_claims_spilling(
-        claims: &[Claim],
+    /// [`Self::from_claims_with`] of `runs`, which share no id and are each
+    /// sorted by id, then revision. Rows go to runs under `spill` as they
+    /// pass its row budget, so a rebuild never holds them all.
+    pub(crate) fn from_runs(
+        runs: Vec<Vec<Claim>>,
         policy: &crate::options::ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
         spill: Option<std::sync::Arc<super::runs::Spill>>,
     ) -> Self {
         let mut index = Self::default();
+        let limit = spill.as_ref().map_or(usize::MAX, |spill| spill.rows);
         index.runs.spill = spill;
-        let mut ordered: Vec<&Claim> = claims.iter().collect();
-        ordered.sort_by_key(|claim| (claim.id(), claim.revision()));
-        for revisions in ordered.chunk_by(|a, b| a.id() == b.id()) {
-            match revisions {
-                [claim] => index.admit_sole(claim, policy, &keep),
-                all => {
-                    for claim in all {
-                        index.admit_one_with(claim, policy, &keep);
+        let mut ends: Vec<End> = Vec::new();
+        for claims in &runs {
+            for revisions in claims.chunk_by(|a, b| a.id() == b.id()) {
+                for claim in revisions {
+                    let indexed = policy.indexes(claim.kind().as_str());
+                    if revisions.len() > 1 && (indexed || index.revisions.contains_key(&claim.id()))
+                    {
+                        index.note_revision(claim);
                     }
+                    if !indexed || claim.tombstone() {
+                        continue;
+                    }
+                    let kept = claim.endpoints().iter().enumerate();
+                    ends.extend(
+                        kept.filter(|(_, end)| keep(end.node()))
+                            .map(|(at, end)| End {
+                                node: end.node().into(),
+                                claim,
+                                at,
+                            }),
+                    );
+                }
+                if ends.len() >= limit {
+                    index.insert_ends(&mut ends);
+                    index.maybe_spill();
                 }
             }
-            index.maybe_spill();
         }
+        index.insert_ends(&mut ends);
         index
+    }
+
+    /// Add the rows of `ends`, whose nodes and kinds may have some already,
+    /// and empty it. Sorted first, so each list is made once at its length
+    /// and the map is filled in order. A list that grows a row at a time is
+    /// copied for each.
+    fn insert_ends(&mut self, ends: &mut Vec<End>) {
+        self.memory_rows += ends.len();
+        ends.sort_unstable_by(End::order);
+        for list in ends.chunk_by(|a, b| a.node == b.node && a.claim.kind() == b.claim.kind()) {
+            let key = (list[0].node.into(), list[0].claim.kind().clone());
+            let rows = list
+                .iter()
+                .map(|end| Row::new(end.claim, end.claim.endpoints()[end.at].polarity()));
+            match self.rows.get_mut(&key) {
+                Some(held) => rows.for_each(|row| held.push_back(row)),
+                None => {
+                    self.rows.insert(key, rows.collect());
+                }
+            }
+        }
+        ends.clear();
     }
 
     /// Spill to `spill` from now on (`None` keeps every row in memory).
@@ -550,6 +612,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_rebuild_in_runs_matches_admitting_one_by_one() {
+        // Hubs, self-loops, revisions that change kind, and tombstones.
+        let mut claims = Vec::new();
+        for id in 1..=600u64 {
+            let (tail, head) = (u128::from(id * 7 % 11), u128::from(id * 5 % 13));
+            for revision in 0..=(id % 3) {
+                let kind = ["flow", "link", "skip"][((id / 3 + revision) % 3) as usize];
+                let claim = directed_kind(u128::from(id), tail, head, kind)
+                    .at_revision(RevisionId::legacy(id * 4 + revision));
+                claims.push(if revision == 2 && id % 2 == 0 {
+                    claim.with_tombstone(true)
+                } else {
+                    claim
+                });
+            }
+        }
+        let policy = crate::options::ReverseIndex::Except(["skip".to_string()].into());
+        let keep = |node: NodeId| node.raw() % 4 != 1;
+        let mut want = IncidenceIndex::default();
+        for group in claims.chunk_by(|a, b| a.id() == b.id()) {
+            match group {
+                [claim] => want.admit_sole(claim, &policy, keep),
+                all => all
+                    .iter()
+                    .for_each(|claim| want.admit_one_with(claim, &policy, keep)),
+            }
+        }
+        for shards in [1, 3, 8] {
+            let mut runs = vec![Vec::new(); shards];
+            for claim in &claims {
+                runs[claim.id().raw() as usize % shards].push(claim.clone());
+            }
+            let got = IncidenceIndex::from_runs(runs, &policy, keep, None);
+            assert_eq!(got, want, "{shards} runs");
         }
     }
 }

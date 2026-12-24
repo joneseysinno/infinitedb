@@ -130,6 +130,11 @@ impl IoPool {
         Ok(pool)
     }
 
+    /// Threads that run shard commands.
+    pub(crate) fn io_threads(&self) -> usize {
+        unwrap_lock(&self.threads).len()
+    }
+
     /// Shard threads and the threads that write their blocks.
     pub fn threads(&self) -> usize {
         unwrap_lock(&self.threads).len() + self.seals.threads()
@@ -283,6 +288,7 @@ impl ShardQueue {
             &IoPool::start(1)?,
             root,
             index,
+            crate::block_codec::load_shard_blocks(root, index as u16)?,
             preloaded,
             capacity,
             interval,
@@ -294,12 +300,14 @@ impl ShardQueue {
         )
     }
 
-    /// [`Self::spawn_with`], run by `pool`'s threads (D-050-55).
+    /// [`Self::spawn_with`], run by `pool`'s threads (D-050-55), over
+    /// `blocks`, which [`crate::block_codec::load_shard_blocks`] read.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_in(
         pool: &Arc<IoPool>,
         root: &Path,
         index: usize,
+        blocks: crate::block_codec::ShardBlocks,
         preloaded: Vec<Claim>,
         capacity: usize,
         interval: Duration,
@@ -315,6 +323,7 @@ impl ShardQueue {
         let mut state = ShardState::open(
             root,
             index as u16,
+            blocks,
             preloaded,
             Arc::clone(&view),
             seal_claims,
