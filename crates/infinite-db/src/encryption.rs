@@ -10,7 +10,9 @@
 //!
 //! Changing the master key locks the data key again and touches no other
 //! file. Destroying the master key, and the recovery key if there is one,
-//! makes the database and every copy and backup of it unreadable.
+//! makes the database and every copy and backup of it unreadable. A backup
+//! made before the master key was changed still opens with the earlier one,
+//! so that one has to go too.
 //!
 //! The key is checked before any other file is read. Recovery cuts a log at
 //! its first unreadable record, and under a wrong key every record is

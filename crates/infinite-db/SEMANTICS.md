@@ -1992,3 +1992,53 @@ the claims. A sealed block never changes, so the rows made from it can be kept.
 
 Only the file, with the revision rows, exists so far (`sidecar`). No database
 writes or reads one yet.
+
+### D-050-90 — A database can be encrypted, under a key it does not hold
+
+Whoever could read the files, a disk or a backup could read every claim, and
+history is never dropped, so nothing could be made unreadable later.
+
+1. **Three keys.** A master key locks a random data key, and the data key gives
+   each file its own. The master key is reached through `KeyProvider`, so a key
+   service, a file or memory can hold it. The locked data keys are in
+   `meta/keys.bin`, with a copy in `meta/keys.bak`. No key is ever a claim.
+2. **The key comes first.** Recovery cuts a log at its first unreadable record.
+   Under a wrong key all are, so an open that went ahead would empty the logs.
+   An open checks the key before it reads another file, and an error there
+   changes nothing.
+3. **New databases only.** An encrypted database is format 11, which older
+   builds refuse. An existing one is not encrypted in place: the disk could keep
+   the old plain bytes, and a crash halfway would leave some of each.
+4. **Keys can change.** A new master key locks the data keys again and touches
+   no other file. A new data key is used for files written from then on. An
+   optional recovery key is a public key: the database can lock with it, and
+   only the holder of its secret half can unlock.
+5. **Erasing by key.** Destroy the master key and the recovery secret and every
+   copy is unreadable. Backups made under an earlier master key need that one
+   destroyed as well.
+
+It protects files at rest. It does not protect against someone inside the
+running process, and it does nothing for network traffic.
+
+### D-050-91 — Encrypted files are written in pieces that stand alone
+
+1. **After compression, by the piece.** A log has a piece per record and a block
+   one per page, so a lookup decrypts only the page it needs.
+2. **Bound to its place.** AES-256-GCM checks each piece, its offset, its file's
+   name and the file's header. A piece or a file moved elsewhere does not open.
+   The check stands in for the plain formats' checksums.
+3. **Nonces are random.** A log is cut and written again after a crash, and a
+   backup goes on from an older state. A counter could then repeat, which breaks
+   this cipher.
+4. **A record's length has a check of its own.** After damage, recovery looks for
+   whole records at every byte. The keyed check answers without decrypting.
+5. **Local index runs are encrypted too,** with a key kept only in memory. They
+   are made again at each open.
+
+A whole file, or the end of a log, put back to an earlier state of itself is not
+noticed. A shard log whose first 48 bytes are damaged cannot be repaired from
+itself, since they hold what its key is made from. File names, sizes and times
+stay visible.
+
+`INFINITE_DB_TEST_ENCRYPTION=1` with the feature `fault-injection` runs the test
+suite on encrypted databases; `scripts/check.sh` does so.

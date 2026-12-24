@@ -133,10 +133,10 @@ pub struct OpenOptions {
     /// encrypted from its first byte and an encrypted one is opened with
     /// this key; a wrong key is an error that changes nothing. `None` (the
     /// default) creates a plain database and cannot open an encrypted one.
-    /// An existing plain database is not changed in place:
-    /// [`crate::encryption`] copies it. Encryption brings its own checks and
-    /// always compresses, so `block_compression` and `log_checksums` say
-    /// nothing here.
+    /// Giving a key for an existing plain database is an error, because it
+    /// is not encrypted in place. Encryption brings its own checks and always
+    /// compresses, so `block_compression` and `log_checksums` say nothing
+    /// here.
     pub encryption: Option<crate::encryption::Encryption>,
     /// Threads and cache to share with other open databases (D-050-70).
     /// `None` (the default) starts threads for this one alone. With a

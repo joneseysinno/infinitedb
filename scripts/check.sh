@@ -23,6 +23,8 @@ cargo test -p infinite-db --offline --features server --test server_executor --t
 cargo clippy -p infinite-db --all-targets --offline --features server -- -D warnings
 # --all-features: without it most reader tests are compiled out.
 cargo test --workspace --all-features
+# The same tests on encrypted databases (D-050-90).
+INFINITE_DB_TEST_ENCRYPTION=1 cargo test -p infinite-db --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo test -p infinite-db --release --offline --test crash_checkpoint concurrent_commits_and_seals_survive_unsynced_crash -- --ignored --test-threads=1
