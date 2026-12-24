@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use imbl::OrdMap;
 
@@ -19,6 +20,7 @@ use crate::claim::Claim;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::packed_revision::{PackedId, PackedRevision};
+use crate::saved::Saved;
 use crate::session::VersionVector;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,8 @@ pub struct FeedIndex {
     /// structure, so publishing a snapshot does not copy them.
     by_session: OrdMap<u32, SessionFeed>,
     floor: BTreeMap<u32, RevisionId>,
+    /// The entries of sealed blocks (D-050-88). Some may be in memory too.
+    saved: Option<Arc<Saved>>,
 }
 
 impl FeedIndex {
@@ -159,6 +163,27 @@ impl FeedIndex {
         index
     }
 
+    pub(crate) fn set_saved(&mut self, saved: Option<Arc<Saved>>) {
+        self.saved = saved;
+    }
+
+    /// Add the saved entries newer than `seen` to `entries`, in feed order.
+    fn with_saved(
+        &self,
+        mut entries: Vec<FeedEntry>,
+        seen: impl Fn(SessionId) -> RevisionId,
+    ) -> Vec<FeedEntry> {
+        let Some(saved) = &self.saved else {
+            return entries;
+        };
+        let floor = |session: SessionId| self.floor.get(&session.0).copied();
+        let past = |session| seen(session).max(floor(session).unwrap_or(RevisionId::ZERO));
+        entries.extend(saved.feed_after(past));
+        entries.sort_by_key(|entry| (entry.session, entry.revision));
+        entries.dedup_by_key(|entry| (entry.session, entry.revision));
+        entries
+    }
+
     pub fn admit_one(&mut self, claim: &Claim) {
         self.by_session
             .entry(claim.session().0)
@@ -175,6 +200,10 @@ impl FeedIndex {
                 .by_session
                 .get(&session.0)
                 .is_some_and(|feed| feed.knows(revision))
+            || self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.knows(session, revision))
     }
 
     pub fn set_floor(&mut self, floor: &VersionVector) {
@@ -182,8 +211,14 @@ impl FeedIndex {
             .by_session
             .iter()
             .filter_map(|(session, revisions)| Some((SessionId(*session), revisions.newest()?)));
+        let mut newest: BTreeMap<SessionId, RevisionId> = BTreeMap::new();
+        for (session, revision) in present.chain(self.saved.iter().flat_map(|saved| saved.newest()))
+        {
+            let held = newest.entry(session).or_insert(revision);
+            *held = revision.max(*held);
+        }
         self.floor = floor
-            .materialize(present)
+            .materialize(newest)
             .iter()
             .map(|(session, rev)| (session.0, *rev))
             .collect();
@@ -227,17 +262,22 @@ impl FeedIndex {
             let seen = cursor.get(SessionId(*session)).unwrap_or(RevisionId::ZERO);
             out.extend(revisions.after(seen));
         }
-        Ok(out)
+        Ok(self.with_saved(out, |session| {
+            cursor.get(session).unwrap_or(RevisionId::ZERO)
+        }))
     }
 
     /// Keys the cut admits, in feed order. This is the stored feed, not a
     /// second copy rebuilt from every shard.
     pub fn admitted(&self, admits: impl Fn(SessionId, RevisionId) -> bool) -> Vec<FeedEntry> {
-        self.by_session
+        let held = self
+            .by_session
             .values()
             .flat_map(|revisions| revisions.after(RevisionId::ZERO))
-            .filter(|entry| admits(entry.session, entry.revision))
-            .collect()
+            .collect();
+        let mut entries = self.with_saved(held, |_| RevisionId::ZERO);
+        entries.retain(|entry| admits(entry.session, entry.revision));
+        entries
     }
 }
 

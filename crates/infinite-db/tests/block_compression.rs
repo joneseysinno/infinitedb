@@ -168,7 +168,12 @@ fn a_damaged_compressed_page_quarantines_its_block() {
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0xFF;
     std::fs::write(&file, bytes).unwrap();
-    let db = Database::open(dir.path()).unwrap();
+    // With catalogues it is found when it is read: see saved_catalogue.rs.
+    let reads_blocks = OpenOptions {
+        saved_catalogue: false,
+        ..OpenOptions::default()
+    };
+    let db = Database::open_with(dir.path(), reads_blocks).unwrap();
     assert_eq!(db.quarantined_blocks().len(), 1);
 }
 

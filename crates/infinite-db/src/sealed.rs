@@ -58,6 +58,7 @@ pub(crate) enum FileKind {
     CommitLog = 4,
     BranchLog = 5,
     Block = 6,
+    Catalogue = 7,
 }
 
 pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {

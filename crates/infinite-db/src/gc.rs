@@ -14,6 +14,7 @@ pub fn remove_blocks(root: &(impl Root + ?Sized), ids: &[BlockId]) -> io::Result
         if crate::fsio::remove_file(&block_path(root, *id))? {
             removed += 1;
         }
+        crate::saved::remove(root, *id)?;
     }
     Ok(removed)
 }

@@ -60,6 +60,7 @@ use crate::kind::{Kind, Polarity};
 use crate::kind::{SystemKind, SystemKindNames};
 use crate::options::ReverseIndex;
 use crate::presence::{Presence, classify_presence};
+use crate::saved::Saved;
 use crate::sealed_cut::SealedCut;
 use crate::session::{SessionWatermarks, VersionVector};
 use crate::shard_view::RevisionMeta;
@@ -114,38 +115,66 @@ pub(crate) enum RebuildSource {
     /// Lists that share no id, each sorted by id, then revision. They are
     /// worked on side by side (D-050-87).
     Runs(Vec<Vec<Claim>>),
+    /// What [`gather`] made of shard views.
+    Gathered(Gathered),
     /// Shard views taken while commits were held off; the worker reads
     /// their claims itself, so the caller does not wait for the decode.
-    Views(Vec<Arc<crate::shard_view::ShardView>>),
+    Views(ShardViews),
+}
+
+/// The claims an index holds in memory, and where the rest are.
+pub(crate) struct Gathered {
+    /// As in [`RebuildSource::Runs`]. With `saved`, only the ids that were
+    /// written since their shard was opened, each with every claim it has.
+    pub runs: Vec<Vec<Claim>>,
+    /// The places and judgments that are only in `saved`.
+    pub placed: Vec<Claim>,
+    /// The rows of the blocks that have catalogues (D-050-88).
+    pub saved: Option<Arc<Saved>>,
+}
+
+/// Read what a rebuild over `views` needs.
+pub(crate) fn gather(views: &ShardViews, names: SystemKindNames, threads: usize) -> Gathered {
+    let saved = views.saved();
+    let placed = match &saved {
+        None => Vec::new(),
+        Some(_) => crate::parallel::map(threads, views.all().iter().collect(), |view| {
+            view.system_claims(|kind| {
+                names.is(kind.as_str(), SystemKind::Place)
+                    || names.is(kind.as_str(), SystemKind::Judgment)
+            })
+        })
+        .concat(),
+    };
+    Gathered {
+        runs: crate::parallel::map(threads, views.all().iter().collect(), |view| {
+            view.claims_over_base()
+        }),
+        placed,
+        saved,
+    }
 }
 
 impl RebuildSource {
     fn len(&self) -> usize {
         match self {
             RebuildSource::Runs(runs) => runs.iter().map(Vec::len).sum(),
-            RebuildSource::Views(views) => views.iter().map(|view| view.len()).sum(),
+            RebuildSource::Gathered(gathered) => gathered.runs.iter().map(Vec::len).sum(),
+            RebuildSource::Views(views) => views.all().iter().map(|view| view.len()).sum(),
         }
     }
 
-    fn into_runs(self, threads: usize) -> Vec<Vec<Claim>> {
+    fn gathered(self, names: SystemKindNames, threads: usize) -> Gathered {
         match self {
-            RebuildSource::Runs(runs) => runs,
-            RebuildSource::Views(views) => claim_runs(&views, threads),
+            RebuildSource::Runs(runs) => Gathered {
+                runs,
+                placed: Vec::new(),
+                saved: None,
+            },
+            RebuildSource::Gathered(gathered) => gathered,
+            RebuildSource::Views(views) => gather(&views, names, threads),
         }
     }
-}
-
-/// Every claim of each view, sorted by id, then revision. Views of
-/// different shards share no id.
-pub(crate) fn claim_runs(
-    views: &[Arc<crate::shard_view::ShardView>],
-    threads: usize,
-) -> Vec<Vec<Claim>> {
-    crate::parallel::map(threads, views.iter().collect(), |view| {
-        let mut claims = view.claims();
-        claims.sort_by_key(Claim::residence_key);
-        claims
-    })
 }
 
 impl IndexState {
@@ -163,30 +192,39 @@ impl IndexState {
     fn global_from(
         mut placed: Vec<Claim>,
         feed: Vec<Vec<feed::FeedEntry>>,
+        saved: Option<Arc<Saved>>,
         charts: Arc<Select<NodeId>>,
         names: SystemKindNames,
     ) -> Self {
         // Which lane count a chart takes depends on the order, so it is one
         // order whatever the shards are.
         placed.sort_by_key(Claim::residence_key);
+        placed.dedup_by_key(|claim| claim.residence_key());
+        let mut feed = feed::FeedIndex::from_runs(feed);
+        feed.set_saved(saved);
         Self {
             incidence: incidence::IncidenceIndex::default(),
             chart: chart::ChartIndex::from_claims_named(&placed, names),
             charts,
             judgment: judgment::JudgmentIndex::from_claims_named(&placed, names),
-            feed: feed::FeedIndex::from_runs(feed),
+            feed,
             names,
         }
     }
 
     fn partition_from(
         runs: Vec<Vec<Claim>>,
-        policy: &ReverseIndex,
+        saved: Option<Arc<Saved>>,
+        policy: &Arc<ReverseIndex>,
         keep: impl Fn(NodeId) -> bool,
         spill: Option<Arc<runs::Spill>>,
     ) -> Self {
+        let mut incidence = incidence::IncidenceIndex::from_runs(runs, policy, keep, spill);
+        if let Some(saved) = saved {
+            incidence.set_saved(saved, Arc::clone(policy));
+        }
         Self {
-            incidence: incidence::IncidenceIndex::from_runs(runs, policy, keep, spill),
+            incidence,
             ..Self::default()
         }
     }
@@ -220,9 +258,12 @@ enum Cmd {
     /// policy if one is given (D-050-56).
     Rebuild(RebuildSource, Option<Arc<DerivePlan>>, mpsc::Sender<()>),
     /// A partition's share of a rebuild, already resolved to claims.
-    RebuildPart(u64, Vec<Vec<Claim>>, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
+    RebuildPart(u64, RebuildShare, Option<Arc<DerivePlan>>, Arc<Rebuilt>),
     Shutdown,
 }
+
+/// What one partition gets of a rebuild: claims, and where the rest are.
+type RebuildShare = (Vec<Vec<Claim>>, Option<Arc<Saved>>);
 
 /// What one partition gets of an admitted batch.
 #[derive(Clone, Default)]
@@ -624,6 +665,7 @@ impl Indexes {
             working: IndexState::empty(names),
             seq: 0,
             held: HashMap::new(),
+            saved: None,
             views,
         });
         Self {
@@ -852,7 +894,10 @@ struct GlobalWorker {
     bus: DerivationBus,
     working: IndexState,
     seq: u64,
+    /// Of the claims whose rows are in memory.
     held: HashMap<NodeId, Held>,
+    /// The rows that are not (D-050-88).
+    saved: Option<Arc<Saved>>,
     /// Where the revisions of an id can be looked up. `None` in tests that
     /// run the workers without a database.
     views: Option<ViewSource>,
@@ -899,8 +944,18 @@ impl GlobalWorker {
             self.working.feed.admit_one(claim);
         }
         for claim in claims {
-            let mask = rows_mask(claim, &self.policy, parts);
+            let mut mask = rows_mask(claim, &self.policy, parts);
             let was = self.held.get(&claim.id()).copied().unwrap_or_default();
+            // The first write to a claim that is only in catalogues brings
+            // all of it to memory, and the partitions stop looking there.
+            let earlier = match &self.saved {
+                Some(saved) if was.parts == 0 => saved.of(claim.id()),
+                _ => None,
+            };
+            let earlier = earlier.map_or(Vec::new(), |base| base.claims_of(claim.id()));
+            for claim in &earlier {
+                mask |= rows_mask(claim, &self.policy, parts);
+            }
             let send = was.parts | mask;
             if send == 0 {
                 continue;
@@ -910,7 +965,8 @@ impl GlobalWorker {
             // other revisions are in. The rest come in their own batch.
             let rows = views
                 .as_ref()
-                .and_then(|views| views.of(claim.id()).revisions.get(&claim.id()));
+                .and_then(|views| views.of(claim.id()).history(claim.id()));
+            let rows = rows.as_deref();
             let known = |meta: &&RevisionMeta| {
                 meta.revision() != claim.revision()
                     && self.working.feed.knows(meta.session(), meta.revision())
@@ -928,13 +984,16 @@ impl GlobalWorker {
                     .filter(known)
             };
             let new_to = mask & !was.parts;
-            let sole = was.parts == 0 && views.is_some() && newer().next().is_none();
+            let sole =
+                was.parts == 0 && earlier.is_empty() && views.is_some() && newer().next().is_none();
             self.held.insert(claim.id(), Held { parts: send, sole });
             if sole {
                 for_each_bit(send, |part| shares[part].sole.push(claim.clone()));
                 continue;
             }
-            for_each_bit(send, |part| shares[part].claims.push(claim.clone()));
+            for claim in earlier.iter().chain([claim]) {
+                for_each_bit(send, |part| shares[part].claims.push(claim.clone()));
+            }
             if was.sole {
                 for meta in rows.into_iter().flatten().filter(known) {
                     for_each_bit(send, |part| shares[part].known.push(revision(meta)));
@@ -980,19 +1039,24 @@ impl GlobalWorker {
             false => parts.min(crate::parallel::cpus()),
         };
         let group = move || {
-            let runs = source.into_runs(threads);
-            crate::parallel::map(threads, runs, |claims| {
+            let Gathered {
+                runs,
+                mut placed,
+                saved,
+            } = source.gathered(names, threads);
+            placed.retain(|claim| charted(claim, &charts, names));
+            let runs = crate::parallel::map(threads, runs, |claims| {
                 RunGroups::of(&claims, parts, &policy, &charts, names)
-            })
+            });
+            (runs, placed, saved)
         };
-        let runs = if small {
+        let (runs, mut placed, saved) = if small {
             group()
         } else {
             self.inbox.while_queueing(&inner.global, group)
         };
         let mut groups: Vec<Vec<Vec<Claim>>> = (0..parts).map(|_| Vec::new()).collect();
         let mut held = Vec::new();
-        let mut placed = Vec::new();
         let mut feed = Vec::new();
         for run in runs {
             for (group, share) in groups.iter_mut().zip(run.groups) {
@@ -1004,11 +1068,13 @@ impl GlobalWorker {
         }
         let done = Arc::new(Rebuilt(done));
         for (part, group) in inner.partitions.iter().zip(groups) {
+            let group = (group, saved.clone());
             let share = Cmd::RebuildPart(self.seq, group, next_plan.clone(), Arc::clone(&done));
             part.send(self.seq, share);
         }
         inner.dispatched.note_applied(self.seq);
         let floor = self.working.feed.floor_vector();
+        self.saved = saved.clone();
         let charts = Arc::clone(&self.charts);
         let build = move || {
             let holds = move || {
@@ -1016,7 +1082,7 @@ impl GlobalWorker {
                 all.extend(held.into_iter().flatten());
                 all
             };
-            let state = move || IndexState::global_from(placed, feed, charts, names);
+            let state = move || IndexState::global_from(placed, feed, saved, charts, names);
             if small || threads < 2 {
                 return (holds(), state());
             }
@@ -1147,14 +1213,14 @@ impl Worker for PartitionWorker {
             Some(Cmd::Rebuild(..) | Cmd::Admit(..)) => {
                 unreachable!("the global worker resolves these")
             }
-            Some(Cmd::RebuildPart(seq, claims, next_plan, done)) => {
+            Some(Cmd::RebuildPart(seq, (claims, saved), next_plan, done)) => {
                 if let Some(next) = next_plan {
                     self.policy = Arc::new(next.reverse.clone());
                 }
                 let policy = Arc::clone(&self.policy);
                 let spill = inner.spill.clone();
                 let small = claims.iter().map(Vec::len).sum::<usize>() < INLINE_REBUILD;
-                let work = move || IndexState::partition_from(claims, &policy, keep, spill);
+                let work = move || IndexState::partition_from(claims, saved, &policy, keep, spill);
                 self.working = if small {
                     work()
                 } else {
@@ -1250,22 +1316,12 @@ impl Database {
         }
         let mut places: Vec<Claim> = Vec::new();
         for view in self.shard_views() {
-            for (id, history) in view.revisions.iter() {
-                if history
-                    .iter()
-                    .any(|meta| state.names.is(meta.kind.as_str(), SystemKind::Place))
-                {
-                    places.extend(
-                        crate::shard_view::claims_for(&view, *id)
-                            .into_iter()
-                            .filter(|claim| {
-                                container.is_none_or(|wanted| {
-                                    chart::container_of_named(claim, state.names) == Some(wanted)
-                                })
-                            }),
-                    );
-                }
-            }
+            let found = view.system_claims(|kind| state.names.is(kind.as_str(), SystemKind::Place));
+            places.extend(found.into_iter().filter(|claim| {
+                container.is_none_or(|wanted| {
+                    chart::container_of_named(claim, state.names) == Some(wanted)
+                })
+            }));
         }
         std::borrow::Cow::Owned(chart::ChartIndex::from_claims_named(&places, state.names))
     }
@@ -1496,7 +1552,7 @@ impl Database {
 
     pub fn rebuild_indexes(&self) -> Result<(), crate::engine_error::EngineError> {
         self.indexes
-            .rebuild_from(RebuildSource::Views(self.shard_views()));
+            .rebuild_from(RebuildSource::Views(self.routed_views()));
         self.indexes.persist_floor(&self.root)?;
         Ok(())
     }

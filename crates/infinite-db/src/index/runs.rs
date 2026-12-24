@@ -256,7 +256,7 @@ pub(crate) fn sort_rows(rows: &mut [IncidenceRow]) {
     rows.sort_unstable_by(order);
 }
 
-pub(super) fn polarity_byte(polarity: Polarity) -> u8 {
+pub(crate) fn polarity_byte(polarity: Polarity) -> u8 {
     match polarity {
         Polarity::Tail => 0,
         Polarity::Head => 1,
@@ -264,7 +264,7 @@ pub(super) fn polarity_byte(polarity: Polarity) -> u8 {
     }
 }
 
-pub(super) fn polarity_of(byte: u8) -> Polarity {
+pub(crate) fn polarity_of(byte: u8) -> Polarity {
     match byte {
         0 => Polarity::Tail,
         1 => Polarity::Head,

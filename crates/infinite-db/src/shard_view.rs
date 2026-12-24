@@ -10,6 +10,7 @@
 //! new block in place; only open and compaction derive the maps from every
 //! claim.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::index_recipe::Select;
 use crate::kind::Kind;
 use crate::packed_revision::PackedRevision;
+use crate::saved::ShardBase;
 use crate::tags::{TagId, TagSet};
 
 /// Latest-live tag key. Kind is a filter after lookup (D-050-22).
@@ -109,6 +111,16 @@ impl RevisionList {
             .and_then(|at| self.0.get_mut(at))
             .map(|meta| meta.block = block)
             .is_some()
+    }
+
+    /// The row before that of `revision`.
+    pub(crate) fn before(&self, revision: RevisionId) -> Option<&RevisionMeta> {
+        self.0.get(self.position(revision)?.checked_sub(1)?)
+    }
+
+    /// The row after that of `revision`.
+    pub(crate) fn after(&self, revision: RevisionId) -> Option<&RevisionMeta> {
+        self.0.get(self.position(revision)? + 1)
     }
 
     /// The row for `revision`.
@@ -350,7 +362,12 @@ pub struct ShardView {
     /// revision. The latest revision is the last row.
     /// A short history is a shared `Vec`; a long one is a persistent
     /// vector, so a write to a hot id appends in O(log n) (M9).
-    pub revisions: Arc<ImblMap<NodeId, RevisionList>>,
+    ///
+    /// An id that is only in `base` is not here; one that is here has its
+    /// whole history here. Read both through [`ShardView::history`].
+    recent: Arc<ImblMap<NodeId, RevisionList>>,
+    /// The blocks whose rows stay on disk, if any (D-050-88).
+    base: Option<Arc<ShardBase>>,
     /// Ids written while this view's filters lag the database's, so a
     /// reindex built off the shard thread can catch up on them (D-050-57).
     touched: Arc<ImblVector<NodeId>>,
@@ -372,7 +389,8 @@ impl ShardView {
             filters: Arc::new(IndexFilters::all()),
             live_by_scope: Arc::new(ImblMap::new()),
             left_by_scope: Arc::new(ImblMap::new()),
-            revisions: Arc::new(ImblMap::new()),
+            recent: Arc::new(ImblMap::new()),
+            base: None,
             touched: Arc::new(ImblVector::new()),
             key_runs: KeyRuns::default(),
             memory_entries: 0,
@@ -408,26 +426,119 @@ impl ShardView {
         self.segments.iter().map(|segment| segment.len()).sum()
     }
 
-    /// The latest revision's row for `id`, tombstone or not.
+    /// Every revision of `id`, oldest first.
+    pub fn history(&self, id: NodeId) -> Option<Cow<'_, RevisionList>> {
+        if let Some(history) = self.recent.get(&id) {
+            return Some(Cow::Borrowed(history));
+        }
+        Some(Cow::Owned(self.base.as_ref()?.history(id)?))
+    }
+
+    /// Hand `each` every id with its history, in no order.
+    pub fn for_each_history(&self, mut each: impl FnMut(NodeId, &RevisionList)) {
+        for (id, history) in self.recent.iter() {
+            each(*id, history);
+        }
+        if let Some(base) = &self.base {
+            base.for_each_history(|id, history| {
+                if !self.recent.contains_key(&id) {
+                    each(id, &history);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn base(&self) -> Option<&Arc<ShardBase>> {
+        self.base.as_ref()
+    }
+
+    /// Whether the rows of `id` are in memory, and not only in the base.
+    pub(crate) fn is_recent(&self, id: NodeId) -> bool {
+        self.recent.contains_key(&id)
+    }
+
+    /// What an index over the base must hold in memory: every claim that is
+    /// not in the base, and every claim of an id that has one of those. By
+    /// id, then revision.
+    pub(crate) fn claims_over_base(&self) -> Vec<Claim> {
+        let mut claims = if self.base.is_none() {
+            self.claims()
+        } else {
+            let mut keys = Vec::new();
+            for (id, history) in self.recent.iter() {
+                keys.extend(history.iter().map(|meta| (*id, meta.revision())));
+            }
+            claims_at(self, &keys)
+        };
+        claims.sort_by_key(Claim::residence_key);
+        claims
+    }
+
+    /// Every claim whose kind `wanted` accepts, by id, then revision. Only
+    /// for the kinds the base keeps at hand: places, judgments and index
+    /// recipes.
+    pub(crate) fn system_claims(&self, wanted: impl Fn(&Kind) -> bool) -> Vec<Claim> {
+        let mut keys = Vec::new();
+        for (id, history) in self.recent.iter() {
+            let rows = history.iter().filter(|meta| wanted(&meta.kind));
+            keys.extend(rows.map(|meta| (*id, meta.revision())));
+        }
+        let mut claims = claims_at(self, &keys);
+        if let Some(base) = &self.base {
+            let saved = base.system_claims().into_iter();
+            claims
+                .extend(saved.filter(|claim| !self.is_recent(claim.id()) && wanted(claim.kind())));
+        }
+        claims.sort_by_key(Claim::residence_key);
+        claims
+    }
+
+    /// Ids of the base that `key` leads to and `recent` does not have, whose
+    /// only or latest revision `holds`. The flag beside an id with one
+    /// revision says whether that is a tombstone.
+    fn base_ids(&self, key: &EntryKey, holds: impl Fn(&RevisionMeta) -> bool) -> Vec<NodeId> {
+        let Some(base) = &self.base else {
+            return Vec::new();
+        };
+        let mut found = base.candidates(key);
+        // In id order, so that what is looked up lies side by side.
+        found.sort_unstable();
+        found.dedup_by_key(|(id, _)| *id);
+        found.retain(|(id, tombstone)| {
+            if self.recent.contains_key(id) {
+                return false;
+            }
+            if !base.may_be_revised(*id) {
+                return !tombstone;
+            }
+            let history = base.history(*id);
+            history.is_some_and(|history| history.last().is_some_and(&holds))
+        });
+        found.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// Live ids whose latest revision is in `scope`: the scope set if this
     /// view indexes the scope, else a scan of the revision rows (D-050-57).
     pub fn live_in(&self, scope: SpaceId) -> Vec<NodeId> {
         if self.filters.scopes.contains(&scope) {
             let memory = self.live_by_scope.get(&scope);
-            return self.with_runs(
+            let mut ids = self.with_runs(
                 memory.into_iter().flat_map(|set| set.iter().copied()),
                 live_key(scope),
             );
+            ids.extend(self.base_ids(&ever_key(scope), |latest| {
+                !latest.tombstone() && latest.scope == scope
+            }));
+            return ids;
         }
-        self.revisions
-            .iter()
-            .filter_map(move |(id, history)| {
-                history
-                    .last()
-                    .is_some_and(|meta| !meta.tombstone() && meta.scope == scope)
-                    .then_some(*id)
-            })
-            .collect()
+        let mut ids = Vec::new();
+        self.for_each_history(|id, history| {
+            let latest = history.last();
+            if latest.is_some_and(|meta| !meta.tombstone() && meta.scope == scope) {
+                ids.push(id);
+            }
+        });
+        ids
     }
 
     /// Every id ever written in `scope`: the scope set if this view indexes
@@ -445,29 +556,41 @@ impl ShardView {
                 ids.extend(run.ids_for(&live_key(scope)));
                 ids.extend(run.ids_for(&ever_key(scope)));
             }
+            if let Some(base) = &self.base {
+                ids.extend(
+                    base.candidates(&ever_key(scope))
+                        .into_iter()
+                        .map(|(id, _)| id),
+                );
+            }
             ids.sort_unstable();
             ids.dedup();
             return ids;
         }
-        self.revisions
-            .iter()
-            .filter_map(move |(id, history)| {
-                history
-                    .iter()
-                    .any(|meta| meta.scope == scope)
-                    .then_some(*id)
-            })
-            .collect()
+        let mut ids = Vec::new();
+        self.for_each_history(|id, history| {
+            if history.iter().any(|meta| meta.scope == scope) {
+                ids.push(id);
+            }
+        });
+        ids
     }
 
     /// Live ids in `key`'s scope whose latest revision has its tag value,
     /// from the tag index. Callers check the filter first.
     pub fn tag_ids(&self, key: &TagIndexKey) -> Vec<NodeId> {
         let memory = self.tags.get(key);
-        self.with_runs(
+        let entry = tag_key(key.scope, key.tag, key.value);
+        let mut ids = self.with_runs(
             memory.into_iter().flat_map(|set| set.iter().copied()),
-            tag_key(key.scope, key.tag, key.value),
-        )
+            entry,
+        );
+        ids.extend(self.base_ids(&entry, |latest| {
+            !latest.tombstone()
+                && latest.scope == key.scope
+                && latest.tags.get(key.tag) == Some(key.value)
+        }));
+        ids
     }
 
     /// `memory` plus the run entries under `key` that still hold.
@@ -480,7 +603,7 @@ impl ShardView {
             ids.extend(
                 run.ids_for(&key)
                     .into_iter()
-                    .filter(|id| entry_holds(&key, *id, &self.revisions)),
+                    .filter(|id| entry_holds(&key, *id, &self.recent)),
             );
         }
         ids.sort_unstable();
@@ -496,13 +619,14 @@ impl ShardView {
         )
     }
 
-    pub fn latest_meta(&self, id: NodeId) -> Option<&RevisionMeta> {
-        self.revisions.get(&id)?.last()
+    /// The latest revision's row for `id`, tombstone or not.
+    pub fn latest_meta(&self, id: NodeId) -> Option<Cow<'_, RevisionMeta>> {
+        last_where(self.history(id)?, |_| true)
     }
 
     /// Revisions of `id`, and those since its last tombstone.
     pub fn revision_counts(&self, id: NodeId) -> (u64, u64) {
-        let Some(history) = self.revisions.get(&id) else {
+        let Some(history) = self.history(id) else {
             return (0, 0);
         };
         let since = history
@@ -511,6 +635,18 @@ impl ShardView {
             .take_while(|meta| !meta.tombstone())
             .count();
         (history.len() as u64, since as u64)
+    }
+}
+
+/// The newest row of `history` that `wanted` accepts.
+fn last_where(
+    history: Cow<'_, RevisionList>,
+    wanted: impl Fn(&RevisionMeta) -> bool,
+) -> Option<Cow<'_, RevisionMeta>> {
+    let find = |history: &RevisionList| history.iter().rposition(&wanted);
+    match history {
+        Cow::Borrowed(history) => Some(Cow::Borrowed(history.0.get(find(history)?)?)),
+        Cow::Owned(history) => Some(Cow::Owned(history.0.get(find(&history)?)?.clone())),
     }
 }
 
@@ -539,14 +675,25 @@ impl IndexFilters {
 pub struct ViewConfig {
     filters: ArcSwap<IndexFilters>,
     spill: Option<Arc<KeySpill>>,
+    /// Whether blocks get a catalogue (D-050-88).
+    catalogue: bool,
 }
 
 impl ViewConfig {
-    pub(crate) fn new(filters: IndexFilters, spill: Option<Arc<KeySpill>>) -> Self {
+    pub(crate) fn new(
+        filters: IndexFilters,
+        spill: Option<Arc<KeySpill>>,
+        catalogue: bool,
+    ) -> Self {
         Self {
             filters: ArcSwap::from_pointee(filters),
             spill,
+            catalogue,
         }
+    }
+
+    pub(crate) fn catalogue(&self) -> bool {
+        self.catalogue
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<IndexFilters>> {
@@ -571,7 +718,7 @@ pub type ViewFilters = Arc<ViewConfig>;
 
 /// Filters that index everything, all in memory.
 pub fn all_filters() -> ViewFilters {
-    Arc::new(ViewConfig::new(IndexFilters::all(), None))
+    Arc::new(ViewConfig::new(IndexFilters::all(), None, false))
 }
 
 pub struct ShardViewHandle {
@@ -582,6 +729,10 @@ pub struct ShardViewHandle {
 impl ShardViewHandle {
     pub fn new() -> Self {
         Self::with_filters(all_filters())
+    }
+
+    pub(crate) fn config(&self) -> &ViewFilters {
+        &self.filters
     }
 
     pub fn with_filters(filters: ViewFilters) -> Self {
@@ -617,10 +768,10 @@ impl ShardViewHandle {
         touched.sort_unstable();
         touched.dedup();
         for id in touched {
-            if let Some(old) = base.revisions.get(&id).and_then(|history| history.last()) {
+            if let Some(old) = base.recent.get(&id).and_then(|history| history.last()) {
                 unindex_latest(&mut maps, id, old);
             }
-            if let Some(history) = cur.revisions.get(&id) {
+            if let Some(history) = cur.recent.get(&id) {
                 maps.index_history(id, history.iter());
             }
         }
@@ -633,7 +784,8 @@ impl ShardViewHandle {
             filters: maps.filter,
             live_by_scope: Arc::new(maps.live_by_scope),
             left_by_scope: Arc::new(maps.left_by_scope),
-            revisions: Arc::clone(&cur.revisions),
+            recent: Arc::clone(&cur.recent),
+            base: cur.base.clone(),
             touched: Arc::new(ImblVector::new()),
             key_runs: maps.runs,
             memory_entries: maps.entries,
@@ -652,14 +804,16 @@ impl ShardViewHandle {
     /// claims are not kept.
     pub fn publish_full(&self, blocks: &[SealedBlock], tail: &[Claim]) {
         let rows = blocks.iter().map(block_rows).collect();
-        self.publish_rows(blocks, rows, tail);
+        self.publish_rows(blocks, rows, None, tail);
     }
 
-    /// [`Self::publish_full`], given the revision rows of each block.
+    /// [`Self::publish_full`], given the revision rows of each block that is
+    /// not in `base`.
     pub(crate) fn publish_rows(
         &self,
         blocks: &[SealedBlock],
         rows: Vec<Vec<IdRow>>,
+        base: Option<Arc<ShardBase>>,
         tail: &[Claim],
     ) {
         let segments = split_segment(tail);
@@ -667,6 +821,16 @@ impl ShardViewHandle {
         metas.extend(rows.into_iter().flatten());
         for claim in tail {
             metas.push((claim.id(), RevisionMeta::from_claim(claim, IN_TAIL)));
+        }
+        if let Some(base) = &base {
+            // An id in memory has its whole history there.
+            let mut ids: Vec<NodeId> = metas.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                let history = base.history(id).unwrap_or_default();
+                metas.extend(history.iter().map(|meta| (id, meta.clone())));
+            }
         }
         let filter = self.filters.load_full();
         let derived = derive_maps(metas, Arc::clone(&filter), self.filters.spill());
@@ -682,7 +846,8 @@ impl ShardViewHandle {
             filters: filter,
             live_by_scope: Arc::new(derived.live_by_scope),
             left_by_scope: Arc::new(derived.left_by_scope),
-            revisions: Arc::new(derived.revisions),
+            recent: Arc::new(derived.revisions),
+            base,
             touched: Arc::new(ImblVector::new()),
             key_runs: derived.runs,
             memory_entries: derived.entries,
@@ -726,10 +891,11 @@ impl ShardViewHandle {
         since: &[Claim],
     ) -> Arc<ShardView> {
         let prev = self.view.load_full();
+        let saved = |id| prev.base.as_ref()?.history(id);
         for claim in since {
             revisions
                 .entry(claim.id())
-                .or_default()
+                .or_insert_with(|| saved(claim.id()).unwrap_or_default())
                 .insert(RevisionMeta::from_claim(claim, IN_TAIL));
         }
         let mut next = (*prev).clone();
@@ -737,7 +903,7 @@ impl ShardViewHandle {
         next.segments = Arc::from(&prev.segments[prev.frozen..]);
         next.tail_ids = Arc::from(&prev.tail_ids[prev.frozen..]);
         next.frozen = 0;
-        next.revisions = Arc::new(revisions);
+        next.recent = Arc::new(revisions);
         self.view.store(Arc::new(next));
         prev
     }
@@ -786,7 +952,8 @@ impl ShardViewHandle {
             filters: Arc::clone(&prev.filters),
             live_by_scope: Arc::clone(&prev.live_by_scope),
             left_by_scope: Arc::clone(&prev.left_by_scope),
-            revisions: Arc::clone(&prev.revisions),
+            recent: Arc::clone(&prev.recent),
+            base: prev.base.clone(),
             touched: Arc::clone(&prev.touched),
             key_runs: Arc::clone(&prev.key_runs),
             memory_entries: prev.memory_entries,
@@ -811,7 +978,7 @@ pub(crate) fn relocated(
     claims: &[Claim],
     local: u64,
 ) -> ImblMap<NodeId, RevisionList> {
-    let mut revisions = (*frozen.revisions).clone();
+    let mut revisions = (*frozen.recent).clone();
     for claim in claims {
         let found = revisions
             .get_mut(&claim.id())
@@ -881,7 +1048,7 @@ fn tail_claims<'a>(
 /// the tail. Each block is binary searched, not scanned.
 pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
     let mut out = Vec::new();
-    if let Some(history) = view.revisions.get(&id) {
+    if let Some(history) = view.history(id) {
         let mut locals: Vec<u64> = history.iter().filter_map(RevisionMeta::sealed_in).collect();
         locals.sort_unstable();
         locals.dedup();
@@ -897,8 +1064,8 @@ pub fn claims_for(view: &ShardView, id: NodeId) -> Vec<Claim> {
 
 /// One revision of `id`, without cloning the rest of its history.
 pub fn claim_at(view: &ShardView, id: NodeId, revision: RevisionId) -> Option<Claim> {
-    let meta = view.revisions.get(&id)?.find(revision)?;
-    match meta.sealed_in() {
+    let history = view.history(id)?;
+    match history.find(revision)?.sealed_in() {
         Some(local) => find_block(view, local)?.find(id, revision),
         // Newest first: most reads of a hot id want its latest.
         None => tail_claims(view, id)
@@ -922,7 +1089,8 @@ pub fn claims_at(view: &ShardView, keys: &[(NodeId, RevisionId)]) -> Vec<Claim> 
     let mut placed: Vec<(u64, usize)> = Vec::with_capacity(keys.len());
     let mut found: Vec<Option<Claim>> = vec![None; keys.len()];
     for (at, (id, revision)) in keys.iter().enumerate() {
-        let Some(meta) = view.revisions.get(id).and_then(|h| h.find(*revision)) else {
+        let history = view.history(*id);
+        let Some(meta) = history.as_ref().and_then(|h| h.find(*revision)) else {
             continue;
         };
         match meta.sealed_in() {
@@ -954,12 +1122,10 @@ pub fn latest_admitted_meta(
     view: &ShardView,
     id: NodeId,
     admits: impl Fn(SessionId, RevisionId) -> bool,
-) -> Option<&RevisionMeta> {
-    view.revisions
-        .get(&id)?
-        .iter()
-        .rev()
-        .find(|meta| admits(meta.session(), meta.revision()))
+) -> Option<Cow<'_, RevisionMeta>> {
+    last_where(view.history(id)?, |meta| {
+        admits(meta.session(), meta.revision())
+    })
 }
 
 /// A shard's tag index and scope sets rebuilt under new filters from one
@@ -978,9 +1144,10 @@ impl PreparedIndex {
         spill: Option<Arc<KeySpill>>,
     ) -> Self {
         let mut maps = DerivedMaps::new(filters, spill);
-        for (id, history) in base.revisions.iter() {
+        // What the view's base holds is indexed where it is.
+        for (id, history) in base.recent.iter() {
             maps.index_history(*id, history.iter());
-            maybe_spill(&mut maps, &base.revisions);
+            maybe_spill(&mut maps, &base.recent);
         }
         Self {
             base: Arc::clone(base),
@@ -1142,13 +1309,15 @@ fn refresh_ids(
         tags: (*next.tags).clone(),
         live_by_scope: (*next.live_by_scope).clone(),
         left_by_scope: (*next.left_by_scope).clone(),
-        revisions: (*next.revisions).clone(),
+        revisions: (*next.recent).clone(),
         runs: Arc::clone(&next.key_runs),
         entries: next.memory_entries,
         spill,
     };
     for (id, claims) in by_id {
-        let mut history = maps.revisions.get(&id).cloned().unwrap_or_default();
+        let held = maps.revisions.get(&id).cloned();
+        let saved = || next.base.as_ref()?.history(id);
+        let mut history = held.or_else(saved).unwrap_or_default();
         let old = history.last().cloned();
         if let Some(old) = &old {
             unindex_latest(&mut maps, id, old);
@@ -1170,7 +1339,7 @@ fn refresh_ids(
     next.tags = Arc::new(maps.tags);
     next.live_by_scope = Arc::new(maps.live_by_scope);
     next.left_by_scope = Arc::new(maps.left_by_scope);
-    next.revisions = Arc::new(maps.revisions);
+    next.recent = Arc::new(maps.revisions);
     next.key_runs = maps.runs;
     next.memory_entries = maps.entries;
 }
@@ -1392,7 +1561,7 @@ mod tests {
                 .get(&SpaceId(2))
                 .is_none_or(|ids| !ids.contains(&NodeId::from_raw(1)))
         );
-        assert_eq!(view.revisions[&NodeId::from_raw(1)].len(), 3);
+        assert_eq!(view.recent[&NodeId::from_raw(1)].len(), 3);
         assert_eq!(
             claim_at(&view, NodeId::from_raw(1), RevisionId::legacy(2))
                 .unwrap()
@@ -1451,8 +1620,8 @@ mod tests {
         let full = full.load();
         for id in 0..17u128 {
             let id = NodeId::from_raw(id);
-            let left: Vec<_> = sealed.revisions[&id].iter().cloned().collect();
-            let right: Vec<_> = full.revisions[&id].iter().cloned().collect();
+            let left: Vec<_> = sealed.recent[&id].iter().cloned().collect();
+            let right: Vec<_> = full.recent[&id].iter().cloned().collect();
             assert_eq!(left, right);
             assert_eq!(claims_for(&sealed, id), claims_for(&full, id));
         }

@@ -12,8 +12,11 @@ use imbl::OrdMap;
 use crate::claim::Claim;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
+use crate::options::ReverseIndex;
 use crate::packed_revision::{PackedId, PackedRevision};
 use crate::presence::Standing;
+use crate::saved::Saved;
+use crate::shard_view::RevisionList;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidenceRow {
@@ -90,8 +93,26 @@ impl End<'_> {
     }
 }
 
+/// The rows of sealed blocks, in their catalogues (D-050-88). A claim that
+/// was written again since the open is not looked for there: all its rows
+/// and revisions are in memory.
+#[derive(Debug, Clone)]
+struct Below {
+    saved: std::sync::Arc<Saved>,
+    policy: std::sync::Arc<ReverseIndex>,
+}
+
+impl PartialEq for Below {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.saved, &other.saved) && self.policy == other.policy
+    }
+}
+
+impl Eq for Below {}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidenceIndex {
+    below: Option<Below>,
     rows: OrdMap<(NodeId, Kind), SharedVec<Row>>,
     /// Every admitted revision of a claim, oldest first. Live queries keep
     /// the latest. A claim that is not here has one revision, the one its
@@ -190,6 +211,15 @@ impl IncidenceIndex {
             }
         }
         ends.clear();
+    }
+
+    /// Read the rows of sealed blocks from `saved`, those `policy` indexes.
+    pub(crate) fn set_saved(
+        &mut self,
+        saved: std::sync::Arc<Saved>,
+        policy: std::sync::Arc<ReverseIndex>,
+    ) {
+        self.below = Some(Below { saved, policy });
     }
 
     /// Spill to `spill` from now on (`None` keeps every row in memory).
@@ -347,10 +377,16 @@ impl IncidenceIndex {
         self.incident(node, polarity, kind).len()
     }
 
-    /// Rows naming `node`: those in runs, oldest run first, then those in
-    /// memory.
+    /// Rows naming `node`: those in catalogues, then those in runs, oldest
+    /// run first, then those in memory.
     fn rows_for(&self, node: NodeId, kind: Option<&Kind>) -> Vec<IncidenceRow> {
         let mut rows: Vec<IncidenceRow> = Vec::new();
+        if let Some(below) = &self.below {
+            rows = below.saved.ends(node, |found| {
+                kind.is_none_or(|want| want == found) && below.policy.indexes(found.as_str())
+            });
+            rows.retain(|row| !self.revisions.contains_key(&row.claim));
+        }
         for run in self.runs.runs.iter() {
             rows.extend(run.rows_for(node, kind));
         }
@@ -389,6 +425,13 @@ impl IncidenceIndex {
         }
     }
 
+    /// The revisions of `claim`, if the catalogues have it with more than
+    /// one. The row says all there is to know of any other.
+    fn saved_history(&self, claim: NodeId) -> Option<RevisionList> {
+        let base = self.below.as_ref()?.saved.of(claim)?;
+        base.may_be_revised(claim).then(|| base.history(claim))?
+    }
+
     /// The latest revision of the claim `row` came from.
     fn latest_live(&self, row: &IncidenceRow) -> Standing {
         self.latest_admitted(row, &|_, _| true)
@@ -399,8 +442,16 @@ impl IncidenceIndex {
         row: &IncidenceRow,
         admits: &impl Fn(crate::hlc::SessionId, RevisionId) -> bool,
     ) -> Standing {
+        let sole = || admits(row.session, row.revision).then_some((row.revision, false));
         let latest = match self.revisions.get(&row.claim) {
-            None => admits(row.session, row.revision).then_some((row.revision, false)),
+            None => match self.saved_history(row.claim) {
+                None => sole(),
+                Some(history) => {
+                    let mut newest = history.iter().rev();
+                    let latest = newest.find(|meta| admits(meta.session(), meta.revision()));
+                    latest.map(|meta| (meta.revision(), meta.tombstone()))
+                }
+            },
             Some(revisions) => revisions
                 .iter()
                 .rev()

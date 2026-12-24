@@ -166,7 +166,12 @@ fn evicted_blocks_answer_every_read_like_resident_ones() {
         );
     }
     let resident = {
-        let db = InfiniteDb::open_with(dir.path(), options(None)).unwrap();
+        // Saved catalogues bring a budget of their own.
+        let resident = OpenOptions {
+            saved_catalogue: false,
+            ..options(None)
+        };
+        let db = InfiniteDb::open_with(dir.path(), resident).unwrap();
         let stats = db.inner().block_cache_stats();
         assert_eq!(stats.budget_bytes, None);
         assert!(stats.resident_bytes > 0, "unbounded counts pinned bytes");

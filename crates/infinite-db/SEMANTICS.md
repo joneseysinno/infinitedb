@@ -1981,17 +1981,46 @@ every claim, so its time grows with the ledger.
 An open is still as long as the ledger, because every index is made again from
 the claims. A sealed block never changes, so the rows made from it can be kept.
 
-1. **Derived, never trusted alone.** A catalogue file names the blocks it covers
-   by number and checksum. If one is missing, damaged or of another block, the
-   rows are made from the block again.
-2. **Read by the piece.** Rows sit in key order in 16 KiB pages, compressed,
-   each with a checksum of its own. An open reads the footer and a summary; a
-   lookup reads the table's page index and filter once, then a page.
-3. **Merged without the blocks.** Catalogues of one shard merge into one, so a
-   lookup need not ask every block.
+`OpenOptions::saved_catalogue` turns this on; it is off by default.
 
-Only the file, with the revision rows, exists so far (`sidecar`). No database
-writes or reads one yet.
+1. **Derived, never trusted alone.** A catalogue file (`.cat`, beside the
+   `.blk`) names its block by number, length and checksum, or by the block's
+   random header when encrypted. If it is missing, damaged or of another block,
+   the open reads that shard's blocks and writes what is missing. If a page of
+   it fails later, the block gives the same rows. Losing one loses nothing, and
+   the option can be turned on and off at any open.
+2. **Every index, or none.** It holds the rows of the revisions, tags, scopes,
+   nodes, feed, and each scope's last change, and names the places, judgments
+   and index recipes, whose claims an open still reads. One index that needed
+   every claim would keep the open as long as before. All kinds and tags are in
+   it; the recipes choose at the read.
+3. **Read by the piece.** Rows sit in key order in 16 KiB pages, compressed,
+   each with a checksum, or sealed when the database is encrypted. An open reads
+   a footer and a summary; a lookup reads a table's page index and a filter
+   once, then a page of each block that may have the key.
+4. **What is on disk never changes; memory has the last word.** The blocks found
+   at the open are the base. The first write to an id of the base brings its
+   whole history to memory, in the shard's view and in the node index. After
+   that the base is not asked about that id. So nothing on disk has to be marked
+   as out of date.
+5. **All blocks of a shard, or the old way.** A block gets its catalogue once
+   nothing else holds its claims: after its seal, or after compaction deleted
+   the blocks it replaced. A crash in compaction leaves a block without one, and
+   that shard's blocks are then read and compared as before.
+6. **The logs are still read.** An open costs what the logs hold, at most about
+   a block a shard. A close moves a longer log, left by a burst of writes, into
+   blocks first.
+
+What it gives up. Damage inside a block is found when the page is read and not
+at the open. That read stops, as it does for an evicted block, and deletes the
+block's catalogue, so the next open reads the block and sets it aside. A
+write to an id whose earlier claims cannot be read is refused. An open that needs a damaged page itself does so at once. The files take about twice the
+bytes of the blocks they are of. A lookup costs a page or two that is not in
+memory. Compaction makes the indexes again.
+
+The stress test's model checker turns the option on and off at random opens.
+`INFINITE_DB_TEST_CATALOGUE=1` with the feature `fault-injection` runs the test
+suite with it on, and `tests/saved_catalogue.rs` covers what is only here.
 
 ### D-050-90 — A database can be encrypted, under a key it does not hold
 

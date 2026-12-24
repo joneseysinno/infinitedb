@@ -457,7 +457,13 @@ fn one_changed_byte_never_goes_unnoticed() {
                     let mut bytes = state[*name].clone();
                     bytes[*at] ^= 1 << (at % 8);
                     std::fs::write(work.path().join(name), bytes).unwrap();
-                    let Ok(db) = Database::open_with(work.path(), options(Some(master(1)))) else {
+                    // With catalogues, damage in a block is found when it is
+                    // read, not at the open: see saved_catalogue.rs.
+                    let options = OpenOptions {
+                        saved_catalogue: false,
+                        ..options(Some(master(1)))
+                    };
+                    let Ok(db) = Database::open_with(work.path(), options) else {
                         continue;
                     };
                     let reported = !db.quarantined_blocks().is_empty()

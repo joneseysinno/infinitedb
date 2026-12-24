@@ -149,6 +149,8 @@ fn contents(root: &DbRoot, encryption: Option<&Encryption>) -> Result<Contents, 
         encryption: encryption.cloned(),
         // Only the revisions are looked at, not the claims.
         block_cache_bytes: Some(1),
+        // So that every block is read, and damage in one is found.
+        saved_catalogue: false,
         ..OpenOptions::default()
     };
     if let Some(count) = format::read_shard_count(root)? {
@@ -307,6 +309,9 @@ fn copy_file(old: &DbRoot, new: &DbRoot, name: &str, path: &Path) -> Result<Left
                 ));
             }
         }
+        // Made again from the blocks by an open that wants them (D-050-88).
+        ["shards", _, "blocks", catalogue]
+            if catalogue.ends_with(".cat") || catalogue.ends_with(".cat.tmp") => {}
         // About a session log, and those are all empty by now.
         ["sessions", marker] if marker.ends_with(".retire") => {}
         _ => return Err(refused("it is not a file this build knows".into())),

@@ -25,6 +25,7 @@ use crate::claim::Claim;
 use crate::gc;
 use crate::ids::NodeId;
 use crate::live_tail::LiveTail;
+use crate::saved::{self, ShardBase};
 use crate::seal_pool::SealPool;
 use crate::shard_log::ShardLog;
 use crate::shard_view::{RevisionList, ShardView, ShardViewHandle, relocated};
@@ -116,12 +117,13 @@ impl ShardState {
             files,
             rows,
             newest_local,
+            saved,
             ..
         } = loaded;
         let tail = LiveTail::from_claims(tail);
         // Past every block file, readable or quarantined (M6).
         let next_local = newest_local.unwrap_or(0).saturating_add(1);
-        let state = Self {
+        let mut state = Self {
             root: DbRoot::of(root),
             shard,
             blocks,
@@ -142,13 +144,39 @@ impl ShardState {
         };
         state
             .view
-            .publish_rows(&state.blocks, rows, state.tail.claims());
+            .publish_rows(&state.blocks, rows, saved, state.tail.claims());
         // Every block came from its file, so each is durable: from here its
         // claims may leave memory (D-050-51).
         for (block, (path, layout)) in state.blocks.iter().zip(files) {
             block.make_evictable(path, layout, &state.cache);
         }
+        state.rebase();
         Ok(state)
+    }
+
+    /// Give every block that lacks one its catalogue, and answer from those
+    /// from here on (D-050-88). If one cannot be written the rows stay in
+    /// memory, as they are without the option.
+    fn rebase(&mut self) {
+        let view = self.view.load();
+        if !self.view.config().catalogue() || view.base().is_some() || self.blocks.is_empty() {
+            return;
+        }
+        for block in &self.blocks {
+            if saved::is_written(&self.root, block.id(), &self.cache) {
+                continue;
+            }
+            if !saved::write(&self.root, block, |id| view.history(id)).is_ok_and(|done| done) {
+                return;
+            }
+        }
+        let locals: Vec<u64> = self.blocks.iter().map(|block| block.id().local).collect();
+        if let Some(opened) = ShardBase::open(&self.root, self.shard, &locals, &self.cache) {
+            self.blocks = opened.blocks;
+            let base = Some(Arc::new(opened.base));
+            self.view
+                .publish_rows(&self.blocks, Vec::new(), base, self.tail.claims());
+        }
     }
 
     pub fn push_all(&mut self, claims: Vec<Claim>) {
@@ -261,6 +289,7 @@ impl ShardState {
             cache: Arc::clone(&self.cache),
             frozen,
             claims,
+            catalogue: self.view.config().catalogue(),
         };
         let (tx, done) = channel();
         self.in_flight = Some(InFlight {
@@ -370,6 +399,7 @@ impl ShardState {
             cache: Arc::clone(&self.cache),
             frozen: self.view.freeze_tail(),
             claims,
+            catalogue: self.view.config().catalogue(),
         };
         let (tx, done) = channel();
         let _ = tx.send(job.run());
@@ -432,6 +462,7 @@ impl ShardState {
         for (block, (path, layout)) in self.blocks.iter().zip(paths) {
             block.make_evictable(path, layout, &self.cache);
         }
+        self.rebase();
         Ok(())
     }
 
@@ -450,6 +481,7 @@ struct SealJob {
     /// The view whose tail is `claims`.
     frozen: Arc<ShardView>,
     claims: Vec<Claim>,
+    catalogue: bool,
 }
 
 impl SealJob {
@@ -464,6 +496,13 @@ impl SealJob {
         // so its decoded claims may now leave memory (D-050-51).
         let path = block_codec::block_path(&self.root, block.id());
         block.make_evictable(path, layout, &self.cache);
+        if self.catalogue {
+            // The next open makes one that is missing, so a failure here
+            // only costs that open its speed (D-050-88).
+            let _ = saved::write(&self.root, &block, |id| {
+                revisions.get(&id).map(std::borrow::Cow::Borrowed)
+            });
+        }
         Ok(SealedTail { block, revisions })
     }
 }

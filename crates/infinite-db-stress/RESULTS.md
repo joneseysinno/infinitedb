@@ -37,6 +37,32 @@ same slow saves came with no noise at all: 100 fresh databases saving at the
 same rate all reached their first checkpoint in the same instant. The bench now
 starts them at different points.
 
+**Fifth update: saved catalogues** (D-050-88). `CATALOGUE=1 stress starve N
+1024`, kept, then `stress reopen` in a fresh process. One run each, files in the
+system's cache.
+
+| Links | In the logs | Open | Memory after it |
+| --- | --- | --- | --- |
+| 1 million | 63 MB | 0.6 s | 491 MiB |
+| 4 million | 0.5 MB | under 0.05 s | 19 MiB |
+| 4 million, catalogues off | 0.5 MB | 4.3 s | 3,229 MiB |
+| 16 million | 42 MB | 0.8 s | 417 MiB |
+
+What an open costs follows what is still in the logs, not the number of links.
+With the system's cache emptied first the opens took 0.6, 0.1 and 0.8 s.
+
+| 4 million links, after the open | Off | On |
+| --- | --- | --- |
+| A link by id, p50 / p99 | 0.005 / 0.011 ms | 0.108 / 0.176 ms |
+| The links of a node, p50 / p99 | 0.003 / 0.005 ms | 0.321 / 0.492 ms |
+| Loading them (1 GiB budget) | 18 s | 20 s |
+
+The catalogues of 3.7 million links took 376 MB beside 176 MB of blocks. The
+model checker (`stress truth`) compared 28 million answers over 860 seeds with
+the option turned on and off at random and found no difference. An earlier run
+found one: a new link was hidden from its nodes when the filter of edited links
+was wrong about it. `stress kill 300` lost no commit.
+
 **Fourth update: opening** (D-050-87). `stress starve 4000000 0`, kept, then
 `stress reopen` in a fresh process with the files in the system's cache.
 

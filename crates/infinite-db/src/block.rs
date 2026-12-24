@@ -32,6 +32,7 @@ use crate::block_cache::BlockCache;
 use crate::claim::{Claim, Endpoint};
 use crate::ids::{NodeId, RevisionId};
 use crate::sealed::FileCipher;
+use crate::sidecar::{Reader, revision_bytes};
 
 /// Encoded bytes a page aims for. A page ends at the first record past it,
 /// so a page holds at least one claim.
@@ -156,6 +157,62 @@ impl Layout {
             places: block.places.clone(),
             cipher: None,
         }
+    }
+
+    /// As a catalogue keeps it (D-050-88).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
+        for page in &self.pages {
+            out.extend_from_slice(&page.first.0.raw().to_le_bytes());
+            out.extend_from_slice(&revision_bytes(page.first.1));
+            out.extend_from_slice(&page.start.to_le_bytes());
+            out.extend_from_slice(&page.count.to_le_bytes());
+            out.extend_from_slice(&page.offset.to_le_bytes());
+            out.extend_from_slice(&page.len.to_le_bytes());
+            out.extend_from_slice(&page.sum);
+            out.extend_from_slice(&page.raw_len.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.ordinary_pages as u32).to_le_bytes());
+        out.extend_from_slice(&(self.places.len() as u32).to_le_bytes());
+        for (id, revision, at) in &self.places {
+            out.extend_from_slice(&id.raw().to_le_bytes());
+            out.extend_from_slice(&revision_bytes(*revision));
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8], cipher: Option<FileCipher>) -> std::io::Result<Self> {
+        let mut from = Reader(bytes);
+        let mut pages = Vec::new();
+        for _ in 0..from.u32()? {
+            pages.push(PageRef {
+                first: (
+                    NodeId::from_raw(u128::from_le_bytes(from.array()?)),
+                    from.revision()?,
+                ),
+                start: from.u32()?,
+                count: from.u32()?,
+                offset: from.u64()?,
+                len: from.u32()?,
+                sum: from.array()?,
+                raw_len: from.u32()?,
+            });
+        }
+        let ordinary_pages = from.u32()? as usize;
+        let mut places = Vec::new();
+        for _ in 0..from.u32()? {
+            let id = NodeId::from_raw(u128::from_le_bytes(from.array()?));
+            places.push((id, from.revision()?, from.u32()?));
+        }
+        from.end()?;
+        Ok(Self {
+            pages: pages.into_boxed_slice(),
+            ordinary_pages,
+            places: places.into_boxed_slice(),
+            cipher,
+        })
     }
 
     /// The page holding claim number `at`.
@@ -423,6 +480,32 @@ impl SealedBlock {
         }))
     }
 
+    /// A block of `len` claims that is only in its file (D-050-88).
+    pub(crate) fn stored(
+        id: BlockId,
+        len: usize,
+        path: PathBuf,
+        layout: Layout,
+        cache: &Arc<BlockCache>,
+    ) -> Self {
+        let store = Store {
+            path,
+            layout,
+            cache: Arc::clone(cache),
+        };
+        Self(Arc::new(Inner {
+            id,
+            len,
+            store: OnceLock::from(store),
+            pinned: ArcSwapOption::empty(),
+        }))
+    }
+
+    /// Where its pages are in its file, once it has one.
+    pub(crate) fn layout(&self) -> Option<&Layout> {
+        Some(&self.0.store.get()?.layout)
+    }
+
     pub fn id(&self) -> BlockId {
         self.0.id
     }
@@ -521,22 +604,40 @@ impl SealedBlock {
         }
     }
 
+    /// Whether the pages that hold `keys` can be read. They are in the cache
+    /// afterwards, if it has room.
+    pub(crate) fn can_read(&self, keys: &[(NodeId, RevisionId)]) -> bool {
+        if self.is_pinned() {
+            return true;
+        }
+        let layout = &self.store().layout;
+        let pages = keys.iter().filter_map(|key| layout.page_of(key.0, key.1));
+        let pages: std::collections::BTreeSet<usize> = pages.collect();
+        pages.into_iter().all(|page| self.try_page(page).is_ok())
+    }
+
     fn store(&self) -> &Store {
         self.0.store.get().expect("an unpinned block has a store")
     }
 
     fn page(&self, page: usize) -> Arc<[Claim]> {
-        let store = self.store();
-        let at = &store.layout.pages[page];
-        store
-            .cache
-            .get_or_load((self.0.id, page as u32), || {
-                crate::block_codec::read_page_with(&store.path, at, store.layout.cipher.as_ref())
-            })
+        self.try_page(page)
             .unwrap_or_else(|err| self.unreadable(&err))
     }
 
+    fn try_page(&self, page: usize) -> std::io::Result<Arc<[Claim]>> {
+        let store = self.store();
+        let at = &store.layout.pages[page];
+        store.cache.get_or_load((self.0.id, page as u32), || {
+            crate::block_codec::read_page_with(&store.path, at, store.layout.cipher.as_ref())
+        })
+    }
+
+    /// Reading on would call a stored claim absent. Without its catalogue
+    /// the next open reads the whole block, finds what this read found and
+    /// sets the block aside (D-050-88).
     fn unreadable(&self, err: &std::io::Error) -> ! {
+        let _ = std::fs::remove_file(self.store().path.with_extension("cat"));
         panic!(
             "sealed block {:?} at {} could not be read back after eviction: {err}",
             self.0.id,
