@@ -5,6 +5,7 @@ members = [
     "crates/infinite-db-vkey",
     "crates/infinite-db-reader",
     "crates/infinite-db-ifcbench",
+    "crates/infinite-db-stress",
 ]
 default-members = [
     "crates/infinite-db",
