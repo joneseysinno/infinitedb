@@ -11,13 +11,17 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::encryption::{self, Encryption};
 use crate::engine_error::EngineError;
+use crate::folder_lock::{self, FolderLock};
 use crate::sealed::{self, DbRoot, Root};
 use crate::storage_error::StorageError;
 use crate::write::Database;
-use crate::{OpenOptions, block_codec, branch_overlay, checkpoint, commit_log, format, shard_log};
+use crate::{
+    OpenOptions, backup, block_codec, branch_overlay, checkpoint, commit_log, format, shard_log,
+};
 
 /// What [`copy_database`] copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +45,8 @@ pub struct CopyReport {
 /// `to_encryption` encrypts the new one, under a new data key; with `None` it
 /// is plain and new blocks and logs have checksums (format 10).
 ///
-/// Nothing else may have the old database open. It is opened and closed once,
+/// Nothing else may have the old database open; [`Database::backup`] copies
+/// one that is. It is opened and closed once,
 /// which finishes what a crash left, and is otherwise not changed. A database
 /// with a block or a session log that cannot be read is refused.
 ///
@@ -70,8 +75,10 @@ pub fn copy_database(
             partial.display()
         )));
     }
+    // Held to the end, so that nobody writes to the old one meanwhile.
+    let lock = Arc::new(FolderLock::take(from)?);
     let old = encryption::unlock_root(from, from_encryption)?;
-    let before = contents(&old, from_encryption)?;
+    let before = contents(&old, from_encryption, lock)?;
     crate::fsio::create_dir_all(&partial)?;
     let copied = (|| {
         if partial.canonicalize()?.starts_with(from.canonicalize()?) {
@@ -89,7 +96,8 @@ pub fn copy_database(
             }
         };
         let left_out = copy_files(&old, &new)?;
-        if contents(&new, to_encryption)? != before {
+        let own = Arc::new(FolderLock::take(&partial)?);
+        if contents(&new, to_encryption, own)? != before {
             return Err(refused(
                 "the copy does not hold what the database holds".into(),
             ));
@@ -116,11 +124,11 @@ pub fn copy_database(
     }
 }
 
-fn refused(why: String) -> EngineError {
+pub(crate) fn refused(why: String) -> EngineError {
     StorageError::Corrupt(why).into()
 }
 
-fn partial_path(to: &Path) -> Result<PathBuf, EngineError> {
+pub(crate) fn partial_path(to: &Path) -> Result<PathBuf, EngineError> {
     let mut name = to
         .file_name()
         .ok_or_else(|| refused(format!("{} is not a name for a database", to.display())))?
@@ -144,7 +152,11 @@ struct Contents {
 
 /// Open the database, take its [`Contents`] and close it, with its logs
 /// checkpointed.
-fn contents(root: &DbRoot, encryption: Option<&Encryption>) -> Result<Contents, EngineError> {
+fn contents(
+    root: &DbRoot,
+    encryption: Option<&Encryption>,
+    lock: Arc<FolderLock>,
+) -> Result<Contents, EngineError> {
     let mut options = OpenOptions {
         encryption: encryption.cloned(),
         // Only the revisions are looked at, not the claims.
@@ -156,7 +168,7 @@ fn contents(root: &DbRoot, encryption: Option<&Encryption>) -> Result<Contents, 
     if let Some(count) = format::read_shard_count(root)? {
         options.shard_count = count;
     }
-    let db = Database::open_with(root.path(), options)?;
+    let db = Database::open_locked(root.path(), options, lock)?;
     if let Some((id, why)) = db.quarantined_blocks().first() {
         return Err(refused(format!(
             "block {} of shard {} cannot be read: {why}",
@@ -199,7 +211,11 @@ fn contents(root: &DbRoot, encryption: Option<&Encryption>) -> Result<Contents, 
 }
 
 /// Every file under `dir`, named from `root`.
-fn files_under(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+pub(crate) fn files_under(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -259,6 +275,9 @@ fn copy_file(old: &DbRoot, new: &DbRoot, name: &str, path: &Path) -> Result<Left
             "meta",
             "format_version.bin" | "keys.bin" | "keys.bak" | "checkpoint.bin",
         ] => {}
+        // Each folder has a lock of its own, and a manifest is about the
+        // backup it was written for.
+        [folder_lock::NAME | backup::MANIFEST] => {}
         // Made again at each open.
         ["index_runs", ..] => {}
         [
@@ -328,7 +347,7 @@ fn same(same: bool) -> Result<(), EngineError> {
 }
 
 /// The number that `file` is named after.
-fn number<T: std::str::FromStr>(file: &str, suffix: &str) -> Result<T, EngineError> {
+pub(crate) fn number<T: std::str::FromStr>(file: &str, suffix: &str) -> Result<T, EngineError> {
     file.strip_suffix(suffix)
         .and_then(|stem| stem.parse().ok())
         .ok_or_else(|| refused("its name holds no number".into()))

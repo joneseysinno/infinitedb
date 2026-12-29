@@ -17,7 +17,8 @@ A token issued to one connection is `InvalidCut` on any other.
 ## Authentication and exposure
 
 Without `ServerConfig::auth`, every connection gets the grants passed to `Server::bind`,
-so anyone who reaches the port has them. On Render, set `auth` to a `TokenAuth` and have
+so anyone who reaches the port has them. `bind` therefore refuses grants without tokens
+on any address but loopback. On Render, set `auth` to a `TokenAuth` and have
 the façade send `Hello { token }` as the first request on each connection. Until a good
 `Hello`, only `Ping` is answered; a wrong token closes the connection. The pod speaks plain
 TCP: keep it on Render's private network and terminate TLS at the façade.

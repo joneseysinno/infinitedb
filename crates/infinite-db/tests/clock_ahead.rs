@@ -68,3 +68,37 @@ fn a_branch_edit_is_seen_over_a_claim_from_a_fast_clock() {
         .unwrap();
     assert_eq!(seen.payload(), b"draft");
 }
+
+/// Stamps have 48 bits for the time. A claim at the end of them would leave
+/// none for the edits after it, which would then sort before everything.
+#[test]
+fn a_claim_that_would_use_up_the_clock_is_refused() {
+    use infinite_db::validate::MAX_STAMP_MS;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("a"), dir.path().join("b"));
+    let from = Database::open(from).unwrap();
+    edit(&from, &from.open_session().unwrap(), b"sent");
+    let stamped = |physical_ms| {
+        let claim = from.export_claims().pop().unwrap();
+        let stamp = claim.revision().stamp();
+        claim.at_revision(RevisionId::from_stamp(HlcStamp {
+            physical_ms,
+            ..stamp
+        }))
+    };
+    let db = Database::open(&to).unwrap();
+    for ms in [MAX_STAMP_MS + 1, (1 << 48) - 1] {
+        let batch = from.export_batch(vec![stamped(ms)]).unwrap();
+        assert!(db.import_batch(batch).is_err());
+        assert!(db.merge_claims(vec![stamped(ms)]).is_err());
+    }
+    edit(&db, &db.open_session().unwrap(), b"not harmed");
+    let batch = from.export_batch(vec![stamped(MAX_STAMP_MS)]).unwrap();
+    db.import_batch(batch).unwrap();
+    edit(&db, &db.open_session().unwrap(), b"above the last allowed");
+    drop(db);
+    assert_eq!(
+        latest(&Database::open(&to).unwrap()),
+        b"above the last allowed"
+    );
+}

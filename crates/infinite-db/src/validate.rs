@@ -75,6 +75,11 @@ pub enum ValidateError {
         len: usize,
         max: usize,
     },
+    /// The claim is stamped so far ahead that no later stamp would fit the
+    /// format (D-050-97).
+    StampTooFarAhead {
+        physical_ms: u64,
+    },
     /// A kind or role is not in Unicode NFC, or has leading or trailing
     /// whitespace, so it would not compare equal to the same word typed
     /// elsewhere (CF7).
@@ -114,6 +119,12 @@ pub const MAX_ENDPOINTS: usize = 1 << 20;
 /// Most computation input pins one claim may carry.
 pub const MAX_INPUT_PINS: usize = 1 << 20;
 
+/// The latest time a claim may be stamped with, in the year 6429. Clocks
+/// stamp above every claim the database holds (D-050-75), and a stamp has 48
+/// bits for the time. One claim near the end of them would leave the next
+/// ones none.
+pub const MAX_STAMP_MS: u64 = 1 << 47;
+
 /// The checks every stored claim must pass, wherever it came from: lengths
 /// that fit the format and one writer identity (CF4, CF6). `validate_claim`
 /// runs them, and so does `merge_claims`, which skips the rest because
@@ -125,6 +136,10 @@ pub fn check_envelope(claim: &Claim) -> Result<(), ValidateError> {
             session: claim.session().0,
             revision_session,
         });
+    }
+    let physical_ms = claim.revision().stamp().physical_ms;
+    if physical_ms > MAX_STAMP_MS {
+        return Err(ValidateError::StampTooFarAhead { physical_ms });
     }
     let limit = |field: &'static str, len: usize, max: usize| {
         if len > max {

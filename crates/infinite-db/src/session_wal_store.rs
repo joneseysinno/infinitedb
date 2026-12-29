@@ -286,6 +286,15 @@ impl SessionWalStore {
         unwrap_lock(&self.retain_wal).contains(&session.0)
     }
 
+    /// Session logs that hold what nothing else does: commits that are
+    /// durable and not published, and logs that could not be read.
+    pub(crate) fn kept_logs(&self) -> std::collections::BTreeSet<u32> {
+        let mut kept: std::collections::BTreeSet<u32> = self.quarantined().into_keys().collect();
+        kept.extend(unwrap_lock(&self.retain_wal).iter());
+        kept.extend(unwrap_lock(&self.held).iter());
+        kept
+    }
+
     /// Test-only: whether `session` still holds the unpublished guard.
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]

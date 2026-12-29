@@ -35,6 +35,7 @@ pub fn split_shard(
     options: OpenOptions,
     shard: u16,
 ) -> Result<(u16, u16), EngineError> {
+    let _lock = crate::folder_lock::FolderLock::take(root)?;
     let cache = std::sync::Arc::new(crate::block_cache::BlockCache::new(None));
     let mut recovered = recover(root, options, &cache)?;
     let root = &recovered.root;

@@ -2135,3 +2135,74 @@ stamps right above it (D-050-75).
 
 An open now reads `meta/writers.bin`, so one that is damaged stops the open; it
 stopped the next import before.
+
+### D-050-94 — A folder has one owner
+
+Nothing stopped two processes from opening one database. Each keeps lengths,
+counters and logs in memory, so each would write over the other. A server that is
+restarted before its old process has ended does just that.
+
+1. **Whoever opens or repairs holds the lock,** an exclusive lock of the system on
+   the empty file `lock` in the folder. That goes for opens, the closed-database
+   repairs, splits, key changes, and the source of `copy_database`.
+2. **It does not wait.** A folder in use is `StorageError::InUse`, and nothing is
+   changed. The same goes for a second open in the same process.
+3. **A crash leaves nothing behind.** The system frees the lock with the process.
+   The file stays, and has no meaning by itself.
+4. **The last to go.** A closing database frees the folder after its last write.
+5. A file system without locks opens as before, unprotected.
+
+### D-050-95 — A database is backed up while it is in use
+
+`copy_database` needs the database closed, so a server had to stop for a backup.
+
+1. **What it holds.** `Database::backup` makes a folder with every commit that had
+   returned at one moment and no part of any other. That includes a commit that is
+   durable and that its shards could not take yet, and what was on branches.
+2. **What waits.** Blocks do not change, so they are copied while commits go on.
+   Then commits wait for a checkpoint and the copy of the tail logs and the small
+   files. The seal limits bound that, not the size of the database. The commit log
+   grows with the history: it is opened in the pause and read after it, up to the
+   length it had. Syncing and checking come after the pause as well.
+3. **A backup is a database** and one file more, `backup.manifest`, with the length
+   and hash of each file. `backup::verify` and `backup::restore` compare them. An
+   encrypted database's backup is encrypted under the same keys, and is verified
+   without them.
+4. **Damage is said, not hidden.** Every block and log is read on the way. One that
+   is damaged in the database is backed up as it is and named in the report, so
+   that nobody deletes the older backup that has it whole.
+5. **Whole or not there,** as with `copy_database` (D-050-92).
+6. **The same replica.** A backup stands in for the database it was made of. Every
+   database now has its replica id from its creation, and an older one gets it
+   before its first backup. Without it, a restored database would have minted
+   another, and what it had sent out before would have come back as someone else's.
+
+A restored database hands out session numbers again that the lost one had used
+since the backup. Claims from both can meet in a ledger that synced with both: they
+differ in their times, and imports tell them apart by those.
+
+Embedded mode only, as online splits are.
+
+### D-050-96 — A damaged branch log can be repaired
+
+A branch log that is damaged before its last commit refuses the open (D-050-86),
+and that kept main and every other branch shut as well.
+`Database::repair_branch_logs` keeps each commit that passes its checksum, says
+which bytes are lost, and copies the log aside first. As with shard logs, a backup
+is the better way back. An encrypted log whose first 48 bytes are damaged has
+nothing left to read, and neither has a damaged one from before 0.7.0: the branch
+is then empty.
+
+Not noticed still: a branch log cut exactly between two commits.
+
+### D-050-97 — Two doors that stood open
+
+1. **The clock's end.** A stamp has 48 bits for the time, and every clock stamps
+   above the newest claim held (D-050-75). One imported claim at the end of that
+   range left none: the next stamps read back as time zero, below everything. A
+   claim stamped after the year 6429 (`validate::MAX_STAMP_MS`) is refused, by
+   `import_batch` and `merge_claims` too. A clock that is a day or a year ahead is
+   accepted as before.
+2. **A server without tokens.** Everyone who reaches it has the grants given to
+   `Server::bind`. So without `ServerConfig::auth`, grants are only given on a
+   loopback address; `bind` refuses any other.

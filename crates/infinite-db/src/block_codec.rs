@@ -356,6 +356,19 @@ pub(crate) fn copy_block(old: &impl Root, new: &impl Root, path: &Path) -> io::R
     Ok(copy.id() == block.id() && copy.decoded().claims() == block.decoded().claims())
 }
 
+/// Read every claim of the block file `path` of `root`, whose content is
+/// `bytes`, and drop them again. An error says what is wrong with it.
+pub(crate) fn check_block(root: &impl Root, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let id = match sealed::cipher(root, path, sealed::FileKind::Block, bytes)? {
+        Some(cipher) => open_block(bytes, &cipher)?.0,
+        None => decode_block(bytes)?.0,
+    };
+    if block_path(root, id) != path {
+        return Err(corrupt("block file names a different block"));
+    }
+    Ok(())
+}
+
 fn with_layout(bytes: &[u8]) -> io::Result<(SealedBlock, Layout)> {
     let (id, decoded, paging) = decode_block(bytes)?;
     let layout = match &paging {

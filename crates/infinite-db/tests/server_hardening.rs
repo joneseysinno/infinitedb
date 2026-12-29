@@ -378,3 +378,28 @@ fn a_company_with_many_connections_leaves_the_others_theirs() {
         assert_eq!(call(newest, Request::Ping).await, Response::Pong);
     });
 }
+
+/// Without tokens the grants are everyone's who reaches the port.
+#[test]
+fn a_server_without_tokens_stays_on_its_own_computer() {
+    use infinite_db::{TokenAuth, server::MIN_TOKEN_LEN};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(InfiniteDb::open(dir.path()).unwrap());
+    let bind = |addr: &str, auth: Option<TokenAuth>, grants: Vec<SpaceGrant>| {
+        let config = ServerConfig {
+            auth: auth.map(Arc::new),
+            ..ServerConfig::default()
+        };
+        let bound = Server::bind(addr.parse().unwrap(), Arc::clone(&db), config, grants);
+        Runtime::new().unwrap().block_on(bound).map(drop)
+    };
+    for addr in ["0.0.0.0:0", "[::ffff:0.0.0.0]:0"] {
+        let err = bind(addr, None, admin_grants(&[1])).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    let token = [7u8; MIN_TOKEN_LEN];
+    let auth = TokenAuth::new().with_token(token, admin_grants(&[1]));
+    bind("0.0.0.0:0", Some(auth.unwrap()), vec![]).unwrap();
+    bind("0.0.0.0:0", None, vec![]).unwrap();
+    bind("127.0.0.1:0", None, admin_grants(&[1])).unwrap();
+}

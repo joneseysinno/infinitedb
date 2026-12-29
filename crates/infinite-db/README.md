@@ -77,6 +77,10 @@ instead, so a large database opens fast and small, for more disk and slower
 lookups. `export_claims` and
 `query_operation_errors` scan every claim.
 
+One process opens a database at a time. `Database::backup` copies it while it is
+in use, and `backup::restore` puts a copy back. For running it on a server, see
+[INFINITEDB_ON_A_SERVER.md](https://github.com/joneseysinno/infinitedb/blob/main/docs/INFINITEDB_ON_A_SERVER.md).
+
 `OpenOptions::encryption` encrypts a new database's files under a master key
 that you keep: without it the ledger and its backups cannot be read, by you
 either. See the `encryption` module. The `server` feature's connections are not
@@ -85,7 +89,7 @@ encrypted by this.
 The `server` feature frames the same API on TCP. The Tokio accept loop does not
 run claim handlers; those run on the request executor's threads. A full queue
 returns `Busy`. Without `ServerConfig::auth` every connection gets the bind
-grants, so bind such a server to a trusted address; with a `TokenAuth`, a
+grants, so such a server only binds to loopback; with a `TokenAuth`, a
 connection must send `Hello` with a known token first. Idle connections close
 after `ServerConfig::idle_timeout`.
 

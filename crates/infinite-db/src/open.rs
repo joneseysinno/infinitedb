@@ -285,22 +285,27 @@ fn unlock(root: &Path, options: &OpenOptions, found: Option<u32>) -> Result<DbRo
     Ok(keyed)
 }
 
+/// The format of the database at `root`, `None` for a new one. An error if
+/// this build cannot open it, which must not write there either.
+pub(crate) fn supported_format(root: &Path) -> Result<Option<u32>, StorageError> {
+    match format::read_format(root)? {
+        Some(found) if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V11).contains(&found) => {
+            Err(StorageError::UnsupportedFormat {
+                found,
+                supported: FORMAT_VERSION_V11,
+            })
+        }
+        found => Ok(found),
+    }
+}
+
 pub(crate) fn recover(
     root: &Path,
     options: OpenOptions,
     cache: &Arc<BlockCache>,
 ) -> Result<Recovered, EngineError> {
     let asked = (root, options.clone());
-    let found = format::read_format(root)?;
-    if let Some(found) = found {
-        if !(FORMAT_VERSION_V6..=FORMAT_VERSION_V11).contains(&found) {
-            return Err(StorageError::UnsupportedFormat {
-                found,
-                supported: FORMAT_VERSION_V11,
-            }
-            .into());
-        }
-    }
+    let found = supported_format(root)?;
     let creating = found.is_none();
     let root = &unlock(root, &options, found)?;
     crate::fsio::create_dir_all(root.path())?;
@@ -334,6 +339,11 @@ pub(crate) fn recover(
         options.system_kind_names,
         creating,
     )?);
+    if creating {
+        // Every copy of this folder, however it is made, must know which
+        // replica it is a copy of (D-050-95).
+        crate::replica::load_or_mint_replica(root)?;
+    }
     let window_cut = crate::durability::read_cut(root)?;
     let threads = threads(&options);
     let ids: Vec<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();

@@ -82,6 +82,7 @@ fn session_ids_are_leased_and_never_reused_after_a_crash() {
     );
     let highest = *seen.iter().max().unwrap();
     // No close or checkpoint: reopen is a crash for the lease.
+    db.testing_release_folder();
     std::mem::forget(db);
 
     let db = Database::open(dir.path()).unwrap();

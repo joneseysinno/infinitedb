@@ -2,6 +2,35 @@
 
 ## 0.8.0
 
+For databases on a server. Works with `infinite-db-vkey` 0.6.1;
+`infinite-db-reader` 0.4.0 requires it. The files keep their format.
+[INFINITEDB_ON_A_SERVER.md](https://github.com/joneseysinno/infinitedb/blob/main/docs/INFINITEDB_ON_A_SERVER.md)
+says how to run one.
+
+May need a change in your code:
+
+- Opening a database that is open already, in this process or another, is
+  `StorageError::InUse`. It went ahead, and the two damaged each other
+  (D-050-94). The repairs, `split_shard`, `copy_database` and the key functions
+  refuse it too. A database folder has a new empty file, `lock`. `copy_database`
+  of 0.7.0 does not know it and stops there; delete the file first if you go back.
+- `Server::bind` refuses grants without `ServerConfig::auth` on an address other
+  computers can reach (D-050-97).
+
+Also new:
+
+- `Database::backup` copies an open database, with commits waiting only for the
+  copy of its logs. `backup::verify` and `backup::restore` check every file
+  against the backup's manifest (D-050-95, SES feedback F-24).
+- `Database::repair_branch_logs` opens a database again that one damaged branch
+  log kept shut (D-050-96).
+- Fixed: an imported claim stamped at the very end of the clock's range made
+  every later edit sort before everything. Such a claim is refused (D-050-97).
+- A new database has its replica id from the start and not from its first sync,
+  so that every copy of its folder knows whose copy it is.
+
+The latest value, the same everywhere:
+
 - Fixed: ledgers with the same claims could show different latest values. When
   two claims of a record had the same time, a session number that differs from
   ledger to ledger decided. Now the true writer does, so every ledger agrees,

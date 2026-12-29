@@ -158,6 +158,14 @@ impl InfiniteDb {
         self.inner.commits_caused_by(cause)
     }
 
+    /// Copy this open database to `to`. See [`Database::backup`].
+    pub fn backup(
+        &self,
+        to: impl AsRef<std::path::Path>,
+    ) -> Result<crate::BackupReport, EngineError> {
+        self.inner.backup(to)
+    }
+
     /// Last checkpoint or post-publish commit-log failure, if any.
     pub fn checkpoint_health(&self) -> Option<String> {
         self.inner.checkpoint_health()

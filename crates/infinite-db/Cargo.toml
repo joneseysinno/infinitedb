@@ -1,6 +1,6 @@
 [package]
 name = "infinite-db"
-version = "0.7.0"
+version = "0.8.0"
 authors = ["Jonesey's Innovation"]
 edition = "2024"
 rust-version = "1.85"
@@ -39,6 +39,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 unicode-normalization = "0.1"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1"
+# Locks the database folder (D-050-94). std has file locks from Rust 1.89 on.
+fs4 = { version = "0.13.1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 # The integration tests drive the fault-injection hooks.
