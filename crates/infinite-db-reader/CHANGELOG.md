@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+Requires `infinite-db` 0.8.0.
+
+- Fixed: a lens could show another value than the same lens on another ledger
+  with the same claims, when two changes had the same time (D-R20).
+- Added: `admit_in`, `source::latest_in`, `Projection::from_claims_in` and
+  `IncrementalGraph::from_claims_in` take the ledger's order. Use them for
+  claims you read yourself from a ledger that imports.
+- Saved graphs and projections have a new mark. Files from before are read,
+  except on a ledger with imports, where the lens is built again once. Earlier
+  readers do not read the new files.
+
 ## 0.3.0
 
 Requires `infinite-db` 0.7.0, which is breaking, so the reader moves to

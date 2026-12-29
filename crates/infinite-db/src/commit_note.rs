@@ -182,7 +182,10 @@ impl Database {
             .into_iter()
             .filter_map(|(id, _)| self.note(id))
             .collect();
-        notes.sort_by_key(|note| (note.revision, note.id));
+        notes.sort_by(|a, b| {
+            let newer = self.claim_order.compare(a.revision, b.revision);
+            newer.then_with(|| a.id.cmp(&b.id))
+        });
         Ok(notes)
     }
 }

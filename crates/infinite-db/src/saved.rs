@@ -23,6 +23,7 @@ use crate::block::{BlockId, Layout, SealedBlock};
 use crate::block_cache::BlockCache;
 use crate::block_codec::{IdRow, block_path};
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::index::feed::FeedEntry;
@@ -486,6 +487,9 @@ impl Iterator for PartScan<'_> {
 pub(crate) struct ShardBase {
     /// By block number.
     parts: Vec<Part>,
+    /// The catalogues keep rows by address. Which revision is newer is
+    /// decided when they are read (D-050-93).
+    order: ClaimOrder,
 }
 
 /// The saved half of a shard, and its blocks.
@@ -506,6 +510,7 @@ impl ShardBase {
         shard: u16,
         locals: &[u64],
         cache: &Arc<BlockCache>,
+        order: &ClaimOrder,
     ) -> Option<Opened> {
         if locals.is_empty() {
             return None;
@@ -525,7 +530,10 @@ impl ShardBase {
         parts.sort_by_key(|part| part.block.id().local);
         Some(Opened {
             blocks: parts.iter().map(|part| part.block.clone()).collect(),
-            base: Self { parts },
+            base: Self {
+                parts,
+                order: order.clone(),
+            },
         })
     }
 
@@ -568,8 +576,7 @@ impl ShardBase {
             rows.extend(part.revisions(id));
         }
         // Mostly in order already: blocks are sealed in time order.
-        rows.sort_by_key(RevisionMeta::revision);
-        (!rows.is_empty()).then(|| rows.into_iter().collect())
+        (!rows.is_empty()).then(|| RevisionList::sorted(rows, &self.order))
     }
 
     /// Whether `id`, which the base has, may have more than one revision.
@@ -613,7 +620,7 @@ impl ShardBase {
                 Some((open, rows)) if *open == id => rows.push(meta),
                 _ => {
                     if let Some((id, rows)) = open.replace((id, vec![meta])) {
-                        each(id, rows.into_iter().collect());
+                        each(id, RevisionList::sorted(rows, &self.order));
                     }
                 }
             }
@@ -622,7 +629,7 @@ impl ShardBase {
             }
         }
         if let Some((id, rows)) = open {
-            each(id, rows.into_iter().collect());
+            each(id, RevisionList::sorted(rows, &self.order));
         }
     }
 
@@ -630,7 +637,7 @@ impl ShardBase {
     pub fn claims_of(&self, id: NodeId) -> Vec<Claim> {
         let parts = self.parts.iter().filter(|part| part.may_hold(id));
         let mut claims: Vec<Claim> = parts.flat_map(|part| part.block.of_id(id)).collect();
-        claims.sort_by_key(Claim::revision);
+        self.order.sort_by(&mut claims, Claim::revision);
         claims
     }
 

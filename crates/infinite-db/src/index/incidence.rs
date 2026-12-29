@@ -10,6 +10,7 @@ use super::shared_vec::SharedVec;
 use imbl::OrdMap;
 
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{Kind, Polarity};
 use crate::options::ReverseIndex;
@@ -122,6 +123,8 @@ pub struct IncidenceIndex {
     runs: super::runs::Runs,
     /// Rows held in `rows` now.
     memory_rows: usize,
+    /// Which revision of a claim is its latest (D-050-93).
+    order: ClaimOrder,
 }
 
 impl IncidenceIndex {
@@ -144,7 +147,7 @@ impl IncidenceIndex {
     ) -> Self {
         let mut claims = claims.to_vec();
         claims.sort_by_key(Claim::residence_key);
-        Self::from_runs(vec![claims], policy, keep, None)
+        Self::from_runs(vec![claims], policy, keep, None, ClaimOrder::default())
     }
 
     /// [`Self::from_claims_with`] of `runs`, which share no id and are each
@@ -155,8 +158,12 @@ impl IncidenceIndex {
         policy: &crate::options::ReverseIndex,
         keep: impl Fn(NodeId) -> bool,
         spill: Option<std::sync::Arc<super::runs::Spill>>,
+        order: ClaimOrder,
     ) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            order,
+            ..Self::default()
+        };
         let limit = spill.as_ref().map_or(usize::MAX, |spill| spill.rows);
         index.runs.spill = spill;
         let mut ends: Vec<End> = Vec::new();
@@ -298,8 +305,13 @@ impl IncidenceIndex {
         }
     }
 
-    /// Record `claim`'s revision by its stamp. Commits can arrive in another
-    /// order, and the newest stamp is the latest (D-050-33, D-050-73).
+    /// Compare revisions by `order` from now on. For an empty index.
+    pub(crate) fn set_order(&mut self, order: ClaimOrder) {
+        self.order = order;
+    }
+
+    /// Record `claim`'s revision in the ledger's order. Commits can arrive in
+    /// another one, and the newest stamp is the latest (D-050-33, D-050-73).
     fn note_revision(&mut self, claim: &Claim) {
         self.note(Revision {
             id: claim.id(),
@@ -315,7 +327,7 @@ impl IncidenceIndex {
         self.revisions
             .entry(noted.id)
             .or_default()
-            .insert_once(row, |row| row.revision());
+            .insert_once_by(row, |a, b| self.order.compare(a.revision(), b.revision()));
     }
 
     pub fn admit_one(&mut self, claim: &Claim) {
@@ -699,7 +711,7 @@ mod tests {
             for claim in &claims {
                 runs[claim.id().raw() as usize % shards].push(claim.clone());
             }
-            let got = IncidenceIndex::from_runs(runs, &policy, keep, None);
+            let got = IncidenceIndex::from_runs(runs, &policy, keep, None, ClaimOrder::default());
             assert_eq!(got, want, "{shards} runs");
         }
     }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0
+
+- Fixed: ledgers with the same claims could show different latest values. When
+  two claims of a record had the same time, a session number that differs from
+  ledger to ledger decided. Now the true writer does, so every ledger agrees,
+  existing ones from their next open (D-050-93). Nothing on disk changes.
+- Added: `Database::claim_order` and `ClaimOrder`, to ask which of two
+  revisions is newer. Do not compare `RevisionId`s for that in a ledger that
+  imports from others.
+- Fixed: a judgment that arrived after a newer revision of itself replaced it
+  in the index until the next open, and a tombstone without the subject did not
+  bury one.
+- Changed: a damaged `meta/writers.bin` stops the open. It stopped the next
+  import before.
+
 ## 0.7.0
 
 Breaking for callers on 0.6.1. Answers SES feedback F-17 to F-23. Works with

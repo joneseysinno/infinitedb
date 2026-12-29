@@ -6,7 +6,8 @@ use imbl::OrdMap;
 use infinite_db_vkey::VectorKey;
 
 use crate::claim::Claim;
-use crate::ids::NodeId;
+use crate::claim_order::ClaimOrder;
+use crate::ids::{NodeId, RevisionId};
 use crate::judgment::SubjectPin;
 use crate::judgment_codec::decode_subject_revision;
 use crate::kind::{SystemKind, SystemKindNames};
@@ -21,8 +22,14 @@ pub struct JudgmentHit {
 pub struct JudgmentIndex {
     /// By subject, then judgment: one subject can have very many (D-050-84).
     by_subject: OrdMap<(NodeId, NodeId), SubjectPin>,
+    /// The newest revision of each judgment and its subject, `None` for a
+    /// buried one. Claims can arrive in another order than their stamps, and an
+    /// older one changes nothing.
+    newest: OrdMap<NodeId, (RevisionId, Option<NodeId>)>,
     /// Which spelling of `judgment` this database reads (D-050-61).
     names: SystemKindNames,
+    /// Which revision of a judgment is its latest (D-050-93).
+    order: ClaimOrder,
 }
 
 impl JudgmentIndex {
@@ -33,8 +40,18 @@ impl JudgmentIndex {
     /// The judgments among `claims` in a database whose system kinds are
     /// spelled `names` (D-050-61).
     pub fn from_claims_named(claims: &[Claim], names: SystemKindNames) -> Self {
+        Self::from_claims_in(claims, names, ClaimOrder::default())
+    }
+
+    /// [`Self::from_claims_named`] for claims of a ledger with this `order`.
+    pub(crate) fn from_claims_in(
+        claims: &[Claim],
+        names: SystemKindNames,
+        order: ClaimOrder,
+    ) -> Self {
         let mut index = Self {
             names,
+            order,
             ..Self::default()
         };
         index.admit(claims);
@@ -51,18 +68,31 @@ impl JudgmentIndex {
         if !self.names.is(claim.kind().as_str(), SystemKind::Judgment) {
             return;
         }
-        let Some(endpoint) = claim.endpoints().first() else {
-            return;
-        };
-        let Some(revision) = decode_subject_revision(claim.payload()) else {
-            return;
-        };
-        let key = (endpoint.node(), claim.id());
-        if claim.tombstone() {
-            self.by_subject.remove(&key);
+        // A tombstone buries whatever it says; it need not name the subject.
+        let pin = if claim.tombstone() {
+            None
         } else {
+            let (Some(endpoint), Some(revision)) = (
+                claim.endpoints().first(),
+                decode_subject_revision(claim.payload()),
+            ) else {
+                return;
+            };
             let node = endpoint.node();
-            self.by_subject.insert(key, SubjectPin { node, revision });
+            Some(SubjectPin { node, revision })
+        };
+        if let Some((held, subject)) = self.newest.get(&claim.id()) {
+            if self.order.is_newer(*held, claim.revision()) {
+                return;
+            }
+            if let Some(subject) = subject {
+                self.by_subject.remove(&(*subject, claim.id()));
+            }
+        }
+        let subject = pin.map(|pin| pin.node);
+        self.newest.insert(claim.id(), (claim.revision(), subject));
+        if let Some(pin) = pin {
+            self.by_subject.insert((pin.node, claim.id()), pin);
         }
     }
 

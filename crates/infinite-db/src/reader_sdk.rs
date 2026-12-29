@@ -105,6 +105,10 @@ impl FeedConsumer {
     }
 
     /// Latest revision of each id, base first, then the unconsumed tail.
+    ///
+    /// On a ledger that imports from others, use
+    /// [`ClaimOrder::latest`](crate::claim_order::ClaimOrder::latest) of both
+    /// instead (D-050-93).
     pub fn merge_delta(base: &[Claim], delta: &[Claim]) -> Vec<Claim> {
         let mut latest: BTreeMap<NodeId, Claim> = BTreeMap::new();
         for claim in base.iter().chain(delta.iter()) {

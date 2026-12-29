@@ -10,6 +10,7 @@ use crate::block::{BlockId, CompressedPage, DecodedBlock, Layout, PageRef, Seale
 use crate::block_cache::BlockCache;
 use crate::claim::Claim;
 use crate::claim_codec::{decode_claim, encode_claim};
+use crate::claim_order::ClaimOrder;
 use crate::ids::{NodeId, RevisionId};
 use crate::saved::{self, ShardBase};
 use crate::shard_view::RevisionMeta;
@@ -719,23 +720,24 @@ fn local_from_name(name: &str) -> Option<u64> {
 /// checksum) is quarantined: reported in [`ShardBlocks::corrupt`] and left
 /// on disk, and the rest of the shard opens (M6).
 pub fn load_shard_blocks(root: &(impl Root + ?Sized), shard: u16) -> io::Result<ShardBlocks> {
-    let mut loaded = load_blocks(root, &[shard], None, 1, false)?;
+    let mut loaded = load_blocks(root, &[shard], None, 1, None)?;
     Ok(loaded.pop().expect("one shard was asked for"))
 }
 
 /// [`load_shard_blocks`] of several shards, reading their files on up to
 /// `threads` threads (D-050-87). With a bounded `cache`, each block's claims
 /// go to it as soon as the block is read, so no more blocks are decoded at
-/// once than there are threads. With `catalogues`, a shard whose blocks all
-/// have one reads those and no block (D-050-88).
+/// once than there are threads. With `catalogues`, the order of the ledger's
+/// claims, a shard whose blocks all have one reads those and no block
+/// (D-050-88).
 pub(crate) fn load_blocks(
     root: &(impl Root + ?Sized),
     shards: &[u16],
     cache: Option<&Arc<BlockCache>>,
     threads: usize,
-    catalogues: bool,
+    catalogues: Option<&ClaimOrder>,
 ) -> io::Result<Vec<ShardBlocks>> {
-    let saved_in = cache.filter(|_| catalogues);
+    let saved_in = cache.zip(catalogues);
     let mut out: Vec<ShardBlocks> = shards.iter().map(|_| ShardBlocks::default()).collect();
     let cache = cache.filter(|cache| cache.is_bounded());
     let mut files = Vec::new();
@@ -758,10 +760,10 @@ pub(crate) fn load_blocks(
         let name = |path: &PathBuf| local_from_name(&path.file_name()?.to_string_lossy());
         let locals: Vec<Option<u64>> = paths.iter().map(name).collect();
         saved::sweep(&dir, &locals)?;
-        if let (Some(cache), Some(locals)) =
+        if let (Some((cache, order)), Some(locals)) =
             (saved_in, locals.into_iter().collect::<Option<Vec<_>>>())
         {
-            if let Some(opened) = ShardBase::open(root, *shard, &locals, cache) {
+            if let Some(opened) = ShardBase::open(root, *shard, &locals, cache, order) {
                 out[at].newest_local = locals.iter().max().copied();
                 out[at].blocks = opened.blocks;
                 out[at].saved = Some(Arc::new(opened.base));
@@ -995,7 +997,7 @@ mod tests {
                 write_block(&block_path(dir.path(), block.id()), block).unwrap();
             }
             let cache = Arc::new(BlockCache::new(budget));
-            let loaded = load_blocks(dir.path(), &[4, 5], Some(&cache), 3, false).unwrap();
+            let loaded = load_blocks(dir.path(), &[4, 5], Some(&cache), 3, None).unwrap();
             assert!(loaded[0].blocks.is_empty());
             let shard = &loaded[1];
             let locals: Vec<u64> = shard.blocks.iter().map(|block| block.id().local).collect();

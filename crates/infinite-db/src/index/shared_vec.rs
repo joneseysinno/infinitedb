@@ -173,13 +173,17 @@ impl<T: Clone> SharedVec<T> {
     /// Adds a row where its key says, unless a row with that key is there.
     /// The rows must be in key order already. Adding the newest is an append.
     pub fn insert_once<K: Ord>(&mut self, value: T, key: impl Fn(&T) -> K) {
-        let new = key(&value);
-        if self.last().is_none_or(|last| key(last) < new) {
+        self.insert_once_by(value, |a, b| key(a).cmp(&key(b)));
+    }
+
+    /// [`Self::insert_once`] in the order `compare` gives.
+    pub fn insert_once_by(&mut self, value: T, compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+        if self.last().is_none_or(|last| compare(last, &value).is_lt()) {
             self.push_back(value);
             return;
         }
-        let at = self.partition_point(|row| key(row) < new);
-        if self.get(at).is_some_and(|row| key(row) == new) {
+        let at = self.partition_point(|row| compare(row, &value).is_lt());
+        if self.get(at).is_some_and(|row| compare(row, &value).is_eq()) {
             return;
         }
         self.insert_at(at, value);

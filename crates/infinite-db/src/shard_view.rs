@@ -30,6 +30,7 @@ use crate::index::shared_vec::{self, SharedVec};
 use crate::block::SealedBlock;
 use crate::block_codec::{IdRow, block_rows};
 use crate::claim::Claim;
+use crate::claim_order::{ClaimOrder, rough};
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::index_recipe::Select;
@@ -67,7 +68,8 @@ pub struct RevisionMeta {
 
 const _: () = assert!(std::mem::size_of::<RevisionMeta>() == 56);
 
-/// One id's revision metadata, oldest first. A short history is one
+/// One id's revision metadata, oldest first by the ledger's [`ClaimOrder`]
+/// (D-050-93). A short history is one
 /// allocation; a long one is a persistent vector, where an append shares the
 /// rest with earlier views, so a commit to a hot id does not copy its whole
 /// history (audit M9).
@@ -91,17 +93,22 @@ impl RevisionList {
         self.0.iter()
     }
 
-    /// Rows before the first one newer than `revision`.
-    fn rows_through(&self, revision: RevisionId) -> usize {
-        self.0.partition_point(|meta| meta.revision() <= revision)
-    }
-
-    /// Where `revision` is. The rows are in revision order, so this is a
-    /// binary search: sealing a hot id looks up each of its revisions, and a
-    /// scan made that quadratic (D-050-72).
+    /// Where `revision` is. The rows are in time order, so this is a binary
+    /// search: sealing a hot id looks up each of its revisions, and a scan
+    /// made that quadratic (D-050-72). It then passes the rows that tie with
+    /// `revision`, at most one for each writer.
     fn position(&self, revision: RevisionId) -> Option<usize> {
-        let at = self.rows_through(revision).checked_sub(1)?;
-        (self.0.get(at)?.revision() == revision).then_some(at)
+        // Most lookups are of the latest.
+        if self.last()?.revision() == revision {
+            return Some(self.len() - 1);
+        }
+        let from = |at: &usize| self.0.get(*at).map(RevisionMeta::revision);
+        let start = self
+            .0
+            .partition_point(|meta| rough(meta.revision(), revision).is_lt());
+        (start..self.len())
+            .take_while(|at| from(at).is_some_and(|row| rough(row, revision).is_eq()))
+            .find(|at| from(at) == Some(revision))
     }
 
     /// Point `revision` at block `block`. Seal calls this for each claim
@@ -128,10 +135,25 @@ impl RevisionList {
         self.0.get(self.position(revision)?)
     }
 
-    /// Adds a row in revision order. A claim stamped before the newest row
-    /// but committed after it goes where its stamp says (D-050-33).
+    /// Adds a row in the order of a ledger that imported nothing. A claim
+    /// stamped before the newest row but committed after it goes where its
+    /// stamp says (D-050-33).
     pub fn insert(&mut self, meta: RevisionMeta) {
-        self.0.insert_at(self.rows_through(meta.revision()), meta);
+        self.insert_in(meta, &ClaimOrder::default());
+    }
+
+    /// [`Self::insert`] in a ledger's own order.
+    pub(crate) fn insert_in(&mut self, meta: RevisionMeta, order: &ClaimOrder) {
+        let at = self
+            .0
+            .partition_point(|row| !order.is_newer(row.revision(), meta.revision()));
+        self.0.insert_at(at, meta);
+    }
+
+    /// `rows` in a ledger's order.
+    pub(crate) fn sorted(mut rows: Vec<RevisionMeta>, order: &ClaimOrder) -> Self {
+        order.sort_by(&mut rows, RevisionMeta::revision);
+        rows.into_iter().collect()
     }
 
     /// Appends a row. `meta` must not be older than the last row; see
@@ -677,6 +699,8 @@ pub struct ViewConfig {
     spill: Option<Arc<KeySpill>>,
     /// Whether blocks get a catalogue (D-050-88).
     catalogue: bool,
+    /// Which revision of an id is its latest (D-050-93).
+    order: ClaimOrder,
 }
 
 impl ViewConfig {
@@ -684,16 +708,22 @@ impl ViewConfig {
         filters: IndexFilters,
         spill: Option<Arc<KeySpill>>,
         catalogue: bool,
+        order: ClaimOrder,
     ) -> Self {
         Self {
             filters: ArcSwap::from_pointee(filters),
             spill,
             catalogue,
+            order,
         }
     }
 
     pub(crate) fn catalogue(&self) -> bool {
         self.catalogue
+    }
+
+    pub(crate) fn order(&self) -> &ClaimOrder {
+        &self.order
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<IndexFilters>> {
@@ -718,7 +748,12 @@ pub type ViewFilters = Arc<ViewConfig>;
 
 /// Filters that index everything, all in memory.
 pub fn all_filters() -> ViewFilters {
-    Arc::new(ViewConfig::new(IndexFilters::all(), None, false))
+    Arc::new(ViewConfig::new(
+        IndexFilters::all(),
+        None,
+        false,
+        ClaimOrder::default(),
+    ))
 }
 
 pub struct ShardViewHandle {
@@ -833,7 +868,12 @@ impl ShardViewHandle {
             }
         }
         let filter = self.filters.load_full();
-        let derived = derive_maps(metas, Arc::clone(&filter), self.filters.spill());
+        let derived = derive_maps(
+            metas,
+            Arc::clone(&filter),
+            self.filters.spill(),
+            self.filters.order(),
+        );
         let view = ShardView {
             blocks: Arc::from(blocks.to_vec()),
             tail_ids: segments
@@ -896,7 +936,10 @@ impl ShardViewHandle {
             revisions
                 .entry(claim.id())
                 .or_insert_with(|| saved(claim.id()).unwrap_or_default())
-                .insert(RevisionMeta::from_claim(claim, IN_TAIL));
+                .insert_in(
+                    RevisionMeta::from_claim(claim, IN_TAIL),
+                    self.filters.order(),
+                );
         }
         let mut next = (*prev).clone();
         next.blocks = Arc::from(blocks.to_vec());
@@ -967,7 +1010,7 @@ impl ShardViewHandle {
             }
             next.touched = Arc::new(touched);
         }
-        refresh_ids(&mut next, &claims, filter, self.filters.spill());
+        refresh_ids(&mut next, &claims, filter, &self.filters);
         self.view.store(Arc::new(next));
     }
 }
@@ -1268,8 +1311,12 @@ fn derive_maps(
     mut metas: Vec<(NodeId, RevisionMeta)>,
     filter: Arc<IndexFilters>,
     spill: Option<Arc<KeySpill>>,
+    order: &ClaimOrder,
 ) -> DerivedMaps {
-    metas.sort_by_key(|(id, meta)| (*id, meta.revision()));
+    metas.sort_by(|(a, left), (b, right)| {
+        a.cmp(b)
+            .then_with(|| order.compare(left.revision(), right.revision()))
+    });
     let mut maps = DerivedMaps::new(filter, spill);
     let mut start = 0;
     while start < metas.len() {
@@ -1293,8 +1340,9 @@ fn refresh_ids(
     next: &mut ShardView,
     added: &[Claim],
     filter: Arc<IndexFilters>,
-    spill: Option<Arc<KeySpill>>,
+    config: &ViewConfig,
 ) {
+    let (spill, order) = (config.spill(), config.order());
     // Group once: filtering `added` per id made a large intent O(k²) (M9).
     // A stable sort keeps each id's claims in intent order and costs one
     // pointer per claim; a map of per-id vecs cost an allocation per id.
@@ -1326,9 +1374,9 @@ fn refresh_ids(
         for &claim in claims {
             let meta = RevisionMeta::from_claim(claim, IN_TAIL);
             changed.push(meta.clone());
-            history.insert(meta);
+            history.insert_in(meta, order);
         }
-        changed.sort_by_key(RevisionMeta::revision);
+        order.sort_by(&mut changed, RevisionMeta::revision);
         maps.revisions.insert(id, history);
         maps.index_history(id, changed.iter());
     }
@@ -1344,7 +1392,7 @@ fn refresh_ids(
     next.memory_entries = maps.entries;
 }
 
-/// Index one id's whole history, sorted by revision.
+/// Index one id's whole history, oldest first.
 fn apply_meta(id: NodeId, history: Vec<RevisionMeta>, maps: &mut DerivedMaps) {
     maps.index_history(id, history.iter());
     maps.revisions.insert(id, history.into_iter().collect());

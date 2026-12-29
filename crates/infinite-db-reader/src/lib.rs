@@ -51,7 +51,7 @@ pub use projection::Projection;
 pub use registry::{APP_TAG_END, ATTACH_BOUNDARY, ATTACH_DISTRIBUTIVE, TagRegistry};
 pub use rules::{staleness_closure, staleness_closure_at, typed_endpoint};
 pub use select::Selector;
-pub use source::{Admitted, CutSource, EndScopeSource, FeedSource, FrameSource, admit};
+pub use source::{Admitted, CutSource, EndScopeSource, FeedSource, FrameSource, admit, admit_in};
 pub use standing::{Condition, Members, Rule, StandingRules, Step, Turned, Verdict};
 
 use infinite_db::engine_error::EngineError;

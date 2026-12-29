@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use infinite_db_vkey::{contains, intersects_box};
 
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::frame::{TestimonySource, record_admitted_by_source};
 use crate::frame_codec::{decode_definition, encode_definition};
 use crate::frame_query::{FrameQuery, FrameVersionPin};
@@ -55,11 +56,12 @@ impl Database {
             version_vector: Some(cut.version_pin()),
             options: crate::frame_query::FrameQueryOptions::default(),
         };
-        Ok(resolve_frame_named(
+        Ok(resolve_frame_in(
             &self.export_claims(),
             &definition,
             &query,
             self.system_kind_names(),
+            &self.claim_order,
         ))
     }
 
@@ -124,12 +126,23 @@ pub fn resolve_frame_named(
     query: &FrameQuery,
     names: SystemKindNames,
 ) -> Vec<ResolvedClaim> {
+    resolve_frame_in(claims, definition, query, names, &ClaimOrder::default())
+}
+
+/// [`resolve_frame_named`] among claims of a ledger with this `order`.
+pub(crate) fn resolve_frame_in(
+    claims: &[Claim],
+    definition: &FrameDefinition,
+    query: &FrameQuery,
+    names: SystemKindNames,
+    order: &ClaimOrder,
+) -> Vec<ResolvedClaim> {
     let sources =
         crate::frame::merge_admission_specs(&definition.assertion_scope, query.testimony_space);
     let pin = query.version_vector.clone().unwrap_or_default();
     let mut resolved = Vec::new();
     for source in sources {
-        for claim in visible_latest(claims, &source, query.as_of, &pin, names) {
+        for claim in visible_latest(claims, &source, query.as_of, &pin, names, order) {
             if !in_region(&claim, query) {
                 continue;
             }
@@ -183,6 +196,7 @@ fn visible_latest(
     as_of: Option<RevisionId>,
     pin: &FrameVersionPin,
     names: SystemKindNames,
+    order: &ClaimOrder,
 ) -> Vec<Claim> {
     let mut latest: BTreeMap<NodeId, Claim> = BTreeMap::new();
     for claim in claims {
@@ -197,13 +211,13 @@ fn visible_latest(
         if !record_admitted_by_source(claim.session().0, source) {
             continue;
         }
-        if !under_ceiling(claim, as_of, pin) {
+        if !under_ceiling(claim, as_of, pin, order) {
             continue;
         }
         latest
             .entry(claim.id())
             .and_modify(|current| {
-                if claim.revision() > current.revision() {
+                if order.is_newer(claim.revision(), current.revision()) {
                     *current = claim.clone();
                 }
             })
@@ -215,11 +229,16 @@ fn visible_latest(
         .collect()
 }
 
-fn under_ceiling(claim: &Claim, as_of: Option<RevisionId>, pin: &FrameVersionPin) -> bool {
+fn under_ceiling(
+    claim: &Claim,
+    as_of: Option<RevisionId>,
+    pin: &FrameVersionPin,
+    order: &ClaimOrder,
+) -> bool {
     if !pin.is_empty() {
         return pin.admits(claim.session(), claim.revision());
     }
-    as_of.is_none_or(|ceiling| claim.revision() <= ceiling)
+    as_of.is_none_or(|ceiling| !order.is_newer(claim.revision(), ceiling))
 }
 
 pub fn judgments_by_subject(

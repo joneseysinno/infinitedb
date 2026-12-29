@@ -25,6 +25,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::claim::{Claim, ClaimOrigin, RevisionUse};
+use crate::claim_order::ClaimOrder;
 use crate::engine_error::EngineError;
 use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::{NodeId, RevisionId};
@@ -158,6 +159,12 @@ impl WriterMap {
         self.to_writer.get(&local).copied()
     }
 
+    /// The order of the claims of a ledger with these writers.
+    pub(crate) fn order(&self, here: Option<ReplicaId>) -> ClaimOrder {
+        let imported = self.to_writer.iter();
+        ClaimOrder::new(here, imported.map(|(local, writer)| (*local, *writer)))
+    }
+
     pub(crate) fn insert(&mut self, writer: Writer, local: SessionId) {
         self.to_local.entry(writer).or_default().push(local);
         self.to_writer.insert(local, writer);
@@ -198,22 +205,28 @@ pub(crate) fn replica_path(root: &(impl Root + ?Sized)) -> PathBuf {
     root.path().join("meta").join("replica_id.bin")
 }
 
-/// This database's replica id, minting and saving it the first time.
-pub(crate) fn load_or_mint_replica(root: &(impl Root + ?Sized)) -> io::Result<ReplicaId> {
+/// This database's replica id, if it has one yet.
+pub(crate) fn load_replica(root: &(impl Root + ?Sized)) -> io::Result<Option<ReplicaId>> {
     match crate::format::read_state(root, &replica_path(root)) {
         Ok(bytes) => {
             let bytes: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "meta/replica_id.bin is corrupt")
             })?;
-            Ok(ReplicaId(u128::from_le_bytes(bytes)))
+            Ok(Some(ReplicaId(u128::from_le_bytes(bytes))))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let id = ReplicaId::random();
-            crate::format::write_state(root, &replica_path(root), &id.0.to_le_bytes())?;
-            Ok(id)
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// This database's replica id, minting and saving it the first time.
+pub(crate) fn load_or_mint_replica(root: &(impl Root + ?Sized)) -> io::Result<ReplicaId> {
+    if let Some(id) = load_replica(root)? {
+        return Ok(id);
+    }
+    let id = ReplicaId::random();
+    crate::format::write_state(root, &replica_path(root), &id.0.to_le_bytes())?;
+    Ok(id)
 }
 
 /// Every session a claim's revisions name, legacy session 0 aside.
@@ -247,19 +260,24 @@ impl crate::write::Database {
             return Ok(id);
         }
         let id = load_or_mint_replica(&self.root)?;
+        self.claim_order.set_here(id);
         *slot = Some(id);
         Ok(id)
+    }
+
+    /// Which of this database's revisions is newer, answered as every
+    /// database with the same claims answers it (D-050-93). A
+    /// [`RevisionId`]'s own order is not that: it ends in a session number
+    /// that is this database's alone.
+    pub fn claim_order(&self) -> ClaimOrder {
+        self.claim_order.clone()
     }
 
     fn with_writers<T>(
         &self,
         f: impl FnOnce(&mut WriterMap) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
-        let mut slot = crate::lock_audit::unwrap_lock(&self.writers);
-        if slot.is_none() {
-            *slot = Some(WriterMap::load(&self.root)?);
-        }
-        f(slot.as_mut().expect("loaded"))
+        f(&mut crate::lock_audit::unwrap_lock(&self.writers))
     }
 
     /// Who really wrote revisions in local session `session`: a foreign
@@ -455,7 +473,9 @@ impl crate::write::Database {
                 for (writer, session) in &landing {
                     map.insert(*writer, *session);
                 }
-                Ok(map.save(&self.root)?)
+                map.save(&self.root)?;
+                self.claim_order.note_imported(&landing);
+                Ok(())
             })?;
             Ok(claims)
         });

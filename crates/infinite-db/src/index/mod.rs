@@ -51,6 +51,7 @@ use infinite_db_vkey::order::Order;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::derivation::event::ClaimEvent;
 use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{Batch, FeedError, FeedFilter, FeedStream, Source};
@@ -59,7 +60,7 @@ use crate::index_recipe::Select;
 use crate::kind::{Kind, Polarity};
 use crate::kind::{SystemKind, SystemKindNames};
 use crate::options::ReverseIndex;
-use crate::presence::{Presence, classify_presence};
+use crate::presence::{Presence, latest_presence};
 use crate::saved::Saved;
 use crate::sealed_cut::SealedCut;
 use crate::session::{SessionWatermarks, VersionVector};
@@ -82,6 +83,15 @@ struct IndexState {
     feed: feed::FeedIndex,
     /// Which spellings are system kinds in this database (D-050-61).
     names: SystemKindNames,
+}
+
+/// How a database reads its claims, the same for as long as it is open.
+#[derive(Clone, Default)]
+pub(crate) struct Reading {
+    /// Which spellings are system kinds (D-050-61).
+    pub names: SystemKindNames,
+    /// Which revision of an id is its latest (D-050-93).
+    pub order: ClaimOrder,
 }
 
 impl Default for IndexState {
@@ -178,11 +188,15 @@ impl RebuildSource {
 }
 
 impl IndexState {
-    /// An empty state for a database whose system kinds are spelled `names`.
-    fn empty(names: SystemKindNames) -> Self {
+    /// An empty state for a database read as `reading` says.
+    fn empty(reading: &Reading) -> Self {
+        let (names, order) = (reading.names, &reading.order);
+        let mut incidence = incidence::IncidenceIndex::default();
+        incidence.set_order(order.clone());
         Self {
-            chart: chart::ChartIndex::from_claims_named(&[], names),
-            judgment: judgment::JudgmentIndex::from_claims_named(&[], names),
+            incidence,
+            chart: chart::ChartIndex::from_claims_in(&[], names, order.clone()),
+            judgment: judgment::JudgmentIndex::from_claims_in(&[], names, order.clone()),
             names,
             ..Self::default()
         }
@@ -194,8 +208,9 @@ impl IndexState {
         feed: Vec<Vec<feed::FeedEntry>>,
         saved: Option<Arc<Saved>>,
         charts: Arc<Select<NodeId>>,
-        names: SystemKindNames,
+        reading: &Reading,
     ) -> Self {
+        let (names, order) = (reading.names, &reading.order);
         // Which lane count a chart takes depends on the order, so it is one
         // order whatever the shards are.
         placed.sort_by_key(Claim::residence_key);
@@ -204,9 +219,9 @@ impl IndexState {
         feed.set_saved(saved);
         Self {
             incidence: incidence::IncidenceIndex::default(),
-            chart: chart::ChartIndex::from_claims_named(&placed, names),
+            chart: chart::ChartIndex::from_claims_in(&placed, names, order.clone()),
             charts,
-            judgment: judgment::JudgmentIndex::from_claims_named(&placed, names),
+            judgment: judgment::JudgmentIndex::from_claims_in(&placed, names, order.clone()),
             feed,
             names,
         }
@@ -218,8 +233,9 @@ impl IndexState {
         policy: &Arc<ReverseIndex>,
         keep: impl Fn(NodeId) -> bool,
         spill: Option<Arc<runs::Spill>>,
+        order: ClaimOrder,
     ) -> Self {
-        let mut incidence = incidence::IncidenceIndex::from_runs(runs, policy, keep, spill);
+        let mut incidence = incidence::IncidenceIndex::from_runs(runs, policy, keep, spill, order);
         if let Some(saved) = saved {
             incidence.set_saved(saved, Arc::clone(policy));
         }
@@ -412,8 +428,7 @@ struct Inner {
     /// Where partitions spill incidence rows to sorted runs, if they do
     /// (D-050-58).
     spill: Option<Arc<runs::Spill>>,
-    /// Which spellings are system kinds in this database (D-050-61).
-    names: SystemKindNames,
+    reading: Reading,
 }
 
 /// One batch number and, for each partition, the last batch sent to it.
@@ -608,7 +623,7 @@ impl Indexes {
             DEFAULT_PARTITIONS,
             ReverseIndex::All,
             None,
-            SystemKindNames::default(),
+            Reading::default(),
             None,
         )
     }
@@ -623,7 +638,7 @@ impl Indexes {
         partitions: usize,
         policy: ReverseIndex,
         spill: Option<Arc<runs::Spill>>,
-        names: SystemKindNames,
+        reading: Reading,
         views: Option<ViewSource>,
     ) -> Self {
         let partitions = partitions.clamp(1, MAX_INDEX_PARTITIONS);
@@ -643,10 +658,10 @@ impl Indexes {
             dispatched: IndexProgress::new(),
             policy: ArcSwap::from_pointee(policy),
             spill,
-            names,
+            reading: reading.clone(),
         });
         for (index, inbox) in inboxes.into_iter().enumerate() {
-            let mut working = IndexState::default();
+            let mut working = IndexState::empty(&reading);
             working.incidence.set_spill(inner.spill.clone());
             inner.partitions[index].task.install(PartitionWorker {
                 inner: Arc::clone(&inner),
@@ -662,7 +677,7 @@ impl Indexes {
             policy: inner.policy.load_full(),
             charts: Arc::new(Select::All),
             bus: DerivationBus::new(DerivationBackpressurePolicy::default()),
-            working: IndexState::empty(names),
+            working: IndexState::empty(&reading),
             seq: 0,
             held: HashMap::new(),
             saved: None,
@@ -939,6 +954,7 @@ impl GlobalWorker {
         let parts = self.inner.partitions.len();
         let mut shares = vec![Share::default(); parts];
         let views = self.views.as_ref().and_then(ViewSource::load);
+        let order = &self.inner.reading.order;
         // First, so that the feed knows this batch below.
         for claim in claims {
             self.working.feed.admit_one(claim);
@@ -980,7 +996,7 @@ impl GlobalWorker {
             let newer = || {
                 rows.into_iter()
                     .flat_map(|rows| rows.iter().rev())
-                    .take_while(|meta| meta.revision() > claim.revision())
+                    .take_while(|meta| order.is_newer(meta.revision(), claim.revision()))
                     .filter(known)
             };
             let new_to = mask & !was.parts;
@@ -1032,7 +1048,8 @@ impl GlobalWorker {
         }
         let policy = Arc::clone(&self.policy);
         let charts = Arc::clone(&self.charts);
-        let names = inner.names;
+        let reading = inner.reading.clone();
+        let names = reading.names;
         let small = source.len() < INLINE_REBUILD;
         let threads = match small {
             true => 1,
@@ -1082,7 +1099,7 @@ impl GlobalWorker {
                 all.extend(held.into_iter().flatten());
                 all
             };
-            let state = move || IndexState::global_from(placed, feed, saved, charts, names);
+            let state = move || IndexState::global_from(placed, feed, saved, charts, &reading);
             if small || threads < 2 {
                 return (holds(), state());
             }
@@ -1220,7 +1237,9 @@ impl Worker for PartitionWorker {
                 let policy = Arc::clone(&self.policy);
                 let spill = inner.spill.clone();
                 let small = claims.iter().map(Vec::len).sum::<usize>() < INLINE_REBUILD;
-                let work = move || IndexState::partition_from(claims, saved, &policy, keep, spill);
+                let order = inner.reading.order.clone();
+                let work =
+                    move || IndexState::partition_from(claims, saved, &policy, keep, spill, order);
                 self.working = if small {
                     work()
                 } else {
@@ -1323,7 +1342,11 @@ impl Database {
                 })
             }));
         }
-        std::borrow::Cow::Owned(chart::ChartIndex::from_claims_named(&places, state.names))
+        std::borrow::Cow::Owned(chart::ChartIndex::from_claims_in(
+            &places,
+            state.names,
+            self.claim_order(),
+        ))
     }
 
     /// Whether a chart hit still stands among the revisions `admits` lets
@@ -1344,7 +1367,7 @@ impl Database {
         let Some(latest) = crate::shard_view::latest_admitted_meta(view, hit.claim, admits) else {
             return true;
         };
-        if latest.revision() <= hit.revision {
+        if !self.claim_order.is_newer(latest.revision(), hit.revision) {
             return true;
         }
         let names = self.system_kind_names();
@@ -1486,12 +1509,8 @@ impl Database {
         cut: &SealedCut,
     ) -> Result<Presence, crate::engine_error::EngineError> {
         self.indexes.wait_caught_up()?;
-        let history: Vec<Claim> = self
-            .claims_for(id)
-            .into_iter()
-            .filter(|claim| cut.admits(claim))
-            .collect();
-        Ok(classify_presence(&history))
+        let mut history = self.claims_for(id).into_iter().rev();
+        Ok(latest_presence(history.find(|claim| cut.admits(claim))))
     }
 
     pub fn subscribe(&self, cursor: &VersionVector) -> Result<FeedStream, FeedError> {

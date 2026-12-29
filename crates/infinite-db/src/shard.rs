@@ -171,7 +171,13 @@ impl ShardState {
             }
         }
         let locals: Vec<u64> = self.blocks.iter().map(|block| block.id().local).collect();
-        if let Some(opened) = ShardBase::open(&self.root, self.shard, &locals, &self.cache) {
+        if let Some(opened) = ShardBase::open(
+            &self.root,
+            self.shard,
+            &locals,
+            &self.cache,
+            self.view.config().order(),
+        ) {
             self.blocks = opened.blocks;
             let base = Some(Arc::new(opened.base));
             self.view

@@ -164,6 +164,10 @@ impl Walk {
 
 /// Walk `claims`. Only the latest non-tombstone revision of each id, inside
 /// `spec.edge_space`, is an edge.
+///
+/// For more than one revision of an edge from a ledger that imports from
+/// others, pass [`ClaimOrder::latest`](crate::claim_order::ClaimOrder::latest)
+/// of the claims (D-050-93).
 pub fn traverse(claims: &[Claim], spec: &TraversalSpec) -> TraversalResult {
     let edges = edges_of(claims, spec);
     let adjacency = adjacency(&edges);

@@ -1025,7 +1025,7 @@ impl Database {
     /// The places the branch wrote, charted.
     fn chart_of(&self, view: &BranchView) -> ChartIndex {
         let claims: Vec<Claim> = view.live().cloned().collect();
-        ChartIndex::from_claims_named(&claims, self.system_kind_names())
+        ChartIndex::from_claims_in(&claims, self.system_kind_names(), self.claim_order())
     }
 }
 
