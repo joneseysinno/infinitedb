@@ -253,3 +253,16 @@ list neighbours node by node read that edge n times, n ends each.
    is ruled out, so it walks from each.
 4. A place knows an ancestor further up, so depth, lowest common container and
    home take a logarithmic number of steps in the depth of the tree.
+
+## D-R20 — The ledger says which claim is newer
+
+A lens keeps one claim per id. Which one is the ledger's to say (D-050-93): when
+two have the same time, the claims alone do not tell who wrote them.
+
+1. Lenses made from a database compare by its `claim_order`, and so agree with
+   its own reads and with the same lens on every ledger that has the claims.
+2. Constructors that take only claims compare as in a ledger without imports.
+   The ones ending in `_in` take the order.
+3. A cursor still compares revisions within one session, where that is right.
+4. A saved lens has dropped the claims that lost. One saved before this rule is
+   built again when its ledger has imports.

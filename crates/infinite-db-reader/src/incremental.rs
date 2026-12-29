@@ -7,7 +7,7 @@
 //! when the feed has dropped the cursor.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use infinite_db::claim::Claim;
@@ -15,7 +15,7 @@ use infinite_db::claim_codec;
 use infinite_db::reader_sdk::FeedConsumer;
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{FeedError, InfiniteDb, NodeId, RevisionId, SessionId};
+use infinite_db::{ClaimOrder, FeedError, InfiniteDb, NodeId, RevisionId, SessionId};
 
 use crate::ReaderError;
 use crate::claim_graph::ClaimGraph;
@@ -43,6 +43,11 @@ pub fn on_feed_error(err: &FeedError) -> FeedAction {
     }
 }
 
+/// Starts a saved graph. Its claims won by the ledger's order (D-R20).
+const SAVED: &[u8; 4] = b"IDR2";
+/// The same layout, from readers that compared equal times by session.
+const SAVED_BEFORE: &[u8; 4] = b"IDR1";
+
 /// A link graph kept in step with a feed.
 #[derive(Debug, Clone)]
 pub struct IncrementalGraph {
@@ -52,6 +57,7 @@ pub struct IncrementalGraph {
     graph: ClaimGraph,
     cursor: VersionVector,
     bootstraps: u64,
+    order: ClaimOrder,
 }
 
 impl IncrementalGraph {
@@ -64,6 +70,7 @@ impl IncrementalGraph {
             graph,
             cursor: VersionVector::default(),
             bootstraps: 0,
+            order: ClaimOrder::default(),
         }
     }
 
@@ -74,7 +81,7 @@ impl IncrementalGraph {
         cut: &SealedCut,
     ) -> Result<Self, ReaderError> {
         let (base, _) = db.bootstrap(cut)?;
-        let mut view = Self::from_claims(profile, base);
+        let mut view = Self::from_claims_in(profile, base, db.inner().claim_order());
         view.cursor = cut.vector().clone();
         view.bootstraps = 1;
         Ok(view)
@@ -86,8 +93,18 @@ impl IncrementalGraph {
     }
 
     /// Build from claims the caller already has. Used by the rebuild property.
+    ///
+    /// [`Self::from_claims_in`] is for claims of a ledger that imports from
+    /// others.
     pub fn from_claims(profile: Profile, claims: Vec<Claim>) -> Self {
+        Self::from_claims_in(profile, claims, ClaimOrder::default())
+    }
+
+    /// [`Self::from_claims`] in the order of the ledger the claims are from,
+    /// `db.claim_order()`, which later chunks are merged by too (D-R20).
+    pub fn from_claims_in(profile: Profile, claims: Vec<Claim>, order: ClaimOrder) -> Self {
         let mut view = Self::empty(profile);
+        view.order = order;
         view.apply(&claims);
         view
     }
@@ -103,12 +120,7 @@ impl IncrementalGraph {
             if claim.revision() > seen {
                 self.cursor.insert(claim.session(), claim.revision());
             }
-            let replaces = self
-                .by_id
-                .get(&claim.id())
-                .is_none_or(|current| crate::source::claim_beats(claim, current));
-            if replaces {
-                join_claim(&mut self.by_id, claim);
+            if join_claim(&mut self.by_id, claim, &self.order) {
                 changed.push(claim.id());
             }
         }
@@ -148,7 +160,7 @@ impl IncrementalGraph {
         let cursor = encode_cursor(&self.cursor);
         let lattice = encode_lattice(self.by_id.values());
         let mut bytes = Vec::with_capacity(8 + cursor.len() + lattice.len());
-        bytes.extend_from_slice(b"IDR1");
+        bytes.extend_from_slice(SAVED);
         bytes.extend_from_slice(&(cursor.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&cursor);
         bytes.extend_from_slice(&(lattice.len() as u32).to_le_bytes());
@@ -167,6 +179,14 @@ impl IncrementalGraph {
         path: &Path,
         cut: &SealedCut,
     ) -> Result<Self, ReaderError> {
+        let mut start = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(4).read_to_end(&mut start))
+            .map_err(ReaderError::Io)?;
+        if start != SAVED && db.inner().claim_order().has_imports() {
+            // Saved by a reader that settled ties in another way (D-R20).
+            return Self::bootstrap(db, profile, cut);
+        }
         let (cursor, saved) = match load_saved(path) {
             Ok(loaded) => loaded,
             Err(ReaderError::BadEncoding(_)) => return Self::bootstrap(db, profile, cut),
@@ -174,7 +194,7 @@ impl IncrementalGraph {
         };
         match db.subscribe(&cursor) {
             Ok(mut stream) => {
-                let mut view = Self::from_claims(profile, saved);
+                let mut view = Self::from_claims_in(profile, saved, db.inner().claim_order());
                 view.cursor = cursor;
                 view.bootstraps = 0;
                 view.apply(&stream.next_chunk(usize::MAX));
@@ -259,16 +279,14 @@ pub(crate) fn encode_lattice<'a>(claims: impl Iterator<Item = &'a Claim>) -> Vec
 
 pub(crate) fn load_saved(path: &Path) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
     let bytes = std::fs::read(path).map_err(ReaderError::Io)?;
-    if bytes.starts_with(b"IDR1") {
-        return decode_combined(&bytes);
+    for magic in [SAVED, SAVED_BEFORE] {
+        if bytes.starts_with(magic) {
+            return decode_combined_magic(&bytes, magic);
+        }
     }
     let loaded = FeedConsumer::load_cursor(path).map_err(ReaderError::Io)?;
     let saved = read_lattice(path)?;
     Ok((rewind_cursor(loaded.cursor(), &saved), saved))
-}
-
-pub(crate) fn decode_combined(bytes: &[u8]) -> Result<(VersionVector, Vec<Claim>), ReaderError> {
-    decode_combined_magic(bytes, b"IDR1")
 }
 
 pub(crate) fn decode_combined_magic(

@@ -237,6 +237,11 @@ pub(crate) struct Recovered {
     pub next_commit_seq: u64,
     /// Blocks that failed to read, left on disk (M6).
     pub quarantined_blocks: Vec<(crate::block::BlockId, String)>,
+    /// This database's id, if it has needed one, the writers its imports
+    /// brought, and the order of its claims, which follows from both.
+    pub replica: Option<crate::replica::ReplicaId>,
+    pub writers: crate::replica::WriterMap,
+    pub order: crate::claim_order::ClaimOrder,
 }
 
 /// Threads open works on: what `io_threads` or the shared runtime allows
@@ -332,7 +337,12 @@ pub(crate) fn recover(
     let window_cut = crate::durability::read_cut(root)?;
     let threads = threads(&options);
     let ids: Vec<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();
-    let mut blocks = load_blocks(root, &ids, Some(cache), threads, options.saved_catalogue)?;
+    // Before anything that asks which revision is newer (D-050-93).
+    let replica = crate::replica::load_replica(root)?;
+    let writers = crate::replica::WriterMap::load(root)?;
+    let order = writers.order(replica);
+    let catalogues = options.saved_catalogue.then_some(&order);
+    let mut blocks = load_blocks(root, &ids, Some(cache), threads, catalogues)?;
     let mut next_blocks = Vec::with_capacity(shard_count);
     let mut quarantined_blocks = Vec::new();
     for (id, loaded) in ids.iter().zip(&mut blocks) {
@@ -527,6 +537,9 @@ pub(crate) fn recover(
         next_snapshot: snapshot_store::next_snapshot_id(root)?,
         next_commit_seq,
         quarantined_blocks,
+        replica,
+        writers,
+        order,
     })
 }
 

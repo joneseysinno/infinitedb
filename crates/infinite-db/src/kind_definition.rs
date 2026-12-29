@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::kind::{SystemKind, SystemKindNames};
 use crate::kind_catalog::DirectionalityPolicy;
@@ -174,6 +175,15 @@ pub fn live_definitions(
     claims: &[Claim],
     names: SystemKindNames,
 ) -> BTreeMap<String, Vec<KindDefinitionClaim>> {
+    live_definitions_in(claims, names, &ClaimOrder::default())
+}
+
+/// [`live_definitions`] among claims of a ledger with this `order`.
+pub(crate) fn live_definitions_in(
+    claims: &[Claim],
+    names: SystemKindNames,
+    order: &ClaimOrder,
+) -> BTreeMap<String, Vec<KindDefinitionClaim>> {
     let mut latest: BTreeMap<NodeId, &Claim> = BTreeMap::new();
     for claim in claims {
         if !names.is(claim.kind().as_str(), SystemKind::KindDefinition) {
@@ -182,7 +192,7 @@ pub fn live_definitions(
         latest
             .entry(claim.id())
             .and_modify(|current| {
-                if claim.revision() > current.revision() {
+                if order.is_newer(claim.revision(), current.revision()) {
                     *current = claim;
                 }
             })
@@ -192,7 +202,7 @@ pub fn live_definitions(
         .into_values()
         .filter(|claim| !claim.tombstone())
         .collect();
-    live.sort_by_key(|claim| std::cmp::Reverse(claim.revision()));
+    live.sort_by(|a, b| order.compare(b.revision(), a.revision()));
     let mut out: BTreeMap<String, Vec<KindDefinitionClaim>> = BTreeMap::new();
     for claim in live {
         if let Ok(definition) = KindDefinitionClaim::decode(claim.payload()) {

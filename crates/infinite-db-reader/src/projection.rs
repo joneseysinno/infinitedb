@@ -11,14 +11,14 @@ use std::path::Path;
 use infinite_db::claim::Claim;
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{InfiniteDb, NodeId};
+use infinite_db::{ClaimOrder, InfiniteDb, NodeId};
 
 use crate::ReaderError;
 use crate::incremental::{
     FeedAction, atomic_write, decode_combined_magic, encode_cursor, encode_lattice, load_saved,
     on_feed_error,
 };
-use crate::source::{claim_beats, join_claim};
+use crate::source::join_claim;
 
 /// A key index over latest live claims.
 pub struct Projection<K, F> {
@@ -27,6 +27,7 @@ pub struct Projection<K, F> {
     keys_of: BTreeMap<NodeId, Vec<K>>,
     index: BTreeMap<K, BTreeSet<NodeId>>,
     cursor: VersionVector,
+    order: ClaimOrder,
 }
 
 impl<K, F> Projection<K, F>
@@ -41,20 +42,31 @@ where
             keys_of: BTreeMap::new(),
             index: BTreeMap::new(),
             cursor: VersionVector::default(),
+            order: ClaimOrder::default(),
         }
     }
 
     /// Cold build at `cut`.
     pub fn bootstrap(db: &InfiniteDb, cut: &SealedCut, extract: F) -> Result<Self, ReaderError> {
         let (base, _) = db.bootstrap(cut)?;
-        let mut projection = Self::from_claims(extract, base);
+        let mut projection = Self::from_claims_in(extract, base, db.inner().claim_order());
         projection.cursor = cut.vector().clone();
         Ok(projection)
     }
 
     /// Build from claims the caller already has.
+    ///
+    /// [`Self::from_claims_in`] is for claims of a ledger that imports from
+    /// others.
     pub fn from_claims(extract: F, claims: Vec<Claim>) -> Self {
+        Self::from_claims_in(extract, claims, ClaimOrder::default())
+    }
+
+    /// [`Self::from_claims`] in the order of the ledger the claims are from,
+    /// `db.claim_order()`, which later chunks are merged by too (D-R20).
+    pub fn from_claims_in(extract: F, claims: Vec<Claim>, order: ClaimOrder) -> Self {
         let mut projection = Self::empty(extract);
+        projection.order = order;
         projection.apply_chunk(&claims);
         projection
     }
@@ -70,14 +82,9 @@ where
             if claim.revision() > seen {
                 self.cursor.insert(claim.session(), claim.revision());
             }
-            let replaces = self
-                .by_id
-                .get(&claim.id())
-                .is_none_or(|current| claim_beats(claim, current));
-            if !replaces {
+            if !join_claim(&mut self.by_id, claim, &self.order) {
                 continue;
             }
-            join_claim(&mut self.by_id, claim);
             self.reindex(claim.id());
             changed.push(claim.id());
         }
@@ -116,7 +123,7 @@ where
         let cursor = encode_cursor(&self.cursor);
         let lattice = encode_lattice(self.by_id.values());
         let mut bytes = Vec::with_capacity(8 + cursor.len() + lattice.len());
-        bytes.extend_from_slice(b"IDP1");
+        bytes.extend_from_slice(b"IDP2");
         bytes.extend_from_slice(&(cursor.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&cursor);
         bytes.extend_from_slice(&(lattice.len() as u32).to_le_bytes());
@@ -138,8 +145,14 @@ where
             }
             Err(err) => return Err(ReaderError::Io(err)),
         };
-        let (cursor, saved) = if bytes.starts_with(b"IDP1") {
-            decode_combined_magic(&bytes, b"IDP1")?
+        if !bytes.starts_with(b"IDP2") && db.inner().claim_order().has_imports() {
+            // Saved by a reader that settled ties in another way (D-R20).
+            return Self::bootstrap(db, cut, extract);
+        }
+        let marked = [b"IDP2", b"IDP1"].into_iter();
+        let mut marked = marked.filter(|magic| bytes.starts_with(*magic));
+        let (cursor, saved) = if let Some(magic) = marked.next() {
+            decode_combined_magic(&bytes, magic)?
         } else {
             match load_saved(path) {
                 Ok(loaded) => loaded,
@@ -149,7 +162,7 @@ where
         };
         match db.subscribe(&cursor) {
             Ok(mut stream) => {
-                let mut projection = Self::from_claims(extract, saved);
+                let mut projection = Self::from_claims_in(extract, saved, db.inner().claim_order());
                 projection.cursor = cursor;
                 projection.apply_chunk(&stream.next_chunk(usize::MAX));
                 Ok(projection)

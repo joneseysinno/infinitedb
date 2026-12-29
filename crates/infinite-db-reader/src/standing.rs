@@ -15,11 +15,11 @@ use std::sync::Arc;
 use infinite_db::claim::{Claim, Endpoint};
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{InfiniteDb, NodeId, RevisionId};
+use infinite_db::{ClaimOrder, InfiniteDb, NodeId, RevisionId};
 
 use crate::ReaderError;
 use crate::select::Selector;
-use crate::source::{claim_beats, join_claim};
+use crate::source::join_claim;
 
 /// A walk over one kind of relationship: from the ends with role `from` to
 /// the ends with role `to`.
@@ -251,10 +251,15 @@ pub struct StandingRules {
     by_id: BTreeMap<NodeId, Claim>,
     matching: Vec<BTreeSet<NodeId>>,
     cursor: VersionVector,
+    order: ClaimOrder,
 }
 
 impl StandingRules {
     /// The rules over no claims.
+    ///
+    /// Claims given to [`Self::apply_chunk`] are then compared as those of a
+    /// ledger that imports nothing; [`Self::bootstrap`] and
+    /// [`Self::advance`] take the ledger's own order (D-R20).
     pub fn new(rules: Vec<Rule>) -> Self {
         let mut quantifiers = Vec::new();
         let rules: Vec<(Selector, Plan)> = rules
@@ -268,6 +273,7 @@ impl StandingRules {
             quantifiers,
             by_id: BTreeMap::new(),
             cursor: VersionVector::default(),
+            order: ClaimOrder::default(),
         }
     }
 
@@ -278,6 +284,7 @@ impl StandingRules {
         rules: Vec<Rule>,
     ) -> Result<Self, ReaderError> {
         let mut standing = Self::new(rules);
+        standing.order = db.inner().claim_order();
         let (base, _) = db.bootstrap(cut)?;
         standing.apply_chunk(&base);
         standing.cursor = cut.vector().clone();
@@ -306,6 +313,7 @@ impl StandingRules {
         if !covered {
             return Err(ReaderError::CutMismatch);
         }
+        self.order = db.inner().claim_order();
         let mut chunk = db.subscribe(&self.cursor)?.next_chunk(usize::MAX);
         // The feed runs on past the cut; the next advance reads that again.
         chunk.retain(|claim| cut.admits(claim));
@@ -321,12 +329,7 @@ impl StandingRules {
         // Nodes where some condition may answer otherwise than before.
         let mut moved = BTreeSet::new();
         for claim in chunk {
-            let replaces = self
-                .by_id
-                .get(&claim.id())
-                .is_none_or(|current| claim_beats(claim, current));
-            if replaces {
-                join_claim(&mut self.by_id, claim);
+            if join_claim(&mut self.by_id, claim, &self.order) {
                 moved.insert(claim.id());
             }
         }

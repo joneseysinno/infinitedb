@@ -1,8 +1,10 @@
 //! Where a read's claims come from.
 //!
 //! Visible claims are the non-tombstoned winners of a join over claim id.
-//! The join keeps the greatest `(revision, tombstone, session, encoding)`, so
-//! chunk order cannot resurrect a tombstone (INV-R-REBUILD).
+//! The join keeps the newest revision by the ledger's [`ClaimOrder`], then the
+//! greatest `(tombstone, session, encoding)`, so chunk order cannot resurrect
+//! a tombstone (INV-R-REBUILD), and every ledger with the same claims keeps
+//! the same one (D-R20).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -13,7 +15,7 @@ use infinite_db::kind::Kind;
 use infinite_db::reader_sdk::FeedConsumer;
 use infinite_db::sealed_cut::SealedCut;
 use infinite_db::session::VersionVector;
-use infinite_db::{BranchView, FeedError, InfiniteDb, NodeId, ReadView, SpaceId};
+use infinite_db::{BranchView, ClaimOrder, FeedError, InfiniteDb, NodeId, ReadView, SpaceId};
 
 use crate::ReaderError;
 use crate::mono::Basis;
@@ -61,14 +63,22 @@ impl std::ops::Deref for Admitted {
 }
 
 /// Keep claims `cut` admits, then the latest live revision of each id.
+///
+/// [`admit_in`] is for claims of a ledger that imports from others.
 pub fn admit(claims: &[Claim], cut: &SealedCut) -> Admitted {
+    admit_in(claims, cut, &ClaimOrder::default())
+}
+
+/// [`admit`] in the order of the ledger the claims are from, which is
+/// `db.claim_order()`.
+pub fn admit_in(claims: &[Claim], cut: &SealedCut, order: &ClaimOrder) -> Admitted {
     let kept: Vec<Claim> = claims
         .iter()
         .filter(|claim| cut.admits(claim))
         .cloned()
         .collect();
     Admitted {
-        claims: latest(&kept),
+        claims: latest_in(&kept, order),
         cut: cut.into(),
     }
 }
@@ -77,34 +87,50 @@ pub fn admit(claims: &[Claim], cut: &SealedCut) -> Admitted {
 ///
 /// Tombstones stay in the join until this filter, so an older live revision
 /// cannot return after its tombstone has been seen.
+///
+/// Claims alone do not say which of two with equal times is newer on every
+/// ledger. For more than one revision of an id from a ledger that imports
+/// from others, use [`latest_in`].
 pub fn latest(claims: &[Claim]) -> Vec<Claim> {
-    visible(&join_all(claims))
+    latest_in(claims, &ClaimOrder::default())
+}
+
+/// [`latest`] in the order of the ledger the claims are from, which is
+/// `db.claim_order()` (D-R20).
+pub fn latest_in(claims: &[Claim], order: &ClaimOrder) -> Vec<Claim> {
+    visible(&join_all(claims, order))
 }
 
 /// Join every claim. The greatest rank wins. Tombstones are values.
-pub(crate) fn join_all(claims: &[Claim]) -> BTreeMap<NodeId, Claim> {
+pub(crate) fn join_all(claims: &[Claim], order: &ClaimOrder) -> BTreeMap<NodeId, Claim> {
     let mut by_id = BTreeMap::new();
     for claim in claims {
-        join_claim(&mut by_id, claim);
+        join_claim(&mut by_id, claim, order);
     }
     by_id
 }
 
-pub(crate) fn join_claim(by_id: &mut BTreeMap<NodeId, Claim>, claim: &Claim) {
-    match by_id.get(&claim.id()) {
-        Some(current) if !claim_beats(claim, current) => {}
-        _ => {
-            by_id.insert(claim.id(), claim.clone());
-        }
+/// Returns whether `claim` is now the one kept.
+pub(crate) fn join_claim(
+    by_id: &mut BTreeMap<NodeId, Claim>,
+    claim: &Claim,
+    order: &ClaimOrder,
+) -> bool {
+    let current = by_id.get(&claim.id());
+    let replaces = current.is_none_or(|current| claim_beats(claim, current, order));
+    if replaces {
+        by_id.insert(claim.id(), claim.clone());
     }
+    replaces
 }
 
-/// Strict total order: revision, then tombstone, then session, then encoding.
+/// Strict total order: the ledger's order of revisions, then tombstone, then session, then encoding.
 ///
 /// The encoding is computed only when the first three fields tie.
-pub(crate) fn claim_beats(incoming: &Claim, current: &Claim) -> bool {
-    let key = |claim: &Claim| (claim.revision(), claim.tombstone(), claim.session().0);
-    match key(incoming).cmp(&key(current)) {
+fn claim_beats(incoming: &Claim, current: &Claim, order: &ClaimOrder) -> bool {
+    let key = |claim: &Claim| (claim.tombstone(), claim.session().0);
+    let newer = order.compare(incoming.revision(), current.revision());
+    match newer.then_with(|| key(incoming).cmp(&key(current))) {
         Ordering::Greater => true,
         Ordering::Less => false,
         Ordering::Equal => claim_codec::encode_claim(incoming) > claim_codec::encode_claim(current),
@@ -159,7 +185,7 @@ impl CutSource {
             load_scopes(db, ReadView::Sealed(&self.cut), scopes)
         } else {
             let (base, _) = db.bootstrap(&self.cut)?;
-            latest(&base)
+            latest_in(&base, &db.inner().claim_order())
         };
         Ok(Admitted {
             claims,
@@ -306,7 +332,7 @@ impl FrameSource {
         let resolved = db.inner().query_frame(self.frame, self.scope, &self.cut)?;
         let claims: Vec<Claim> = resolved.into_iter().map(|row| row.claim).collect();
         Ok(Admitted {
-            claims: latest(&claims),
+            claims: latest_in(&claims, &db.inner().claim_order()),
             cut: (&self.cut).into(),
         })
     }
@@ -315,7 +341,7 @@ impl FrameSource {
     pub fn load_kind(&self, db: &InfiniteDb, kind: &Kind) -> Result<Admitted, ReaderError> {
         let claims = db.iterate_kind(self.frame, self.scope, kind, &self.cut)?;
         Ok(Admitted {
-            claims: latest(&claims),
+            claims: latest_in(&claims, &db.inner().claim_order()),
             cut: (&self.cut).into(),
         })
     }
@@ -333,6 +359,7 @@ pub struct FeedSource {
     pub claims: Vec<Claim>,
     /// Cursor past the last merged revision of each session.
     pub cursor: VersionVector,
+    order: ClaimOrder,
 }
 
 impl FeedSource {
@@ -344,6 +371,7 @@ impl FeedSource {
             by_id: BTreeMap::new(),
             claims: Vec::new(),
             cursor: cut.vector().clone(),
+            order: db.inner().claim_order(),
         };
         source.apply_chunk(&base);
         Ok(source)
@@ -386,14 +414,9 @@ impl FeedSource {
             if claim.revision() > seen {
                 self.cursor.insert(claim.session(), claim.revision());
             }
-            let replaces = self
-                .by_id
-                .get(&claim.id())
-                .is_none_or(|current| claim_beats(claim, current));
-            if !replaces {
+            if !join_claim(&mut self.by_id, claim, &self.order) {
                 continue;
             }
-            join_claim(&mut self.by_id, claim);
             changed.push(claim.id());
         }
         changed.sort();
@@ -475,6 +498,7 @@ mod tests {
             by_id: BTreeMap::new(),
             claims: Vec::new(),
             cursor: VersionVector::default(),
+            order: ClaimOrder::default(),
         }
     }
 
@@ -639,6 +663,7 @@ mod tests {
             by_id: BTreeMap::new(),
             claims: Vec::new(),
             cursor: infinite_db::session::VersionVector::default(),
+            order: ClaimOrder::default(),
         };
         let first = item(1, 1);
         let second = item(2, 2);
@@ -647,9 +672,9 @@ mod tests {
         let changed = source.apply_chunk(std::slice::from_ref(&revised));
         assert_eq!(changed, vec![NodeId::from_raw(1)]);
         let mut join = BTreeMap::new();
-        join_claim(&mut join, &first);
-        join_claim(&mut join, &second);
-        join_claim(&mut join, &revised);
+        for claim in [&first, &second, &revised] {
+            join_claim(&mut join, claim, &ClaimOrder::default());
+        }
         assert_eq!(source.claims, visible(&join));
         assert_eq!(
             source
@@ -675,7 +700,7 @@ mod tests {
                 .iter()
                 .all(|claim| claim.id() != NodeId::from_raw(2))
         );
-        join_claim(&mut join, &tombstone);
+        join_claim(&mut join, &tombstone, &ClaimOrder::default());
         assert_eq!(source.claims, visible(&join));
     }
 

@@ -18,6 +18,7 @@ use infinite_db_vkey::trie::Trie;
 use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId};
 use crate::kind::{SystemKind, SystemKindNames};
@@ -120,6 +121,8 @@ pub struct ChartIndex {
     floor: VersionVector,
     /// Which spelling of `place` this database's chart reads (D-050-61).
     names: SystemKindNames,
+    /// Which revision of a place is its latest (D-050-93).
+    order: ClaimOrder,
 }
 
 /// The container a `place` claim files its subject under (its tail), or
@@ -148,8 +151,18 @@ impl ChartIndex {
     /// A chart of `claims` in a database whose system kinds are spelled
     /// `names` (D-050-61).
     pub fn from_claims_named(claims: &[Claim], names: SystemKindNames) -> Self {
+        Self::from_claims_in(claims, names, ClaimOrder::default())
+    }
+
+    /// [`Self::from_claims_named`] for claims of a ledger with this `order`.
+    pub(crate) fn from_claims_in(
+        claims: &[Claim],
+        names: SystemKindNames,
+        order: ClaimOrder,
+    ) -> Self {
         let mut index = Self {
             names,
+            order,
             ..Self::default()
         };
         let mut ordered: Vec<&Claim> = claims.iter().collect();
@@ -187,7 +200,7 @@ impl ChartIndex {
             .history
             .get(&claim.id())
             .and_then(|revisions| revisions.last())
-            .is_none_or(|(revision, _, _)| *revision <= claim.revision());
+            .is_none_or(|(revision, _, _)| !self.order.is_newer(*revision, claim.revision()));
         let keep_live_key = bucket
             .latest
             .get(&claim.id())
@@ -205,7 +218,9 @@ impl ChartIndex {
                 .history
                 .entry(claim.id())
                 .or_default()
-                .insert_once((claim.revision(), claim.session(), None), |row| row.0);
+                .insert_once_by((claim.revision(), claim.session(), None), |a, b| {
+                    self.order.compare(a.0, b.0)
+                });
             note_frontier(bucket, claim.session(), claim.revision());
             return;
         }
@@ -256,7 +271,9 @@ impl ChartIndex {
             .history
             .entry(hit.claim)
             .or_default()
-            .insert_once((hit.revision, hit.session, Some(hit.clone())), |row| row.0);
+            .insert_once_by((hit.revision, hit.session, Some(hit.clone())), |a, b| {
+                self.order.compare(a.0, b.0)
+            });
         note_frontier(bucket, hit.session, hit.revision);
         if newest {
             bucket.latest.insert(hit.claim, hit);
@@ -354,7 +371,7 @@ impl ChartIndex {
         for hit in self.hits().into_iter().filter(|hit| keep(hit)) {
             best.entry(hit.subject)
                 .and_modify(|current| {
-                    if hit.revision > current.0 {
+                    if self.order.is_newer(hit.revision, current.0) {
                         *current = (hit.revision, hit.key.clone());
                     }
                 })
@@ -371,7 +388,7 @@ impl ChartIndex {
             .values()
             .flat_map(|bucket| bucket.latest.values())
             .filter(|hit| hit.subject == subject)
-            .max_by_key(|hit| hit.revision)
+            .max_by(|a, b| self.order.compare(a.revision, b.revision))
             .map(|hit| hit.key.clone())
     }
 

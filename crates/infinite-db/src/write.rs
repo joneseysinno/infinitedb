@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::catalog::{CompactionPolicy, ScopeCatalog};
 use crate::claim::Claim;
+use crate::claim_order::ClaimOrder;
 use crate::collision::{self, IntentCommitOutcome};
 use crate::commit_log::{CommitLog, CommitRecord};
 use crate::engine_error::EngineError;
@@ -112,7 +113,9 @@ pub struct Database {
     /// This database's replica id and its foreign-writer map, loaded at
     /// first use (CF2, D-050-62).
     pub(crate) replica: Mutex<Option<crate::replica::ReplicaId>>,
-    pub(crate) writers: Mutex<Option<crate::replica::WriterMap>>,
+    pub(crate) writers: Mutex<crate::replica::WriterMap>,
+    /// Which revision of an id is its latest (D-050-93).
+    pub(crate) claim_order: ClaimOrder,
     /// The threads every shard's I/O runs on (D-050-55).
     io_pool: Arc<crate::write_queue::IoPool>,
     /// `OpenOptions::memory_budget` (D-050-55); sizes ingest's claims in flight.
@@ -235,6 +238,7 @@ impl Database {
                 crate::index_recipe::read_cached_filters(&recovered.root),
                 key_spill,
                 recovered.options.saved_catalogue,
+                recovered.order.clone(),
             ));
         let threads = open::threads(&recovered.options);
         let (root, router, io) = (&recovered.root, &recovered.router, &recovered.options.io);
@@ -285,7 +289,10 @@ impl Database {
                 partitions,
                 recovered.options.reverse_index.clone(),
                 spill,
-                recovered.options.system_kind_names.unwrap_or_default(),
+                crate::index::Reading {
+                    names: recovered.options.system_kind_names.unwrap_or_default(),
+                    order: recovered.order.clone(),
+                },
                 Some(views),
             ),
             io: recovered.options.io,
@@ -317,8 +324,9 @@ impl Database {
             split_gate: RwLock::new(()),
             import_gate: Mutex::new(()),
             v3_marked: AtomicBool::new(false),
-            replica: Mutex::new(None),
-            writers: Mutex::new(None),
+            replica: Mutex::new(recovered.replica),
+            writers: Mutex::new(recovered.writers),
+            claim_order: recovered.order,
             io_pool,
             memory_budget: recovered.options.memory_budget,
             index_plan: Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -795,7 +803,7 @@ impl Database {
         let layout = self.layout();
         let index = layout.router.route(id);
         let mut out = layout.shards[index].claims_for(id);
-        out.sort_by_key(|claim| claim.revision());
+        self.claim_order.sort_by(&mut out, Claim::revision);
         out
     }
 
@@ -826,9 +834,17 @@ impl Database {
         })
     }
 
+    /// By id, each id's revisions from oldest to newest.
+    fn sort_by_id(&self, claims: &mut [Claim]) {
+        claims.sort_by(|a, b| {
+            let newer = || self.claim_order.compare(a.revision(), b.revision());
+            a.id().cmp(&b.id()).then_with(newer)
+        });
+    }
+
     pub fn export_claims(&self) -> Vec<Claim> {
         let mut claims = self.all_claims();
-        claims.sort_by_key(|claim| (claim.id(), claim.revision()));
+        self.sort_by_id(&mut claims);
         claims
     }
 
@@ -872,7 +888,11 @@ impl Database {
     pub fn kind_definitions(
         &self,
     ) -> BTreeMap<String, Vec<crate::kind_definition::KindDefinitionClaim>> {
-        crate::kind_definition::live_definitions(&self.export_claims(), self.system_kind_names())
+        crate::kind_definition::live_definitions_in(
+            &self.export_claims(),
+            self.system_kind_names(),
+            &self.claim_order,
+        )
     }
 
     pub fn io_config(&self) -> &IoThreadConfig {
@@ -1146,7 +1166,7 @@ impl Database {
             std::collections::HashMap::with_capacity(claims.len());
         for claim in &claims {
             let entry = newest.entry(claim.id()).or_insert(claim.revision());
-            if claim.revision() > *entry {
+            if self.claim_order.is_newer(claim.revision(), *entry) {
                 *entry = claim.revision();
             }
         }
@@ -1159,8 +1179,10 @@ impl Database {
                 .map(std::borrow::Cow::into_owned)
                 .unwrap_or_default();
             // History is in revision order: the last row is the newest.
-            if history.last().map(|meta| meta.revision()) > newest.get(&id).copied() {
-                superseded.push(id);
+            if let (Some(last), Some(ours)) = (history.last(), newest.get(&id)) {
+                if self.claim_order.is_newer(last.revision(), *ours) {
+                    superseded.push(id);
+                }
             }
             history
         });
@@ -1659,7 +1681,7 @@ impl Database {
             for claim in recipes {
                 let newer = registry
                     .get(&claim.id())
-                    .is_none_or(|old| old.revision() <= claim.revision());
+                    .is_none_or(|old| !self.claim_order.is_newer(old.revision(), claim.revision()));
                 if newer {
                     registry.insert(claim.id(), claim.clone());
                 }
@@ -1786,6 +1808,7 @@ impl Database {
         LiveView {
             router: Arc::clone(&layout.router),
             shards: layout.shards.iter().map(|shard| shard.view()).collect(),
+            order: self.claim_order(),
         }
     }
 
@@ -1967,7 +1990,7 @@ impl Database {
                 }
             }
         }
-        out.sort_by_key(|claim| (claim.id(), claim.revision()));
+        self.sort_by_id(&mut out);
         out
     }
 
@@ -2121,7 +2144,6 @@ impl Database {
                 branch.revisions(id)
             }
         };
-        claims.sort_by_key(Claim::revision);
         claims.extend_from_slice(own);
         claims
     }
@@ -2224,7 +2246,7 @@ impl Database {
             // One decode per page touched, not one per id (D-050-51).
             out.extend(claims_at(&loaded, &keys));
         }
-        out.sort_by_key(|claim| (claim.id(), claim.revision()));
+        self.sort_by_id(&mut out);
         out
     }
 
@@ -2271,7 +2293,10 @@ impl Database {
                 latest
                     .entry(claim.id())
                     .and_modify(|current| {
-                        if claim.revision() > current.revision() {
+                        if self
+                            .claim_order
+                            .is_newer(claim.revision(), current.revision())
+                        {
                             *current = claim.clone();
                         }
                     })
@@ -2540,10 +2565,9 @@ impl FeedResolver {
             let Some(rows) = views[layout.router.route(key.id)].history(key.id) else {
                 return false;
             };
-            rows.iter()
-                .rev()
-                .skip_while(|meta| meta.revision() > key.revision)
-                .take(2)
+            [rows.find(key.revision), rows.before(key.revision)]
+                .into_iter()
+                .flatten()
                 .any(|meta| filter.passes(meta.scope, &meta.kind))
         });
         keys
@@ -2578,6 +2602,7 @@ impl FeedResolver {
 pub struct LiveView {
     router: Arc<Router>,
     shards: Vec<std::sync::Arc<crate::shard_view::ShardView>>,
+    order: ClaimOrder,
 }
 
 impl LiveView {
@@ -2600,10 +2625,10 @@ impl LiveView {
         crate::presence::latest_presence(latest_claim(self.shard(id), id))
     }
 
-    /// Every stored revision of `id`, revision order.
+    /// Every stored revision of `id`, oldest first.
     pub fn fetch(&self, id: NodeId) -> Vec<Claim> {
         let mut claims = crate::shard_view::claims_for(self.shard(id), id);
-        claims.sort_by_key(Claim::revision);
+        self.order.sort_by(&mut claims, Claim::revision);
         claims
     }
 

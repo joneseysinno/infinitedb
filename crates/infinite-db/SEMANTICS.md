@@ -603,7 +603,8 @@ treated the same way as a torn tail: replay keeps every commit before it
 ### D-050-33 — "Latest" is stamp order; a commit says when it lost
 
 A claim's latest revision is the one with the newest stamp, not the one
-whose commit finished last. Collisions are computed after the intent
+whose commit finished last. D-050-93 says which is newest when two stamps
+have the same time. Collisions are computed after the intent
 publishes, against the published view, and leave out the intent's own
 rows, so of two commits racing on one id at least one reports the other.
 `IntentCommitOutcome::superseded` lists the ids where a newer revision was
@@ -2094,3 +2095,43 @@ one to new keys, and takes encryption away.
 
 The copy is the same replica as the original, so only one of the two may be
 written from then on. Deleting the original does not wipe the disk under it.
+
+### D-050-93 — An address is not an order
+
+A revision's stamp says when a claim was made and, in its session number,
+where this ledger keeps it. An import gives claims sessions of this ledger's
+own (D-050-62, D-050-65), so the number is private. Where two times were equal
+it still decided which claim was the latest. Two ledgers with the same claims
+then showed different values, or a record on one and none on the other, and
+exchanging everything again changed nothing. One claim from a computer whose
+clock is ahead makes such ties common, because every ledger that holds it
+stamps right above it (D-050-75).
+
+1. **The rule.** What a ledger says about a record follows from the claims it
+   holds, and from nothing that is its own: not a local session number, nor the
+   order the claims came in.
+2. **The order.** `ClaimOrder` goes by time and counter. Where those are equal,
+   the true writer decides: its replica id, then its own session, then the
+   sequence. Every ledger stores all three. `Database::claim_order` gives it.
+3. **Any choice is safe.** A writer stamps above everything it has seen, so
+   revisions that tie were made without knowledge of each other. The tie rule
+   does not say which is right, only that all ledgers say the same.
+4. **Where it holds.** The latest revision, burial, `superseded`, history
+   order, live lists, tags, links, charts, judgments, frames and notes, live
+   and at a cut. Judgments now go by stamp as well; they took the last one to
+   arrive.
+5. **What keeps the plain order.** A `RevisionId` still compares as before. It
+   is the address: the key in blocks, logs and catalogues, and the cursor
+   within one session, where a session's own stamps only rise. Cuts, commits
+   and feeds are a ledger's own as well.
+6. **On disk nothing changes.** Catalogues hold rows by address and no answer
+   that depends on the order. An existing ledger gives the agreed answers from
+   the next open.
+7. **Without a ledger.** A function that is given claims alone, such as
+   `traverse`, cannot know who wrote its ledger's sessions. Give it
+   `ClaimOrder::latest` of the claims if the ledger imports.
+8. **Branches are one ledger's.** A merge that prefers the higher revision
+   compares by address. The result is a new claim, and that one travels.
+
+An open now reads `meta/writers.bin`, so one that is damaged stops the open; it
+stopped the next import before.
