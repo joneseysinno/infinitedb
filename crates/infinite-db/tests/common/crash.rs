@@ -44,6 +44,7 @@ pub fn die(db: infinite_db::Database) {
     while db.testing_is_sealing() {
         std::thread::yield_now();
     }
+    db.testing_release_folder();
     std::mem::forget(db);
 }
 

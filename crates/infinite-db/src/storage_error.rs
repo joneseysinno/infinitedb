@@ -41,6 +41,9 @@ pub enum StorageError {
     /// Encryption was asked for and the database has none. An existing
     /// database is copied into a new encrypted one, not changed in place.
     NotEncrypted,
+    /// Another process, or another handle in this one, has the database at
+    /// this path open (D-050-94). Nothing was changed.
+    InUse(std::path::PathBuf),
     Corrupt(String),
     Io(io::Error),
 }
@@ -75,6 +78,11 @@ impl std::fmt::Display for StorageError {
             StorageError::NotEncrypted => f.write_str(
                 "the database is not encrypted, and an existing one is not encrypted in place; \
                  make an encrypted copy with copy_database",
+            ),
+            StorageError::InUse(path) => write!(
+                f,
+                "the database at {} is already open, here or in another process; close it first",
+                path.display()
             ),
             StorageError::Corrupt(message) => f.write_str(message),
             StorageError::Io(err) => write!(f, "{err}"),

@@ -438,6 +438,11 @@ pub fn load_with_floor(
     Ok(records_to_public(&stored))
 }
 
+/// Read the log of `root` through, up to byte `len`.
+pub(crate) fn check(root: &(impl Root + ?Sized), len: u64) -> io::Result<()> {
+    read_records(root, Some(len)).map(drop)
+}
+
 /// Write the records of `old` as the log of `new`. Returns whether they read
 /// back the same.
 pub(crate) fn copy(old: &impl Root, new: &impl Root) -> io::Result<bool> {

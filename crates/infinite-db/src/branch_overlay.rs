@@ -320,6 +320,12 @@ impl BranchStore {
         Ok(())
     }
 
+    /// Run `f` while no branch is written, forked or dropped.
+    pub(crate) fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _state = unwrap_lock(&self.inner);
+        f()
+    }
+
     pub fn get(&self, id: BranchId) -> Option<Branch> {
         unwrap_lock(&self.inner).registry.get(id).cloned()
     }
@@ -592,20 +598,7 @@ fn read_overlay(root: &(impl Root + ?Sized), id: BranchId) -> io::Result<Stored>
                 break;
             }
         };
-        match payload.split_first() {
-            Some((&FRAME_CLAIMS, claims)) => read_claims(claims, &mut stored.overlay)?,
-            Some((&FRAME_MERGED, mut pairs)) => {
-                while !pairs.is_empty() {
-                    let mut at = 0;
-                    let from = read_u128(pairs, &mut at)?;
-                    let to = read_u128(pairs, &mut at)?;
-                    let revision = |raw| RevisionId::from_stamp(HlcStamp::unpack(raw));
-                    stored.overlay.merged.insert(revision(from), revision(to));
-                    pairs = &pairs[at..];
-                }
-            }
-            _ => return Err(corrupt("an unknown frame in a branch log")),
-        }
+        apply_frame(&payload, &mut stored.overlay)?;
         at += len;
     }
     stored.end = at as u64;
@@ -647,6 +640,117 @@ pub(crate) fn copy_log(
     }
     crate::fsio::write_atomic(&path, &out)?;
     Ok(stored.torn.map(|torn| torn.what))
+}
+
+/// What [`Database::repair_branch_logs`] did to one log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BranchRepair {
+    pub branch: BranchId,
+    /// Commits and merges that were readable and are kept.
+    pub kept: usize,
+    /// Byte ranges of the damaged log that held no readable commit.
+    pub lost: Vec<std::ops::Range<u64>>,
+    /// The log as it was found.
+    pub damaged_copy: PathBuf,
+}
+
+/// Write again, from what can be read of them, the branch logs of the closed
+/// database at `root` that would refuse its open.
+pub(crate) fn repair(root: &(impl Root + ?Sized)) -> io::Result<Vec<BranchRepair>> {
+    let mut repairs = Vec::new();
+    if !registry_path(root).exists() {
+        return Ok(repairs);
+    }
+    for branch in read_registry(root)?.iter() {
+        match read_overlay(root, branch.id) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
+            Err(err) => return Err(err),
+        }
+        let path = overlay_path(root, branch.id);
+        let bytes = std::fs::read(&path)?;
+        let (payloads, lost) = match sealed::cipher(root, &path, FileKind::BranchLog, &bytes) {
+            Ok(cipher) => salvage(&bytes, cipher.as_ref()),
+            // Its key is made from the header, so nothing can be read.
+            Err(_) => (Vec::new(), std::iter::once(0..bytes.len() as u64).collect()),
+        };
+        let damaged_copy = crate::shard_log::keep_copy(&path)?;
+        let (mut out, cipher) = match sealed::start(root, &path, FileKind::BranchLog)? {
+            Some((header, cipher)) => (header.to_vec(), Some(cipher)),
+            None => (OVERLAY_MAGIC.to_vec(), None),
+        };
+        for payload in &payloads {
+            let at = out.len() as u64;
+            put_frame(payload, cipher.as_ref(), at, &mut out)?;
+        }
+        crate::fsio::write_atomic(&path, &out)?;
+        repairs.push(BranchRepair {
+            branch: branch.id,
+            kept: payloads.len(),
+            lost,
+            damaged_copy,
+        });
+    }
+    Ok(repairs)
+}
+
+/// The whole frames of the log `bytes`, and the ranges between them.
+fn salvage(bytes: &[u8], cipher: Option<&FileCipher>) -> (Vec<Vec<u8>>, Vec<std::ops::Range<u64>>) {
+    let start = match cipher {
+        Some(_) => sealed::HEADER,
+        None if bytes.starts_with(OVERLAY_MAGIC) => OVERLAY_MAGIC.len(),
+        None => 0,
+    };
+    let (mut payloads, mut lost) = (Vec::new(), Vec::new());
+    let (mut at, mut from) = (start, start);
+    while at < bytes.len() {
+        let whole = is_commit(bytes, at, cipher)
+            .then(|| take_frame(bytes, at, cipher).ok())
+            .flatten()
+            .filter(|(payload, _)| apply_frame(payload, &mut Overlay::default()).is_ok());
+        let Some((payload, len)) = whole else {
+            at += 1;
+            continue;
+        };
+        if from < at {
+            lost.push(from as u64..at as u64);
+        }
+        payloads.push(payload.into_owned());
+        at += len;
+        from = at;
+    }
+    if from < bytes.len() {
+        lost.push(from as u64..bytes.len() as u64);
+    }
+    (payloads, lost)
+}
+
+/// Add what one frame of a log says to `overlay`.
+fn apply_frame(payload: &[u8], overlay: &mut Overlay) -> io::Result<()> {
+    match payload.split_first() {
+        Some((&FRAME_CLAIMS, claims)) => read_claims(claims, overlay),
+        Some((&FRAME_MERGED, mut pairs)) => {
+            while !pairs.is_empty() {
+                let mut at = 0;
+                let from = read_u128(pairs, &mut at)?;
+                let to = read_u128(pairs, &mut at)?;
+                let revision = |raw| RevisionId::from_stamp(HlcStamp::unpack(raw));
+                overlay.merged.insert(revision(from), revision(to));
+                pairs = &pairs[at..];
+            }
+            Ok(())
+        }
+        _ => Err(corrupt("an unknown frame in a branch log")),
+    }
+}
+
+/// Why the log of branch `id` cannot be read to its end, if it cannot.
+pub(crate) fn check_log(root: &(impl Root + ?Sized), id: BranchId) -> Option<String> {
+    match read_overlay(root, id) {
+        Ok(stored) => stored.torn.map(|torn| torn.what),
+        Err(err) => Some(err.to_string()),
+    }
 }
 
 /// The payload of the frame at byte `at` of the log `bytes`, and the

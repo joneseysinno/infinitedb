@@ -15,6 +15,7 @@ use crate::lock_audit::{LockSite, note_lock, unwrap_lock, unwrap_read, unwrap_wr
 
 use std::time::Duration;
 
+use crate::backup::BackupReport;
 use crate::catalog::{CompactionPolicy, ScopeCatalog};
 use crate::claim::Claim;
 use crate::claim_order::ClaimOrder;
@@ -23,6 +24,7 @@ use crate::commit_log::{CommitLog, CommitRecord};
 use crate::engine_error::EngineError;
 use crate::error_record::{ERROR_SCOPE, OperationErrorRecord};
 use crate::error_record_codec::{decode_error_record, encode_error_record};
+use crate::folder_lock::FolderLock;
 use crate::hlc::SessionId;
 use crate::ids::{NodeId, RevisionId, SpaceId};
 use crate::index::Indexes;
@@ -148,6 +150,10 @@ pub struct Database {
     /// before it and seals after it.
     publish_gate: RwLock<()>,
     commit_stage_hook: Mutex<Option<CommitStageHook>>,
+    /// Last, so that the folder is free only once everything that writes to
+    /// it has stopped (D-050-94).
+    #[allow(dead_code)] // It is there to be dropped.
+    folder_lock: Arc<FolderLock>,
 }
 
 type CommitStageHook = Arc<dyn Fn(CommitStage) + Send + Sync>;
@@ -171,7 +177,20 @@ impl Database {
         Self::open_with(path, OpenOptions::default())
     }
 
+    /// Open the database at `path`, or create it. One that is open already,
+    /// in this process or another, is [`crate::StorageError::InUse`].
     pub fn open_with(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, EngineError> {
+        open::supported_format(path.as_ref())?;
+        let lock = Arc::new(FolderLock::take(path.as_ref())?);
+        Self::open_locked(path.as_ref(), options, lock)
+    }
+
+    /// [`Self::open_with`], for a caller that holds the folder's lock.
+    pub(crate) fn open_locked(
+        path: &Path,
+        options: OpenOptions,
+        folder_lock: Arc<FolderLock>,
+    ) -> Result<Self, EngineError> {
         // An unbounded cache does not keep pages read one at a time, and that
         // is how sealed blocks are read under saved catalogues (D-050-88).
         let own_cache = options
@@ -182,7 +201,7 @@ impl Database {
             Some(shared) => shared.cache(own_cache),
             None => crate::block_cache::BlockCache::new(own_cache),
         });
-        let recovered = open::recover(path.as_ref(), options, &block_cache)?;
+        let recovered = open::recover(path, options, &block_cache)?;
         let window = match recovered.options.durability_window {
             Some(window)
                 if recovered.options.replication == ReplicationGatePolicy::NotApplicable =>
@@ -340,12 +359,21 @@ impl Database {
             plan_worker: Mutex::new(None),
             publish_gate: RwLock::new(()),
             commit_stage_hook: Mutex::new(None),
+            folder_lock,
         };
         db.open_indexes(threads)?;
         if !floor.is_empty() {
             db.set_feed_floor(floor)?;
         }
         Ok(db)
+    }
+
+    /// Let go of the folder's lock, as the end of the process would. For
+    /// tests that forget a database to look like a crash.
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn testing_release_folder(&self) {
+        self.folder_lock.release();
     }
 
     #[cfg(feature = "fault-injection")]
@@ -1290,6 +1318,7 @@ impl Database {
         path: impl AsRef<Path>,
         encryption: Option<&crate::encryption::Encryption>,
     ) -> Result<usize, EngineError> {
+        let _lock = FolderLock::take_existing(path.as_ref())?;
         let root = crate::encryption::unlock_root(path.as_ref(), encryption)?;
         Ok(crate::commit_log::repair(&root)?)
     }
@@ -1312,8 +1341,33 @@ impl Database {
         path: impl AsRef<Path>,
         encryption: Option<&crate::encryption::Encryption>,
     ) -> Result<Vec<crate::shard_log::ShardRepair>, EngineError> {
+        let _lock = FolderLock::take_existing(path.as_ref())?;
         let root = crate::encryption::unlock_root(path.as_ref(), encryption)?;
         Ok(crate::shard_log::repair(&root)?)
+    }
+
+    /// Make the closed database at `path` openable again when a branch's log
+    /// is damaged before its end, which refuses the open (D-050-96). Every
+    /// commit that passes its checksum is kept, the rest is gone, and each
+    /// log is copied beside itself first. Returns what was done to each
+    /// damaged log. Main is not touched. If there is a backup, restore it
+    /// instead.
+    pub fn repair_branch_logs(
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<crate::BranchRepair>, EngineError> {
+        Self::repair_branch_logs_with(path, None)
+    }
+
+    /// [`Self::repair_branch_logs`] of a database that may be encrypted. If
+    /// the first 48 bytes of a log are damaged, none of its commits can be
+    /// decrypted any more, and the branch is left with nothing written on it.
+    pub fn repair_branch_logs_with(
+        path: impl AsRef<Path>,
+        encryption: Option<&crate::encryption::Encryption>,
+    ) -> Result<Vec<crate::BranchRepair>, EngineError> {
+        let _lock = FolderLock::take_existing(path.as_ref())?;
+        let root = crate::encryption::unlock_root(path.as_ref(), encryption)?;
+        Ok(crate::branch_overlay::repair(&root)?)
     }
 
     /// Fsync shards and `commits.bin`, persist retirement markers, then
@@ -1375,6 +1429,59 @@ impl Database {
             .map(|(index, shard)| (layout.router.shard_id(index), shard.as_ref()))
             .collect();
         self.write_checkpoint(&queues)
+    }
+
+    /// Copy this database to `to`, which must not exist or be empty, while
+    /// it stays open and in use (D-050-95).
+    ///
+    /// The copy holds every commit that returned before the copy's moment,
+    /// and none after it. Commits wait only while the logs are copied: that
+    /// is about one block's worth for each shard, however large the
+    /// database, and [`BackupReport::paused`] says how long it took. Reads
+    /// never wait. An explicit seal, compaction or live split does, until
+    /// the copy is made.
+    ///
+    /// It appears at `to` once it is complete and synced; until then it is
+    /// `to` with `.partial` at the end. One left by a crash has to be deleted
+    /// first, so give each backup a name of its own.
+    ///
+    /// Everything copied is checked. What was found damaged is copied as it
+    /// is and named in [`BackupReport::damaged`]: keep the older backups then.
+    ///
+    /// The copy has the format, the keys and the replica id of this one.
+    /// [`crate::backup::restore`] puts it back. Embedded mode only.
+    pub fn backup(&self, to: impl AsRef<Path>) -> Result<BackupReport, EngineError> {
+        if !self.embedded() {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "backups of an open database need embedded mode",
+            )));
+        }
+        // One made before 0.8.0 may have no replica id yet, and the copy has to
+        // know whose copy it is.
+        self.replica_id()?;
+        crate::backup::build(&self.root, to.as_ref(), |copy| {
+            // No compaction removes a block, and no split a shard.
+            let _split = unwrap_write(&self.split_gate);
+            let router = self.routing();
+            copy.blocks(&router)?;
+            let gate = unwrap_write(&self.commit_gate);
+            let started = std::time::Instant::now();
+            let layout = self.layout();
+            let queues: Vec<(u16, &ShardQueue)> = layout
+                .shards
+                .iter()
+                .enumerate()
+                .map(|(index, shard)| (layout.router.shard_id(index), shard.as_ref()))
+                .collect();
+            // Every commit is in the shards and `commits.bin` after this,
+            // but for those a session log is kept for.
+            self.write_checkpoint(&queues)?;
+            let kept = self.store.kept_logs();
+            self.branches.hold(|| copy.rest(&router, &kept))?;
+            drop(gate);
+            Ok(started.elapsed())
+        })
     }
 
     /// The body of a checkpoint, with the commit gate held: sync `queues`,

@@ -9,8 +9,8 @@ use infinite_db::index::chart::encode_place_key;
 use infinite_db::kind::{Directionality, Polarity};
 use infinite_db::merge::MergeStrategy;
 use infinite_db::{
-    BranchId, Claim, EngineError, InfiniteDb, Kind, NodeId, ReadView, RevisionId, SpaceId, TagId,
-    TagSet,
+    BranchId, Claim, Database, EngineError, InfiniteDb, Kind, NodeId, ReadView, RevisionId,
+    SpaceId, TagId, TagSet,
 };
 use infinite_db_vkey::scalar::{BoxQuery, LaneSpan};
 use infinite_db_vkey::{Lane, VectorKey};
@@ -536,4 +536,59 @@ fn a_branch_moves_places_in_a_chart() {
     };
     let boxed = db.chart_box(wall, &everywhere, ReadView::Branch(&view));
     assert_eq!(boxed.unwrap(), [id(11), id(12), id(14)]);
+}
+
+/// One damaged branch log must not keep the whole database shut for good
+/// (D-050-96).
+#[test]
+fn a_damaged_branch_log_is_repaired_and_keeps_its_whole_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    let (branch, other) = (fork(&db, "what if"), fork(&db, "sound"));
+    commit_on(&db, other, vec![step(9, 0, &[])]);
+    let path = dir.path().join(format!("branches/{}.ovl", branch.0));
+    let mut ends = Vec::new();
+    for n in 1..=4 {
+        commit_on(&db, branch, vec![step(n, 0, &[])]);
+        ends.push(std::fs::metadata(&path).unwrap().len());
+    }
+    drop(db);
+    let repair = || {
+        let key = infinite_db::OpenOptions::default().encryption;
+        Database::repair_branch_logs_with(dir.path(), key.as_ref())
+    };
+    assert_eq!(repair().unwrap(), []);
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged[ends[0] as usize + 30] ^= 1;
+    std::fs::write(&path, &damaged).unwrap();
+    assert!(InfiniteDb::open(dir.path()).is_err());
+
+    let repairs = repair().unwrap();
+    assert_eq!(repairs.len(), 1);
+    assert_eq!((repairs[0].branch, repairs[0].kept), (branch, 3));
+    let lost = repairs[0].lost.first().unwrap();
+    assert_eq!((repairs[0].lost.len(), lost), (1, &(ends[0]..ends[1])));
+    assert_eq!(std::fs::read(&repairs[0].damaged_copy).unwrap(), damaged);
+    assert_eq!(repair().unwrap(), []);
+
+    let db = open(&dir);
+    let changed = |branch| {
+        let view = db.branch_view(branch).unwrap();
+        view.changed().collect::<Vec<_>>()
+    };
+    assert_eq!(changed(branch), [id(1), id(3), id(4)]);
+    assert_eq!(changed(other), [id(9)]);
+    commit_on(&db, branch, vec![step(5, 0, &[])]);
+    drop(db);
+
+    // The start of the log is gone. An encrypted one cannot be read then.
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged[..8].fill(0xEE);
+    std::fs::write(&path, &damaged).unwrap();
+    assert!(InfiniteDb::open(dir.path()).is_err());
+    let kept = repair().unwrap()[0].kept;
+    let encrypted = infinite_db::open::testing_encrypted();
+    assert_eq!(kept, if encrypted { 0 } else { 4 });
+    let db = open(&dir);
+    assert_eq!(db.branch_view(branch).unwrap().changed().count(), kept);
 }

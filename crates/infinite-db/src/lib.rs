@@ -17,10 +17,12 @@
 /// claim codec v3, signatures, replication batches and compressed blocks. 0.6.1
 /// adds cheap cuts, feed cursors and scope commits, F-14 through F-16. 0.7.0
 /// adds branches that read like cuts, commit notes, filtered feeds and shared
-/// runtimes, F-17 through F-23, and encryption and saved catalogues.
+/// runtimes, F-17 through F-23, and encryption and saved catalogues. 0.8.0 adds
+/// what a server needs: a lock on the folder and backups of an open database.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod adapter;
+pub mod backup;
 pub mod block;
 pub mod block_cache;
 pub mod block_codec;
@@ -46,6 +48,7 @@ pub mod error_kind_catalog;
 pub mod error_record;
 pub mod error_record_codec;
 pub mod feed;
+mod folder_lock;
 pub mod format;
 pub mod frame;
 pub mod frame_codec;
@@ -125,8 +128,9 @@ pub mod server;
 #[cfg(feature = "reader-sdk")]
 pub mod reader_sdk;
 
+pub use backup::BackupReport;
 pub use branch::{Branch, BranchId};
-pub use branch_overlay::{BranchSession, BranchView};
+pub use branch_overlay::{BranchRepair, BranchSession, BranchView};
 pub use claim::Claim;
 pub use claim_order::ClaimOrder;
 pub use collision::{CollisionEvaluation, IntentCommitOutcome};
@@ -177,7 +181,7 @@ pub use server::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_is_0_7_0() {
-        assert_eq!(crate::VERSION, "0.7.0");
+    fn crate_version_is_0_8_0() {
+        assert_eq!(crate::VERSION, "0.8.0");
     }
 }

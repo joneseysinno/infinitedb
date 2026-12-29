@@ -49,8 +49,8 @@ pub struct ServerConfig {
     /// which lets idle sockets hold every connection slot.
     pub idle_timeout: Option<Duration>,
     /// Token authentication. `None` gives every connection the `grants`
-    /// passed to [`Server::bind`], so bind such a server only to a trusted
-    /// address. `Some` requires `Hello` with a known token first.
+    /// passed to [`Server::bind`], so such a server binds only to this
+    /// computer (a loopback address). `Some` requires `Hello` with a known token first.
     pub auth: Option<Arc<TokenAuth>>,
 }
 
@@ -78,12 +78,24 @@ pub struct Server {
 }
 
 impl Server {
+    /// Listen on `addr`. Without [`ServerConfig::auth`], `grants` that would
+    /// be open to other computers are refused with `InvalidInput`
+    /// (D-050-97).
     pub async fn bind(
         addr: SocketAddr,
         db: Arc<InfiniteDb>,
         config: ServerConfig,
         grants: Vec<SpaceGrant>,
     ) -> io::Result<Self> {
+        if config.auth.is_none() && !grants.is_empty() && !addr.ip().to_canonical().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{addr} can be reached from other computers, and without tokens \
+                     everyone who reaches it would get these grants; set ServerConfig::auth"
+                ),
+            ));
+        }
         let listener = TcpListener::bind(addr).await?;
         let slots = Slots::new(config.max_connections);
         let executor = Arc::new(RequestExecutor::start(

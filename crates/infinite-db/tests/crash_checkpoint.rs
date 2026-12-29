@@ -159,6 +159,8 @@ fn checkpoint_blocked_at(stage: CommitStage) {
     assert!(started.load(Ordering::SeqCst));
 
     drop(session);
+    // The hook holds the database, so it is never closed.
+    db.testing_release_folder();
     drop(db);
 
     lose_unsynced(dir.path());

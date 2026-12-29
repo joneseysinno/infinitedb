@@ -1,6 +1,6 @@
 [package]
 name = "infinite-db-reader"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Jonesey's Innovation"]
 edition = "2024"
 rust-version = "1.85"
@@ -25,7 +25,7 @@ profiles-as-claims = []
 fixtures = []
 
 [dependencies]
-infinite-db = { path = "../infinite-db", version = "0.7.0", features = ["reader-sdk"] }
+infinite-db = { path = "../infinite-db", version = "0.8.0", features = ["reader-sdk"] }
 infinite-db-vkey = { path = "../infinite-db-vkey", version = "0.6.1", optional = true }
 
 [dev-dependencies]

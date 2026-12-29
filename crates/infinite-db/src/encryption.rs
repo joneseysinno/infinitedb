@@ -42,6 +42,7 @@ use std::sync::Arc;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+use crate::folder_lock::FolderLock;
 use crate::sealed::{DbRoot, FileCipher, Key, Root, Vault, random};
 use crate::storage_error::StorageError;
 
@@ -602,6 +603,7 @@ pub fn change_master_key(
 ) -> Result<(), StorageError> {
     let root = root.as_ref();
     require_encrypted(root)?;
+    let _lock = FolderLock::take(root)?;
     let (found, opened) = unlock_with(root, old)?;
     relock(root, found.file, &opened, new)
 }
@@ -614,6 +616,7 @@ pub fn set_recovery_key(
 ) -> Result<(), StorageError> {
     let root = root.as_ref();
     require_encrypted(root)?;
+    let _lock = FolderLock::take(root)?;
     let (mut found, opened) = unlock_with(root, provider)?;
     found.file.recovery = recovery;
     relock(root, found.file, &opened, provider)
@@ -630,6 +633,7 @@ pub fn add_data_key(
 ) -> Result<u32, StorageError> {
     let root = root.as_ref();
     require_encrypted(root)?;
+    let _lock = FolderLock::take(root)?;
     let (found, mut opened) = unlock_with(root, provider)?;
     let number = opened
         .last()
@@ -649,6 +653,7 @@ pub fn recover_master_key(
 ) -> Result<(), StorageError> {
     let root = root.as_ref();
     require_encrypted(root)?;
+    let _lock = FolderLock::take(root)?;
     let (found, opened) = unlock(root, |context, key| {
         if key.by_recovery.is_empty() {
             return Err(StorageError::KeyUnavailable(
