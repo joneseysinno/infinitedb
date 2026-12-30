@@ -13,7 +13,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use infinite_db::catalog::CompactionPolicy;
-use infinite_db::{Claim, InfiniteDb, IngestOptions, OpenOptions, ReadView, TagId, TagSet};
+use infinite_db::{
+    Claim, InfiniteDb, IngestOptions, OpenOptions, ReadView, TagId, TagSet, WriteSession,
+};
 
 use crate::util::*;
 
@@ -26,7 +28,7 @@ fn member(group: u64, at: u128) -> Claim {
 }
 
 /// The groups in `db`, or what is wrong with them.
-fn groups(db: &InfiniteDb) -> Result<Vec<u64>, String> {
+pub fn groups(db: &InfiniteDb) -> Result<Vec<u64>, String> {
     let mut found: BTreeMap<u64, u128> = BTreeMap::new();
     for raw in db.live_ids(S, None, ReadView::Live) {
         let group = (raw.raw() / 100) as u64;
@@ -47,7 +49,7 @@ fn groups(db: &InfiniteDb) -> Result<Vec<u64>, String> {
 }
 
 /// Acked groups must all be there.
-fn missing(found: &[u64], acked: u64) -> Option<u64> {
+pub fn missing(found: &[u64], acked: u64) -> Option<u64> {
     (0..acked).find(|group| found.binary_search(group).is_err())
 }
 
@@ -67,8 +69,11 @@ fn options(seed: u64) -> OpenOptions {
 }
 
 /// The child: commit groups from `next` on until killed, naming each one
-/// once its commit has returned. Splits, seals and compacts on the way.
+/// once its commit has returned. Splits, seals and compacts on the way. With
+/// `WRITER_GOES_ON` an error is no reason to stop: a commit that failed is
+/// tried again, as a server would.
 pub fn writer(dir: &str, next: u64, seed: u64) {
+    let goes_on = std::env::var_os("WRITER_GOES_ON").is_some();
     let db = InfiniteDb::open_with(dir, options(seed)).unwrap();
     let mut out = std::io::stdout();
     let mut rng = Rng(seed);
@@ -83,18 +88,39 @@ pub fn writer(dir: &str, next: u64, seed: u64) {
                     0 if shards < 30 => {
                         drop(db.inner().split_live(rng.below(shards as u64) as u16))
                     }
-                    1 => db.inner().compact(CompactionPolicy::KeepAll).unwrap(),
-                    2 => db.inner().seal().unwrap(),
-                    _ => db.inner().checkpoint().unwrap(),
+                    chore => {
+                        let done = match chore {
+                            1 => db.inner().compact(CompactionPolicy::KeepAll),
+                            2 => db.inner().seal(),
+                            _ => db.inner().checkpoint(),
+                        };
+                        if !goes_on {
+                            done.unwrap();
+                        }
+                    }
                 }
             }
         });
         for group in next..=u64::MAX {
             let own = (rng.below(2) == 0).then(|| db.open_session().unwrap());
             let session = own.as_ref().unwrap_or(&session);
-            db.assert_claims(session, (0..GROUP).map(|at| member(group, at)).collect())
-                .unwrap();
-            db.commit(session).unwrap();
+            let write = |session: &WriteSession| {
+                db.assert_claims(session, (0..GROUP).map(|at| member(group, at)).collect())?;
+                db.commit(session)
+            };
+            if let Err(err) = write(session) {
+                assert!(goes_on, "{err}");
+                eprintln!("group {group}: {err}");
+                // The claims may have been committed all the same. The same
+                // group again does no harm.
+                loop {
+                    let fresh = db.open_session().unwrap();
+                    match write(&fresh) {
+                        Ok(_) => break,
+                        Err(err) => eprintln!("group {group} again: {err}"),
+                    }
+                }
+            }
             writeln!(out, "{group}").unwrap();
             out.flush().unwrap();
         }
@@ -250,7 +276,7 @@ pub fn full(path: &str) {
     }
 }
 
-fn copy(from: &Path, to: &Path) {
+pub fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
         let target = to.join(entry.file_name());
@@ -262,7 +288,7 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-fn files(at: &Path, out: &mut Vec<PathBuf>) {
+pub fn files(at: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(at)
         .unwrap()
         .flatten()

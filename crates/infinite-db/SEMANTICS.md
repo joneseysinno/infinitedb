@@ -2206,3 +2206,53 @@ Not noticed still: a branch log cut exactly between two commits.
 2. **A server without tokens.** Everyone who reaches it has the grants given to
    `Server::bind`. So without `ServerConfig::auth`, grants are only given on a
    loopback address; `bind` refuses any other.
+
+### D-050-98 — Nothing is dropped on the word of a cache
+
+A read shows what the system's cache holds, which is not always what the disk
+holds. Two places trusted it, and a commit that had returned could be lost.
+
+1. **A crash, a restart, then a power cut.** An open found the claims of a crashed
+   run in the shard logs, where nobody had synced them, and emptied the session
+   logs that also held them. Until the system wrote the shard logs by itself, a
+   power cut lost those commits, or the database did not open. Now an open writes a
+   shard log anew and syncs it if it reaches past the last checkpoint, and syncs
+   the session logs before it spreads a commit from them over the shards.
+2. **An fsync that failed.** The kernel may drop what it could not write, still show
+   it, and let the next fsync succeed (PostgreSQL, 2018). The next checkpoint
+   believed that. Now a shard log whose fsync failed counts for nothing: the next
+   checkpoint seals the shard, which writes its tail as a block and starts a new
+   log. `commits.bin` is written anew. Session logs stay until that has worked. A
+   session log already undid a failed group (D-050-23).
+
+`stress plug` checks both. It stops the writer at a chosen fsync, rename, unlink or
+truncate, and keeps a mirror of the folder with only what was synced.
+
+### D-050-99 — What one connection can do to the others
+
+1. **An id belongs to who queued it first,** from the assert and not from the
+   commit. Two connections without a scope in common could queue claims to one new
+   id, and the second commit replaced the first one's claim. An id is free again
+   when its claims were never committed and the connection ends. Only the server's
+   own connections are compared: the program that embeds the database is trusted.
+2. **Before `Hello` a request has 4 KiB.** It had 64 MiB on each connection.
+3. **Claims queued and not committed** are limited to
+   `ServerConfig::max_uncommitted_bytes`, 256 MiB a connection.
+4. **A connection holds 64 cuts.** The oldest is let go for the next, and its token
+   is `InvalidCut`.
+5. **An answer over 64 MiB** is `Rejected`; it closed the connection. A feed answer
+   stops before that, and the next one goes on from the cursor.
+6. **A request that panics** is `Internal`; it took its thread with it, and a few of
+   them stopped the server.
+7. **An index recipe takes `AccessLevel::Admin`** in its scope, because it decides
+   for the whole database, and lookups of a kind it leaves out are refused.
+
+### D-050-100 — Claims queued together have one time
+
+Each claim had a time of its own, a little after the one before. When two writers
+gave the same ids new values at the same moment, the times could alternate, and the
+latest values were then some of one writer's and some of the other's, though each
+commit was whole. `InfiniteDb::assert_claims` and a merge now give all their claims
+one time and tell them apart by their sequence, so one writer's are all newer
+(D-050-93). Claims queued by separate calls still have separate times: a session may
+have read something in between.

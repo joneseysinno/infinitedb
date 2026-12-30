@@ -1,9 +1,11 @@
 //! Stress harness for infinite-db and its reader. See README.md.
 
+mod batch;
 mod block;
 mod breaks;
 mod ladder;
 mod model;
+mod plug;
 mod search;
 mod stall;
 mod truth;
@@ -24,6 +26,16 @@ fn main() {
             arg(3, "0").parse().unwrap(),
         ),
         "kill" => breaks::kill(arg(1, "300").parse().unwrap()),
+        "batch" => batch::run(
+            arg(1, "1000000").parse().unwrap(),
+            arg(2, "1000000").parse().unwrap(),
+        ),
+        "swap" => batch::swap(),
+        "plug" => {
+            if !plug::run(&arg(1, "plug.so"), arg(2, "100").parse().unwrap()) {
+                std::process::exit(1);
+            }
+        }
         "full" => breaks::full(&arg(1, "")),
         "recover" => breaks::recover(&arg(1, "")),
         "damage" => breaks::damage(arg(1, "6").parse().unwrap()),

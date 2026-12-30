@@ -23,6 +23,8 @@ A database is a folder. Put them all on one attached disk, away from the backups
   there nothing stops a second process.
 - **Never copy the folder of an open database with `cp` or `rsync`.** The files
   would be from different moments. Use `backup`.
+- **Never copy single files from one database into another.** A log or a block does
+  not say whose it is, and without encryption its claims would show up there.
 
 ## Backups
 
@@ -70,6 +72,23 @@ id, so two of them in use at once would hand out the same names for different
 work, and syncing them would go wrong. For a second copy that people write on,
 such as one on a laptop, create a new database and fill it with `export_batch` and
 `import_batch`.
+
+## Several people at once
+
+- **A save is whole.** Nobody sees half a commit. Two saves of the same records at
+  the same moment leave one of them as the latest, whole, if each save is one
+  `assert_claims` call.
+- **Nothing is locked.** If two people open the same record and both save, the later
+  save is what others see. The earlier one stays in the history, and
+  `IntentCommitOutcome::collisions` tells at least one of the two. Compare the
+  revision the person started from with the latest before saving, and ask them if
+  it moved.
+- **Load large imports in parts.** Other saves wait for a commit to finish. With a
+  million claims in one commit they waited 2.6 seconds, with 10,000 in each commit
+  0.08 seconds.
+- **Open the folder that belongs to the project.** infinite-db does not know who may
+  see which database. That check is the app's, and it is the only thing between two
+  companies' databases. Never build the path from what a browser sent: look it up.
 
 ## Working offline
 

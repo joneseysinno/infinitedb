@@ -14,18 +14,23 @@ use crate::branch::BranchId;
 
 use super::api::{ApiError, Request, Response};
 use super::auth::TokenAuth;
+use super::codec::{MAX_FRAME, encode_response};
 use super::executor::{RequestExecutor, SubmitError};
 use super::session::{AccessLevel, Session, SpaceGrant};
 use super::slots::{Holder, Slot, Slots, client_address};
-use super::tcp::{
-    read_request_async, read_response_async, write_request_async, write_response_async,
-};
+use super::tcp::{read_request_within, read_response_async, write_async, write_request_async};
 
 const BUSY_RETRY_MS: u64 = 100;
 /// Pause after a failed `accept` (for example EMFILE) before trying again.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 /// Default for [`ServerConfig::idle_timeout`].
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// The largest request before `Hello`, and more than a `Hello` needs. A
+/// stranger could make the server hold 64 MiB a connection otherwise
+/// (D-050-99).
+const STRANGER_BYTES: usize = 4096;
+/// Default for [`ServerConfig::max_uncommitted_bytes`].
+pub const DEFAULT_UNCOMMITTED_BYTES: usize = 256 << 20;
 
 fn default_executor_threads() -> usize {
     std::thread::available_parallelism()
@@ -48,6 +53,10 @@ pub struct ServerConfig {
     /// response cannot be written, within this time. `None` never times out,
     /// which lets idle sockets hold every connection slot.
     pub idle_timeout: Option<Duration>,
+    /// The most a connection may queue between commits, in bytes of claims.
+    /// They are in memory until then. More is refused, and what is queued
+    /// can still be committed (D-050-99).
+    pub max_uncommitted_bytes: usize,
     /// Token authentication. `None` gives every connection the `grants`
     /// passed to [`Server::bind`], so such a server binds only to this
     /// computer (a loopback address). `Some` requires `Hello` with a known token first.
@@ -63,6 +72,7 @@ impl Default for ServerConfig {
             executor_threads: default_executor_threads(),
             request_queue_capacity: max_connections,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            max_uncommitted_bytes: DEFAULT_UNCOMMITTED_BYTES,
             auth: None,
         }
     }
@@ -146,6 +156,7 @@ impl Server {
                 grants: self.grants.clone(),
                 auth: self.config.auth.clone(),
                 idle: self.config.idle_timeout,
+                max_uncommitted_bytes: self.config.max_uncommitted_bytes,
             };
             tokio::spawn(async move {
                 tokio::select! {
@@ -166,6 +177,7 @@ struct Connection {
     grants: Vec<SpaceGrant>,
     auth: Option<Arc<TokenAuth>>,
     idle: Option<Duration>,
+    max_uncommitted_bytes: usize,
 }
 
 impl Connection {
@@ -179,13 +191,14 @@ impl Connection {
             },
         };
         let opened_at = self.db.inner().capture_version_vector().fetch_ceiling();
-        let mut session = Session::open_at_revision(self.branch, 0, opened_at, grants);
+        let mut session = Session::open_at_revision(self.branch, 0, opened_at, grants)
+            .with_max_uncommitted_bytes(self.max_uncommitted_bytes);
         if self.auth.is_some() {
             session = session.shared_by_grants();
         }
         let session = Arc::new(session);
         loop {
-            let request = self.read(&mut stream).await?;
+            let request = self.read(&mut stream, MAX_FRAME).await?;
             if !slot.begin() {
                 return Ok(());
             }
@@ -217,7 +230,7 @@ impl Connection {
         slot: &Slot,
     ) -> io::Result<Option<Vec<SpaceGrant>>> {
         loop {
-            match self.read(stream).await? {
+            match self.read(stream, STRANGER_BYTES).await? {
                 Request::Ping => self.write(stream, &Response::Pong).await?,
                 Request::Hello { token } => {
                     return match auth.grants_for(&token) {
@@ -241,19 +254,25 @@ impl Connection {
         }
     }
 
-    async fn read(&self, stream: &mut TcpStream) -> io::Result<Request> {
+    async fn read(&self, stream: &mut TcpStream, most: usize) -> io::Result<Request> {
         match self.idle {
-            None => read_request_async(stream).await,
-            Some(limit) => tokio::time::timeout(limit, read_request_async(stream))
+            None => read_request_within(stream, most).await,
+            Some(limit) => tokio::time::timeout(limit, read_request_within(stream, most))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle connection"))?,
         }
     }
 
     async fn write(&self, stream: &mut TcpStream, response: &Response) -> io::Result<()> {
+        let mut payload = encode_response(response)?;
+        if payload.len() > MAX_FRAME {
+            payload = encode_response(&Response::Error(ApiError::Rejected(
+                "the answer is over 64 MiB; ask for less at a time".into(),
+            )))?;
+        }
         match self.idle {
-            None => write_response_async(stream, response).await,
-            Some(limit) => tokio::time::timeout(limit, write_response_async(stream, response))
+            None => write_async(stream, &payload).await,
+            Some(limit) => tokio::time::timeout(limit, write_async(stream, &payload))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "slow reader"))?,
         }

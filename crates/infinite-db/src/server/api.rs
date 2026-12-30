@@ -15,18 +15,25 @@ use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::scalar::{BoxQuery, LaneSpan};
 
 use crate::InfiniteDb;
+use crate::block::approx_claim_bytes;
 use crate::branch::BranchId;
 use crate::claim::Claim;
 use crate::feed::FeedFilter;
 use crate::ids::{NodeId, RevisionId, SpaceId};
-use crate::kind::{Kind, Polarity};
+use crate::kind::{Kind, Polarity, SystemKind};
 use crate::merge::MergeStrategy;
 use crate::presence::Presence;
 use crate::provenance::FrameId;
 use crate::sealed_cut::{ReadView, SealedCut};
 use crate::session::VersionVector;
 
+use super::queued::Queued;
 use super::session::Session;
+
+/// The most a feed answer holds, well inside a frame.
+const FEED_BYTES: usize = 48 << 20;
+/// Counted for each queued claim beside its bytes: its id and its place.
+const QUEUED_CLAIM: usize = 128;
 
 /// One inclusive lane of a chart box, in the same bit layout as [`LaneSpan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +83,9 @@ pub enum Request {
         token: Option<u128>,
     },
     SealCut,
+    /// Claims past `cursor`, `limit` at most (0 for no limit) and no more
+    /// than fit an answer. Raise the cursor by what came and ask again
+    /// until nothing does.
     Subscribe {
         cursor: VersionVector,
         limit: u32,
@@ -144,18 +154,10 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
         )),
         Request::Assert(claim) => assert_claim(db, session, *claim),
         Request::Tombstone { id, scope, kind } => {
-            if !session.can_write(scope) || !may_replace(db, session, id) {
-                return Response::Error(ApiError::Unauthorized);
-            }
-            let mut writer = session.writer();
-            let session = match ensure_writer(db, &mut writer) {
-                Ok(session) => session,
-                Err(response) => return response,
-            };
-            match db.tombstone(session, id, scope, kind) {
-                Ok(revision) => Response::Ack { revision },
-                Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
-            }
+            let named = kind.clone();
+            queue(db, session, id, scope, &named, 0, |writer| {
+                db.tombstone(writer, id, scope, kind)
+            })
         }
         Request::Commit => {
             let writer = session.writer().take();
@@ -165,9 +167,12 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                 ));
             };
             match db.commit(&writer) {
-                Ok(outcome) => Response::Committed {
-                    last: outcome.checkpoint.last_revision,
-                },
+                Ok(outcome) => {
+                    *session.queued() = Queued::default();
+                    Response::Committed {
+                        last: outcome.checkpoint.last_revision,
+                    }
+                }
                 Err(err) => {
                     *session.writer() = Some(writer);
                     Response::Error(ApiError::Rejected(err.to_string()))
@@ -250,7 +255,7 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                     } else {
                         limit as usize
                     };
-                    Response::Feed(stream.next_chunk(count))
+                    Response::Feed(feed_part(&mut stream, count))
                 }
                 Err(crate::feed::FeedError::BehindRetention { .. }) => {
                     Response::Error(ApiError::BehindRetention)
@@ -280,11 +285,12 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
                 Ok(view) => view,
                 Err(err) => return Response::Error(ApiError::Rejected(err.to_string())),
             };
+            let mut ids = Queued::default();
             let allowed = view.changed().all(|id| {
-                view.revisions(id)
-                    .iter()
-                    .all(|claim| session.can_write(claim.scope()))
-                    && may_replace(db, session, id)
+                view.revisions(id).iter().all(|claim| {
+                    may_write(db, session, claim.scope(), claim.kind())
+                        && take_id(db, session, &mut ids, id, claim.scope())
+                })
             });
             if !allowed {
                 return Response::Error(ApiError::Unauthorized);
@@ -299,13 +305,92 @@ pub fn handle_request(db: &InfiniteDb, session: &Session, request: Request) -> R
     }
 }
 
-/// Whether `session` may write a new revision of `id`: the claim that is
-/// there now, if any, must be in a scope it can write. Without this a claim
-/// in one's own scope could replace anyone's by using its id.
-fn may_replace(db: &InfiniteDb, session: &Session, id: NodeId) -> bool {
-    db.inner()
-        .latest_scope(id)
-        .is_none_or(|scope| session.can_write(scope))
+/// The next claims of a feed: up to `count`, and no more than fit an answer.
+fn feed_part(stream: &mut crate::feed::FeedStream, count: usize) -> Vec<Claim> {
+    let mut part = Vec::new();
+    let mut bytes = 0;
+    while part.len() < count {
+        let Some(claim) = stream.next_chunk(1).pop() else {
+            break;
+        };
+        bytes += approx_claim_bytes(&claim) as usize;
+        if bytes > FEED_BYTES && !part.is_empty() {
+            break;
+        }
+        part.push(claim);
+    }
+    part
+}
+
+/// Whether `session` may write claims of `kind` in `scope`. An index recipe
+/// is about the whole database, so it takes an admin.
+fn may_write(db: &InfiniteDb, session: &Session, scope: SpaceId, kind: &Kind) -> bool {
+    let names = db.inner().system_kind_names();
+    if names.is(kind.as_str(), SystemKind::IndexRecipe) {
+        session.is_admin(scope)
+    } else {
+        session.can_write(scope)
+    }
+}
+
+/// Take `id` for a claim in `scope`. The claim that is there now, if any,
+/// and those others have queued must be in scopes `session` can write.
+/// Without this a claim in one's own scope could replace anyone's by using
+/// its id.
+fn take_id(
+    db: &InfiniteDb,
+    session: &Session,
+    ids: &mut Queued,
+    id: NodeId,
+    scope: SpaceId,
+) -> bool {
+    let stored = || db.inner().latest_scope(id);
+    ids.take(&db.inner().queued_ids, id, scope, stored, |scope| {
+        session.can_write(scope)
+    })
+}
+
+/// Queue one claim of `size` bytes until the next commit.
+fn queue(
+    db: &InfiniteDb,
+    session: &Session,
+    id: NodeId,
+    scope: SpaceId,
+    kind: &Kind,
+    size: usize,
+    write: impl FnOnce(&crate::session::WriteSession) -> Result<RevisionId, crate::EngineError>,
+) -> Response {
+    if !may_write(db, session, scope, kind) {
+        return Response::Error(ApiError::Unauthorized);
+    }
+    let mut queued = session.queued();
+    let bytes = queued.bytes.saturating_add(size + QUEUED_CLAIM);
+    let most = session.max_uncommitted_bytes();
+    if bytes > most {
+        return Response::Error(ApiError::Rejected(format!(
+            "over {most} bytes would wait for a commit; commit what is queued first"
+        )));
+    }
+    if !take_id(db, session, &mut queued, id, scope) {
+        return Response::Error(ApiError::Unauthorized);
+    }
+    let mut writer = session.writer();
+    let written = match ensure_writer(db, &mut writer) {
+        Ok(writer) => {
+            write(writer).map_err(|err| Response::Error(ApiError::Rejected(err.to_string())))
+        }
+        Err(response) => Err(response),
+    };
+    match written {
+        Ok(revision) => {
+            queued.bytes = bytes;
+            Response::Ack { revision }
+        }
+        Err(response) => {
+            queued.undo();
+            response
+        }
+    }
 }
 
 fn readable_ids(db: &InfiniteDb, session: &Session, mut ids: Vec<NodeId>) -> Response {
@@ -325,18 +410,11 @@ fn hidden(db: &InfiniteDb, session: &Session, id: NodeId, cut: &SealedCut) -> bo
 }
 
 fn assert_claim(db: &InfiniteDb, session: &Session, claim: Claim) -> Response {
-    if !session.can_write(claim.scope()) || !may_replace(db, session, claim.id()) {
-        return Response::Error(ApiError::Unauthorized);
-    }
-    let mut writer = session.writer();
-    let write_session = match ensure_writer(db, &mut writer) {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    match db.assert_claim(write_session, claim) {
-        Ok(revision) => Response::Ack { revision },
-        Err(err) => Response::Error(ApiError::Rejected(err.to_string())),
-    }
+    let (id, scope, kind) = (claim.id(), claim.scope(), claim.kind().clone());
+    let size = approx_claim_bytes(&claim) as usize;
+    queue(db, session, id, scope, &kind, size, |writer| {
+        db.assert_claim(writer, claim)
+    })
 }
 
 fn ensure_writer<'a>(

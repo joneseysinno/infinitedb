@@ -905,13 +905,25 @@ impl WriteSession {
     }
 
     pub fn stamp(&self) -> Result<RevisionId, ClockSkewError> {
+        self.stamp_by(HlcClock::stamp)
+    }
+
+    /// A stamp at the instant of this session's last one (D-050-100).
+    pub(crate) fn stamp_again(&self) -> Result<RevisionId, ClockSkewError> {
+        self.stamp_by(HlcClock::stamp_again)
+    }
+
+    fn stamp_by(
+        &self,
+        issue: impl FnOnce(&mut HlcClock) -> Result<crate::hlc::HlcStamp, ClockSkewError>,
+    ) -> Result<RevisionId, ClockSkewError> {
         if self.inner.id.0 == GLOBAL_SESSION {
             return Ok(self.inner.watermark.allocate());
         }
         let stamp = {
             let mut clock =
                 unwrap_lock(self.inner.clock.as_ref().expect("hlc session has a clock"));
-            clock.stamp()?
+            issue(&mut clock)?
         };
         let rev = RevisionId::from_stamp(stamp);
         self.inner.watermark.register_outstanding(rev);

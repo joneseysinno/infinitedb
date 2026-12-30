@@ -77,6 +77,8 @@ const ALLOWED_LOCK_FILES: &[&str] = &[
     "server/executor.rs",
     // Who holds a connection (D-050-82). Taken around a request, not inside.
     "server/slots.rs",
+    // Who queued which id: held for one lookup, by server requests only.
+    "server/queued.rs",
     "index/mod.rs",
     // One ingest call's own byte budget and batch queue (D-050-55); no
     // other session or ingest ever takes them.

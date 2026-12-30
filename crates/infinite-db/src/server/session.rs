@@ -1,7 +1,7 @@
 //! Authenticated connection state. This is not a write session: the writer is
 //! opened on the first assert and dropped on commit.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::branch::BranchId;
@@ -10,6 +10,14 @@ use crate::ids::{RevisionId, SpaceId};
 use crate::lock_audit::unwrap_lock;
 use crate::sealed_cut::SealedCut;
 use crate::session::WriteSession;
+
+use super::queued::Queued;
+use super::runtime::DEFAULT_UNCOMMITTED_BYTES;
+
+/// Cuts one connection can hold. The oldest is let go for a new one, and its
+/// token is then `InvalidCut`: a cut keeps the ledger as it was in memory
+/// (D-050-99).
+pub const MAX_CUTS: usize = 64;
 
 /// Opaque connection token. Sixteen random bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,10 +35,13 @@ impl ConnectionId {
     }
 }
 
+/// What a token may do in a scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessLevel {
     ReadOnly,
     ReadWrite,
+    /// Also write what counts for the whole database: index recipes
+    /// (D-050-99).
     Admin,
 }
 
@@ -60,8 +71,11 @@ pub struct Session {
     pub opened_at: RevisionId,
     grants: Vec<SpaceGrant>,
     tenant: Tenant,
-    cuts: Mutex<BTreeMap<u128, SealedCut>>,
+    cuts: Mutex<VecDeque<(u128, SealedCut)>>,
+    // Before `queued`: what was queued is gone when its ids are let go.
     writer: Mutex<Option<WriteSession>>,
+    queued: Mutex<Queued>,
+    max_uncommitted_bytes: usize,
 }
 
 impl Session {
@@ -79,9 +93,24 @@ impl Session {
             pinned_snapshot,
             opened_at,
             grants,
-            cuts: Mutex::new(BTreeMap::new()),
+            cuts: Mutex::default(),
             writer: Mutex::new(None),
+            queued: Mutex::default(),
+            max_uncommitted_bytes: DEFAULT_UNCOMMITTED_BYTES,
         }
+    }
+
+    pub(crate) fn with_max_uncommitted_bytes(mut self, bytes: usize) -> Self {
+        self.max_uncommitted_bytes = bytes;
+        self
+    }
+
+    pub(crate) fn max_uncommitted_bytes(&self) -> usize {
+        self.max_uncommitted_bytes
+    }
+
+    pub(crate) fn queued(&self) -> std::sync::MutexGuard<'_, Queued> {
+        unwrap_lock(&self.queued)
     }
 
     /// Take turns with every connection granted the same spaces.
@@ -120,6 +149,10 @@ impl Session {
         )
     }
 
+    pub fn is_admin(&self, space: SpaceId) -> bool {
+        self.access(space) == Some(AccessLevel::Admin)
+    }
+
     pub fn can_manage_branches(&self) -> bool {
         self.grants
             .iter()
@@ -139,15 +172,21 @@ impl Session {
     pub fn issue_cut(&self, cut: SealedCut) -> u128 {
         let mut token = random_token();
         let mut cuts = unwrap_lock(&self.cuts);
-        while token == 0 || cuts.contains_key(&token) {
+        while token == 0 || cuts.iter().any(|(known, _)| *known == token) {
             token = random_token();
         }
-        cuts.insert(token, cut);
+        if cuts.len() == MAX_CUTS {
+            cuts.pop_front();
+        }
+        cuts.push_back((token, cut));
         token
     }
 
     pub fn cut(&self, token: u128) -> Option<SealedCut> {
-        unwrap_lock(&self.cuts).get(&token).cloned()
+        unwrap_lock(&self.cuts)
+            .iter()
+            .find(|(known, _)| *known == token)
+            .map(|(_, cut)| cut.clone())
     }
 }
 

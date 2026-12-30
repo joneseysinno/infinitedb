@@ -360,6 +360,22 @@ pub(crate) fn recover(
         // Matches `ShardState::open`: one past the newest block, else 1.
         next_blocks.push((*id, loaded.newest_local.unwrap_or(0).saturating_add(1)));
     }
+    let wal_ids = list_session_wal_ids(root)?;
+    // A commit that never returned can be whole in the system's cache and
+    // not on the disk. What follows spreads it over the shards one by one, so
+    // it has to be on the disk first (D-050-98).
+    parallel::map(threads, wal_ids.clone(), |session| {
+        // Windows syncs only what is open for writing.
+        fs::File::options()
+            .write(true)
+            .open(wal_path(root, session))?
+            .sync_all()
+    })
+    .into_iter()
+    .collect::<std::io::Result<()>>()?;
+    if let Some(first) = wal_ids.first() {
+        crate::fsio::sync_parent(&wal_path(root, *first))?;
+    }
     let load_tail = |(id, blocks): (u16, &ShardBlocks)| -> Result<Vec<Claim>, EngineError> {
         let path = shard_path(root, usize::from(id));
         // A seal after the checkpoint truncated the tail it measured (C2).
@@ -380,7 +396,10 @@ pub(crate) fn recover(
         let loaded = shard_log::load(root, id, synced)?;
         let mut tail = loaded.claims;
         let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        if loaded.end < file_len {
+        if loaded.end > synced.unwrap_or(shard_log::start_len(root)) {
+            // The session logs that also hold these claims are about to go.
+            shard_log::settle(&path, loaded.end)?;
+        } else if loaded.end < file_len {
             shard_log::truncate(&path, loaded.end)?;
         }
         if matches!(loaded.format, Some(LogFormat::Plain)) && adding_checks {
@@ -401,7 +420,6 @@ pub(crate) fn recover(
     }
     let store = SessionWalStore::open(root.clone(), options.replication);
     let watermarks = SessionWatermarks::open(root)?;
-    let wal_ids = list_session_wal_ids(root)?;
     if let Some(cut) = &window_cut {
         crate::durability::apply_cut(root, cut, &wal_ids)?;
     }

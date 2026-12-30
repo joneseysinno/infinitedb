@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use crate::InfiniteDb;
 use crate::lock_audit::unwrap_lock;
 
-use super::api::{Request, Response, handle_request};
+use super::api::{ApiError, Request, Response, handle_request};
 use super::session::{Session, Tenant};
 
 struct RequestJob {
@@ -160,7 +160,14 @@ impl RequestExecutor {
                         while let Some(job) = shared.next() {
                             // Given back however the handler ends.
                             let _slow = is_slow(&job.request).then(|| SlowSlot(&shared));
-                            let response = handler(&db, &job.session, job.request);
+                            // A bug that one request finds must not take
+                            // the thread from all the others (D-050-99).
+                            let answer = std::panic::AssertUnwindSafe(|| {
+                                handler(&db, &job.session, job.request)
+                            });
+                            let response = std::panic::catch_unwind(answer).unwrap_or_else(|_| {
+                                Response::Error(ApiError::Internal("the request panicked".into()))
+                            });
                             let _ = job.reply.send(response);
                         }
                     })

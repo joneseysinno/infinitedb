@@ -12,6 +12,7 @@ use crate::collision::IntentCommitOutcome;
 use crate::engine_error::EngineError;
 use crate::feed::{FeedError, FeedStream};
 use crate::ids::{NodeId, RevisionId, SpaceId};
+use crate::intent::IntentOperationKind;
 use crate::kind::{Kind, Polarity};
 use crate::merge::{MergeResult, MergeStrategy};
 use crate::open::OpenOptions;
@@ -59,6 +60,13 @@ impl InfiniteDb {
         self.inner.assert_claim(session, claim)
     }
 
+    /// Queue `claims`, all with one time. If another writer gives some of the
+    /// same ids new values at the same moment, the latest of all of them is
+    /// one writer's, not some of each (D-050-100). Claims queued by separate
+    /// calls have separate times.
+    ///
+    /// If one claim is refused, those before it stay queued:
+    /// [`WriteSession::discard`] drops them.
     pub fn assert_claims(
         &self,
         session: &WriteSession,
@@ -66,7 +74,17 @@ impl InfiniteDb {
     ) -> Result<Vec<RevisionId>, EngineError> {
         let mut revisions = Vec::with_capacity(claims.len());
         for claim in claims {
-            revisions.push(self.inner.assert_claim(session, claim)?);
+            let revision = if revisions.is_empty() {
+                session.stamp()?
+            } else {
+                session.stamp_again()?
+            };
+            self.inner.append_stamped(
+                session,
+                claim.at_revision(revision),
+                IntentOperationKind::Insert,
+            )?;
+            revisions.push(revision);
         }
         Ok(revisions)
     }
