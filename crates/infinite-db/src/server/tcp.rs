@@ -31,7 +31,16 @@ pub async fn write_request_async<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_request_async<R: AsyncRead + Unpin>(src: &mut R) -> io::Result<Request> {
-    codec::decode_request(&read_async(src).await?)
+    read_request_within(src, MAX_FRAME).await
+}
+
+/// [`read_request_async`] that refuses a request over `most` bytes before
+/// any of it is read.
+pub(super) async fn read_request_within<R: AsyncRead + Unpin>(
+    src: &mut R,
+    most: usize,
+) -> io::Result<Request> {
+    codec::decode_request(&read_async(src, most).await?)
 }
 
 pub async fn write_response_async<W: AsyncWrite + Unpin>(
@@ -42,10 +51,13 @@ pub async fn write_response_async<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_response_async<R: AsyncRead + Unpin>(src: &mut R) -> io::Result<Response> {
-    codec::decode_response(&read_async(src).await?)
+    codec::decode_response(&read_async(src, MAX_FRAME).await?)
 }
 
-async fn write_async<W: AsyncWrite + Unpin>(sink: &mut W, payload: &[u8]) -> io::Result<()> {
+pub(super) async fn write_async<W: AsyncWrite + Unpin>(
+    sink: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
     if payload.len() > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -56,14 +68,14 @@ async fn write_async<W: AsyncWrite + Unpin>(sink: &mut W, payload: &[u8]) -> io:
     sink.flush().await
 }
 
-async fn read_async<R: AsyncRead + Unpin>(src: &mut R) -> io::Result<Vec<u8>> {
+async fn read_async<R: AsyncRead + Unpin>(src: &mut R, most: usize) -> io::Result<Vec<u8>> {
     let mut len_buf = [0u8; 8];
     src.read_exact(&mut len_buf).await?;
     let len = u64::from_le_bytes(len_buf) as usize;
-    if len > MAX_FRAME {
+    if len > most {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "frame exceeds 64 MiB",
+            format!("a frame of {len} bytes, and {most} are allowed"),
         ));
     }
     // Grow with the bytes that arrive instead of trusting the prefix.

@@ -1043,7 +1043,12 @@ impl Database {
         let session = self.open_session()?;
         let mut stamps = Vec::with_capacity(result.applied.len());
         for claim in &result.applied {
-            let revision = session.stamp()?;
+            // One time for the whole merge (D-050-100).
+            let revision = if stamps.is_empty() {
+                session.stamp()?
+            } else {
+                session.stamp_again()?
+            };
             stamps.push(revision);
             let own = sources[&claim.id()].revision();
             if !own.is_global_legacy() {

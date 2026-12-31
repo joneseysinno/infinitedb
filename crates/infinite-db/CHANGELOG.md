@@ -22,6 +22,7 @@ Also new:
 - `Database::backup` copies an open database, with commits waiting only for the
   copy of its logs. `backup::verify` and `backup::restore` check every file
   against the backup's manifest (D-050-95, SES feedback F-24).
+- The `server` feature builds with Rust 1.85, as the crate says it does.
 - `Database::repair_branch_logs` opens a database again that one damaged branch
   log kept shut (D-050-96).
 - Fixed: an imported claim stamped at the very end of the clock's range made

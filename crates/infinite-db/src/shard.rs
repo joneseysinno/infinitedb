@@ -424,6 +424,11 @@ impl ShardState {
     /// afterwards would shorten the log below it.
     pub fn sync(&mut self, log: &mut ShardLog) -> io::Result<(u64, u64)> {
         self.settle(log);
+        if log.is_lost() {
+            // A block holds the tail anew, and the log starts over after it.
+            // The session logs stay until that has worked (D-050-98).
+            self.seal(log)?;
+        }
         log.sync()?;
         Ok((log.len()?, self.next_local))
     }

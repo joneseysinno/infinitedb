@@ -13,6 +13,9 @@ Build with `cargo build --release -p infinite-db-stress`, then:
 | `stress knee 16` | One-claim commits at a fixed, rising rate |
 | `stress stall 200000`, `stress freeze 70000` | Which commits are slow, and under which options |
 | `stress kill 200` | Kill the writer at random moments and check every commit |
+| `stress plug plug.so 300` | Power cuts, a crash before a power cut, and an fsync that fails, at chosen moments. Build the shim first: `cc -shared -fPIC -o plug.so scripts/plug.c -ldl`. `SEED=n` with 1 round replays one |
+| `stress batch 1000000 10000` | Claims in all, claims a commit, while four people work; `SMALL=1` for the options of a small server |
+| `stress swap` | Put each file of one database into another |
 | `stress damage 3` | Flip a bit in, or cut short, each kind of file |
 | `scripts/full_disk.py full 12m target/release/stress` | Fill a small disk (root) |
 | `scripts/full_disk.py recover 7m target/release/stress` | Fill it, make room, carry on, restart (root) |

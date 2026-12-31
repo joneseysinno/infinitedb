@@ -17,6 +17,34 @@ is as measured before. The same commands afterwards, single runs:
 | One lookup over TCP | 44 ms | 0.09 ms |
 | Longest pause, 70,000 one-session commits | 411 ms | 34 ms |
 
+**Sixth update: before going online, 2026-12-30** (0.8.0, D-050-98 to D-050-100).
+`stress plug`, 300 rounds of each kind, the same seeds before and after:
+
+| | Rounds that lost something, before | After |
+| --- | --- | --- |
+| Power cut while writing | 0 | 0 |
+| Crash, restart, then a power cut | 136 | 0 |
+| One fsync fails, later a power cut (pages of 128 bytes) | 6 | 0 |
+
+`stress batch`, a million claims while four people save 5 ms apart. Nothing was
+lost. Single runs:
+
+| Claims a commit | Slowest save of the others | Loading | Memory after |
+| --- | --- | --- | --- |
+| None loaded | 7 to 15 ms | | 17 MiB |
+| 1,000 | 33 ms | 5.7 s | 696 MiB |
+| 10,000 | 80 ms | 3.7 s | 708 MiB |
+| 1,000,000 | 2,616 ms | 3.7 s | 1,127 MiB |
+| 1,000, small server | 176 ms | 7.9 s | 302 MiB |
+
+`stress swap`: a shard log or a block of another database, copied by hand over one
+of this database, is read as its own: the files say which shard they are of and not
+which database. Other files change nothing. An encrypted database refuses the log
+and sets the block aside, because each database has its own key.
+
+Also run again: 200 kills, 60 model seeds, `damage 3` and both full disk tests. No
+commit was lost and no damage went unreported.
+
 **Second update: the noisy company** (D-050-80, D-050-81). 1,000 companies,
 one of them writing flat out; the slowest 1 in 100 requests of the others, in
 ms. `stress block` first staggers the companies now, see below.

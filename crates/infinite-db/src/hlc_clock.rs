@@ -152,6 +152,22 @@ impl HlcClock {
         })
     }
 
+    /// Another stamp at the instant of the last one. Claims that share an
+    /// instant are all before or all after those of another writer
+    /// (D-050-100).
+    pub(crate) fn stamp_again(&mut self) -> Result<HlcStamp, ClockSkewError> {
+        if self.sequence == 0 {
+            return self.stamp();
+        }
+        self.sequence = self.next_sequence()?;
+        Ok(HlcStamp {
+            physical_ms: self.last_physical_ms,
+            logical: self.last_logical,
+            session: self.session.0,
+            sequence: self.sequence,
+        })
+    }
+
     /// Issue `count` contiguous stamps.
     pub fn stamp_n(&mut self, count: u64) -> Result<Vec<HlcStamp>, ClockSkewError> {
         let mut out = Vec::with_capacity(count as usize);

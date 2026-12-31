@@ -74,6 +74,8 @@ pub struct Database {
     next_hold: AtomicU64,
     pub(crate) commits: CommitLog,
     next_commit_seq: AtomicU64,
+    #[cfg(feature = "server")]
+    pub(crate) queued_ids: Arc<crate::server::QueuedIds>,
     since_checkpoint: AtomicU64,
     /// A checkpoint that a commit count triggered is waiting or running.
     checkpointing: AtomicBool,
@@ -327,6 +329,8 @@ impl Database {
             next_hold: AtomicU64::new(1),
             commits,
             next_commit_seq: AtomicU64::new(recovered.next_commit_seq),
+            #[cfg(feature = "server")]
+            queued_ids: Arc::default(),
             since_checkpoint: AtomicU64::new(0),
             checkpointing: AtomicBool::new(false),
             scope_commits: arc_swap::ArcSwap::from_pointee(ScopeCommits::new()),
@@ -1503,7 +1507,7 @@ impl Database {
         }
         // `sync` is queued behind every append sent before the gate, so
         // the failure flag is settled once it returns.
-        self.commits.sync()?;
+        self.sync_commits()?;
         if self.commits.take_queued_failure() {
             self.note_checkpoint_error("a queued commits.bin append failed");
             self.rewrite_commits.store(true, Ordering::SeqCst);
@@ -1512,7 +1516,7 @@ impl Database {
             self.rebuild_commits_from_wals()?;
             self.rewrite_commits.store(false, Ordering::SeqCst);
         }
-        self.commits.sync()?;
+        self.sync_commits()?;
         crate::checkpoint::write(
             &self.root,
             &crate::checkpoint::CheckpointRecord {
@@ -1535,6 +1539,15 @@ impl Database {
         }
         *unwrap_lock(&self.last_checkpoint_error) = None;
         Ok(())
+    }
+
+    /// Fsync `commits.bin`. After a failure only a file written anew can be
+    /// trusted, so the next checkpoint does that (D-050-98).
+    fn sync_commits(&self) -> Result<(), EngineError> {
+        Ok(self
+            .commits
+            .sync()
+            .inspect_err(|_| self.rewrite_commits.store(true, Ordering::SeqCst))?)
     }
 
     fn rebuild_commits_from_wals(&self) -> Result<(), EngineError> {

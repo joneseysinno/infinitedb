@@ -53,6 +53,10 @@ name = "reader_sdk"
 required-features = ["reader-sdk"]
 
 [[test]]
+name = "server_attacks"
+required-features = ["server"]
+
+[[test]]
 name = "server_executor"
 required-features = ["server"]
 

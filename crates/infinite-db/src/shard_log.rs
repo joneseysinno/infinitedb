@@ -147,6 +147,10 @@ pub struct ShardLog {
     dirty: bool,
     /// The file was renamed into place and its directory not yet synced.
     dir_behind: bool,
+    /// An fsync failed. The kernel may have dropped what it could not write
+    /// and still show it, and the next fsync would succeed without it. So no
+    /// fsync of this file counts any more, only a new file does (D-050-98).
+    lost: bool,
 }
 
 impl ShardLog {
@@ -180,6 +184,7 @@ impl ShardLog {
             // Whoever wrote what is there may not have synced it.
             dirty: true,
             dir_behind: false,
+            lost: false,
         })
     }
 
@@ -215,8 +220,13 @@ impl ShardLog {
     }
 
     pub(crate) fn sync(&mut self) -> io::Result<()> {
+        if self.lost {
+            return Err(io::Error::other(
+                "an earlier fsync of this shard log failed; it has to be written again",
+            ));
+        }
         if self.dirty {
-            self.file.sync_all()?;
+            self.file.sync_all().inspect_err(|_| self.lost = true)?;
             self.dirty = false;
         }
         if self.dir_behind {
@@ -224,6 +234,12 @@ impl ShardLog {
             self.dir_behind = false;
         }
         Ok(())
+    }
+
+    /// Whether [`Self::sync`] can no longer succeed, until
+    /// [`Self::replace`] has.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost
     }
 
     pub(crate) fn len(&mut self) -> io::Result<u64> {
@@ -236,6 +252,7 @@ impl ShardLog {
         if claims.is_empty() {
             // Needs no free space.
             self.dirty = true;
+            self.lost = false;
             let start = self.format.start();
             self.file.set_len(start)?;
             self.file.seek(SeekFrom::Start(start))?;
@@ -260,6 +277,7 @@ impl ShardLog {
             format,
             dirty: false,
             dir_behind: true,
+            lost: false,
         };
         let swapped = (|| {
             next.file.write_all(&start)?;
@@ -340,6 +358,20 @@ pub(crate) fn is_checked(path: &Path) -> io::Result<bool> {
     }
     let mut magic = [0u8; MAGIC_LEN as usize];
     Ok(File::open(path)?.read_exact(&mut magic).is_ok() && &magic == CHECKED_MAGIC)
+}
+
+/// Write the first `len` bytes of the log at `path` again, as a new file,
+/// and sync it.
+///
+/// After a crash a log can hold records that were read back from the
+/// system's cache and are not on the disk. An fsync now would do for a
+/// process that died, but not where an fsync had failed before it: the
+/// kernel then no longer knows that they are missing (D-050-98). The same
+/// bytes keep the length an earlier checkpoint relies on.
+pub(crate) fn settle(path: &Path, len: u64) -> io::Result<()> {
+    let mut bytes = std::fs::read(path)?;
+    bytes.truncate(len as usize);
+    crate::fsio::write_atomic(path, &bytes)
 }
 
 pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {

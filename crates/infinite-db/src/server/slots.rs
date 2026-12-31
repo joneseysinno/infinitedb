@@ -121,11 +121,11 @@ impl Slots {
         loop {
             {
                 let mut table = self.table();
-                if table.entries.len() >= self.capacity
-                    && let Some(id) = table.victim(self.capacity)
-                    && let Some(entry) = table.entries.remove(&id)
-                {
-                    entry.close.notify_one();
+                if table.entries.len() >= self.capacity {
+                    let victim = table.victim(self.capacity);
+                    if let Some(entry) = victim.and_then(|id| table.entries.remove(&id)) {
+                        entry.close.notify_one();
+                    }
                 }
                 if table.entries.len() < self.capacity {
                     let id = table.next;
