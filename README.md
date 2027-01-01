@@ -11,7 +11,7 @@ The library is [`crates/infinite-db`](crates/infinite-db). Vector keys are
 ([crates.io](https://crates.io/crates/infinite-db-reader)).
 [`crates/infinite-db-server`](crates/infinite-db-server) keeps shared copies of
 databases online, and [`crates/infinite-db-sync`](crates/infinite-db-sync) syncs a
-program's own databases with it.
+program's own databases with it. [`deploy`](deploy) puts that server on a machine.
 [`crates/infinite-db-ifcbench`](crates/infinite-db-ifcbench) is a command-line
 benchmark that loads an IFC building model as claims (not published). Decisions are in
 `crates/infinite-db/SEMANTICS.md`. The decisions cite a storage contract,

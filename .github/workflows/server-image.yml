@@ -1,0 +1,51 @@
+# The sync server as a container image, for machines to download
+# (deploy/README.md). Pull requests build and try it; main also publishes it.
+name: server image
+
+on:
+  pull_request:
+    paths: &paths
+      - crates/infinite-db/**
+      - crates/infinite-db-sync/**
+      - crates/infinite-db-server/**
+      - deploy/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/server-image.yml
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: server-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck deploy/*.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p infinite-db-server -p infinite-db-sync --bins --example notes
+      - name: try the whole kit
+        run: sudo bash deploy/test.sh
+      - name: publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/infinite-db-server
+          cp target/release/infinite-db-server deploy/
+          docker build -t "$image:latest" -t "$image:$GITHUB_SHA" deploy
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:latest"
