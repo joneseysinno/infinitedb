@@ -18,7 +18,7 @@ use infinite_db_sync::protocol::{Access, Code, Id};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::hosted::Hosted;
-use crate::server::{Answer, Refusal, parse};
+use crate::server::{Answer, Refusal};
 use view::View;
 
 /// Who asks, and what for.
@@ -192,9 +192,9 @@ pub(crate) fn answer(
             let ask = ask(&["at", "space"])?;
             view(&ask)?.kinds(&ask)
         }
-        (Method::Put, ["kinds", kind]) => {
+        (Method::Put, ["kinds"]) => {
             ask(&[])?;
-            save::define(hosted, who, &plain(kind)?, parse(body)?)
+            save::define(hosted, who, body)
         }
         (Method::Post, ["changes"]) => {
             ask(&[])?;

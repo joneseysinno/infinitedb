@@ -56,11 +56,9 @@ impl<'a> Program<'a> {
         answer
     }
 
-    fn describe(&self, kind: &str, body: Value) {
+    fn describe(&self, body: Value) -> (u16, Value) {
         let body = body.to_string();
-        let path = format!("kinds/{kind}");
-        let (status, answer) = self.send(Method::Put, &path, body.as_bytes()).unwrap();
-        assert_eq!(status, 200, "{answer}");
+        self.send(Method::Put, "kinds", body.as_bytes()).unwrap()
     }
 }
 
@@ -432,15 +430,11 @@ fn a_save_is_whole_or_not_at_all() {
 fn only_who_was_given_it_saves() {
     let world = World::new(8);
     let body = json!({"changes": [{"id": hex(1), "space": 1, "kind": "note", "bytes": ""}]});
-    for access in [Access::read(), Access::write()] {
+    let note = json!([{"space": 1, "kind": "note", "encoding": "utf-8"}]);
+    for (access, describes) in [(Access::read(), 403), (Access::write(), 200)] {
         let program = Program::new(&world, access);
         assert_eq!(program.save(body.clone()).0, 403);
-        let define = program.send(
-            Method::Put,
-            "kinds/note",
-            br#"{"space":1,"encoding":"json"}"#,
-        );
-        assert_eq!(define.unwrap().0, 403);
+        assert_eq!(program.describe(note.clone()).0, describes);
     }
     let program = Program::new(&world, Access::web());
     let (status, _) = program.send(Method::Post, "saves", b"").unwrap();
@@ -455,14 +449,24 @@ fn only_who_was_given_it_saves() {
     let price = json!({"changes": [{"id": hex(2), "space": 1, "kind": "price", "bytes": ""}]});
     assert_eq!(part.save(price).0, 200);
     let define = |kind: &str| {
-        let path = format!("kinds/{kind}");
-        let answer = part.send(Method::Put, &path, br#"{"space":1,"encoding":"json"}"#);
-        answer.unwrap().0
+        part.describe(json!([{"space": 1, "kind": kind, "encoding": "json"}]))
+            .0
     };
     assert_eq!(
         (define("price"), define("note"), define("idb:chart")),
         (200, 403, 403)
     );
+    // All of a list or nothing, and only what is new.
+    let price = json!({"space": 1, "kind": "price", "encoding": "utf-8"});
+    let (status, answer) = part.describe(json!([price, note[0]]));
+    assert_eq!((status, &answer["change"]), (403, &json!(1)));
+    let moment = || part.get("kinds?space=1")["moment"].clone();
+    let before = moment();
+    for written in [1, 0] {
+        assert_eq!(part.describe(json!([price])).1["written"], written);
+        assert_ne!(moment(), before);
+    }
+    assert_eq!(part.get("kinds?space=1")["kinds"][0]["encoding"], "utf-8");
     let other = Program {
         world: &world,
         login: world.admin.clone(),
@@ -544,10 +548,9 @@ fn what_a_program_saves_reaches_every_computer() {
     let (program, mut pc) = (Program::new(&world, Access::web()), world.pc("ann"));
     pc.save(&[1], "W10x22", false);
     pc.link.sync().unwrap();
-    program.describe(
-        "revit.size",
-        json!({"space": 20, "encoding": "json", "tags": {"1": "checked"}, "owner": "Revit"}),
-    );
+    let (status, _) = program.describe(json!([{"space": 20, "kind": "revit.size",
+        "encoding": "json", "tags": {"1": "checked"}, "owner": "Revit"}]));
+    assert_eq!(status, 200);
     let beam = program.get(&format!("records/{}", hex(1)))["record"].clone();
     // Exactly this beam: a later one is another matter.
     let change = json!({"retry_key": "r1", "note": "from the model", "changes": [{

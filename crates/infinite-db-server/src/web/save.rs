@@ -13,7 +13,7 @@ use infinite_db::{
     Claim, CommitNote, ERROR_SCOPE, InfiniteDb, Kind, NOTE_SCOPE, NodeId, ReadView, RevisionId,
     SpaceId, TagId, TagSet,
 };
-use infinite_db_sync::meaning::{Fields, Format, Meaning, definition_id};
+use infinite_db_sync::meaning::{Described, Direction, Format, Meaning, definition_id};
 use infinite_db_sync::protocol::{Code, Id};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -439,61 +439,21 @@ fn written(value: &RawValue, meaning: &Meaning) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NewKind {
-    space: Wide,
-    encoding: Format,
-    #[serde(default)]
-    skip: usize,
-    #[serde(default)]
-    fields: Fields,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    owner: String,
-    #[serde(default)]
-    roles: Vec<String>,
-    direction: Option<Direction>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Direction {
-    Free,
-    Directed,
-    Undirected,
-}
-
-/// Write down what records of `kind` are. The last one who does is right,
-/// and what was there before stays in the history.
-pub(super) fn define(
-    hosted: &Hosted,
-    who: &Who,
-    kind: &str,
-    new: NewKind,
-) -> Result<Answer, Refusal> {
-    let space = SpaceId(new.space.0);
-    if !who.access.web {
-        return Err(Refusal::forbidden());
-    }
-    if !covers_kind(who.access, space, kind) {
+/// The claim that says what `new` says, if this login may say it.
+fn definition_claim(hosted: &Hosted, who: &Who, new: Described) -> Result<Claim, Refusal> {
+    let (space, kind) = (SpaceId(new.space), new.kind);
+    if !covers_kind(who.access, space, &kind) {
         return Err(outside());
     }
     let names = hosted.db().inner().system_kind_names();
-    let sample = Claim::new(
-        NodeId::from_raw(0),
-        RevisionId::ZERO,
-        space,
-        Kind::new(kind),
-    );
-    if names.of(kind).is_some()
+    let nobody = NodeId::from_raw(0);
+    let sample = Claim::new(nobody, RevisionId::ZERO, space, Kind::new(&kind));
+    if names.of(&kind).is_some()
         || [NOTE_SCOPE, ERROR_SCOPE].contains(&space)
         || validate_claim(&sample, &CatalogSnapshot::default()).is_err()
     {
-        return Err(malformed("not a name for a kind, or one of the database's"));
+        let why = format!("{kind} is not a name for a kind, or one of the database's");
+        return Err(malformed(why));
     }
     if new.tags.keys().any(|tag| tag.parse::<u32>().is_err())
         || new.tags.values().any(|name| name.parse::<u32>().is_ok())
@@ -508,7 +468,7 @@ pub(super) fn define(
         fields: new.fields,
         tags: new.tags,
     };
-    let definition = KindDefinitionClaim::new(kind, meaning.encoding())
+    let definition = KindDefinitionClaim::new(&kind, meaning.encoding())
         .with_description(new.description)
         .with_owner(new.owner)
         .with_roles(new.roles)
@@ -517,27 +477,50 @@ pub(super) fn define(
             Some(Direction::Directed) => DirectionalityPolicy::ObligateDirected,
             Some(Direction::Undirected) => DirectionalityPolicy::ObligateUndirected,
         });
-    let id = definition_id(space, kind);
-    let claim = definition.claim(id, space);
-    let (_, note) = Note::of(who, claim.payload(), None)?;
-    hosted.edit(|db| {
+    Ok(definition.claim(definition_id(space, &kind), space))
+}
+
+/// Write down what records of some kinds are. The last one who does is right,
+/// and what was there before stays in the history. What is there already is
+/// not written again, so a program can say it all each time it starts.
+pub(super) fn define(hosted: &Hosted, who: &Who, body: &[u8]) -> Result<Answer, Refusal> {
+    // A login that syncs could send the same as a save.
+    if !(who.access.web || who.access.write) {
+        return Err(Refusal::forbidden());
+    }
+    let all: Vec<Described> = parse(body)?;
+    let mut claims = Vec::with_capacity(all.len());
+    let mut known = HashSet::new();
+    for (at, new) in all.into_iter().enumerate() {
+        let claim = definition_claim(hosted, who, new).map_err(|why| about(why, at))?;
+        if !known.insert(claim.id()) {
+            return Err(about(malformed("the same kind twice"), at));
+        }
+        claims.push(claim);
+    }
+    let (_, note) = Note::of(who, body, None)?;
+    let written = hosted.edit(|db| {
         Ok((|| {
             if hosted.is_broken() {
                 return Err(Refusal::unavailable());
             }
-            if let Some(now) = newest(db, id, ReadView::Live) {
-                if now.kind() != claim.kind() {
-                    return Err(Refusal::forbidden());
-                }
-                if !now.tombstone() && now.payload() == claim.payload() {
-                    return Ok(());
+            let mut new = Vec::new();
+            for claim in claims {
+                let now = newest(db, claim.id(), ReadView::Live);
+                match now {
+                    Some(now) if now.kind() != claim.kind() => return Err(Refusal::forbidden()),
+                    Some(now) if !now.tombstone() && now.payload() == claim.payload() => {}
+                    _ => new.push(claim),
                 }
             }
-            let session = db.open_session()?;
-            db.assert_claim(&session, claim)?;
-            db.commit_with(&session, &CommitNote::new(note))?;
-            Ok(())
+            let written = new.len();
+            if written > 0 {
+                let session = db.open_session()?;
+                db.assert_claims(&session, new)?;
+                db.commit_with(&session, &CommitNote::new(note))?;
+            }
+            Ok(written)
         })())
     })??;
-    Ok(Answer::json(&serde_json::json!({})))
+    Ok(Answer::json(&serde_json::json!({ "written": written })))
 }

@@ -12,6 +12,11 @@ use super::EXACT;
 /// The most CBOR that is put into words. In memory it takes many times its
 /// size, so a larger payload is shown as its bytes.
 const MAX_CBOR: usize = 1 << 20;
+/// The most that the names of a field that brings them may take, each time
+/// they are used.
+const MAX_NAMES: usize = 8 << 20;
+/// A longer name for a field is not used.
+const MAX_NAME: usize = 200;
 
 pub(super) fn base64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -53,14 +58,55 @@ fn whole(n: i128) -> Value {
     }
 }
 
+/// `[names, value]` as the value with its names.
+fn with_keys(value: Cbor) -> Option<Cbor> {
+    fn put(value: Cbor, names: &[Cbor], left: &mut usize) -> Option<Cbor> {
+        Some(match value {
+            Cbor::Array(items) => {
+                let items = items.into_iter().map(|item| put(item, names, left));
+                Cbor::Array(items.collect::<Option<_>>()?)
+            }
+            Cbor::Map(entries) => {
+                let entries = entries.into_iter().map(|(key, value)| {
+                    let key = match key {
+                        Cbor::Integer(at) => {
+                            let name = names.get(usize::try_from(at).ok()?)?;
+                            *left = left.checked_sub(name.as_text()?.len())?;
+                            name.clone()
+                        }
+                        key => key,
+                    };
+                    Some((key, put(value, names, left)?))
+                });
+                Cbor::Map(entries.collect::<Option<_>>()?)
+            }
+            value => value,
+        })
+    }
+    // A field that is left out is null.
+    let Cbor::Array(mut both) = value else {
+        return value.is_null().then_some(value);
+    };
+    let value = both.pop()?;
+    let Cbor::Array(names) = both.pop()? else {
+        return None;
+    };
+    both.is_empty()
+        .then(|| put(value, &names, &mut { MAX_NAMES }))?
+}
+
 /// `None` for what JSON has no place for.
 fn named(value: Cbor, fields: Option<&Fields>) -> Option<Value> {
     let field = |at: String, value: Cbor| {
-        let Some(known) = fields.and_then(|fields| fields.get(&at)) else {
+        let Some(known) = fields
+            .and_then(|fields| fields.get(&at))
+            .filter(|known| known.name.len() <= MAX_NAME)
+        else {
             return Some((at, named(value, None)?));
         };
         let inner = Some(&known.fields).filter(|fields| !fields.is_empty());
         let value = match value {
+            value if known.keyed => named(with_keys(value)?, inner)?,
             Cbor::Array(items) if known.list => {
                 let items = items.into_iter().map(|item| named(item, inner));
                 Value::Array(items.collect::<Option<_>>()?)
@@ -141,6 +187,29 @@ mod tests {
             "5": {"bytes": "AQ=="},
         });
         assert_eq!(shown, expected);
+    }
+
+    /// A name is a short number each time it is used. Text with a long name
+    /// and a list that uses it often cannot blow up the answer.
+    #[test]
+    fn a_field_may_bring_its_own_names() {
+        let mut meaning = Meaning::of(Format::Cbor).skipping(2).field("0", "input");
+        meaning.fields.get_mut("0").unwrap().keyed = true;
+        let at = |n: u8, value| (Cbor::Integer(n.into()), value);
+        let names = Cbor::Array(vec![text("span"), text("loads")]);
+        let read = |names: &Cbor, inner: Cbor| {
+            let record = Cbor::Array(vec![Cbor::Array(vec![names.clone(), inner])]);
+            let shown = value(&cbor(&record), &meaning)?;
+            serde_json::from_str::<Value>(shown.get()).ok()
+        };
+        let loads = Cbor::Array(vec![Cbor::Map(vec![at(0, Cbor::Float(1.5))])]);
+        let shown = read(&names, Cbor::Map(vec![at(0, text("a")), at(1, loads)]));
+        let expected = serde_json::json!({"input": {"span": "a", "loads": [{"span": 1.5}]}});
+        assert_eq!(shown, Some(expected));
+        assert!(read(&names, Cbor::Map(vec![at(2, Cbor::Null)])).is_none());
+        let long = Cbor::Array(vec![text(&"x".repeat(100_000))]);
+        let often = Cbor::Array(vec![Cbor::Map(vec![at(0, Cbor::Null)]); 1000]);
+        assert!(read(&long, often).is_none());
     }
 
     #[test]

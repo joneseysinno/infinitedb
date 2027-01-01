@@ -97,8 +97,7 @@ class Database:
 
     def describe(self, space, kind, encoding, **more):
         """Write down how to read a kind: `json`, `utf-8` or `cbor`."""
-        path = "kinds/" + urllib.parse.quote(kind, safe="")
-        self.ask("PUT", path, {"space": space, "encoding": encoding, **more})
+        self.ask("PUT", "kinds", [{"space": space, "kind": kind, "encoding": encoding, **more}])
 
 
 def cell(value):
