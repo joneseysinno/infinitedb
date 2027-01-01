@@ -41,7 +41,7 @@ sync() { "$sync" sync "$url" "$work/$1.login" shared "$work/$1"; }
 build() {
   # Not in deploy/, where root would leave a file that nobody else can replace.
   rm -rf "$work/image"
-  cp -r deploy "$work/image"
+  cp -R deploy "$work/image"
   cp target/release/infinite-db-server "$work/image/"
   docker build -q -t "$IDB_TEST" "$@" "$work/image"
 }
@@ -52,7 +52,8 @@ IDB_HOST=http://localhost bash deploy/setup.sh
 [ "$(stat -c %a "$IDB_STORE/admin/admin.login")" = 600 ] || bad "others can read the login"
 
 step "A stranger gets nothing, and the server cannot be reached around Caddy"
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/v1/admin/databases")" = 401 ] || bad "no 401"
+# Caddy may need a moment longer than the server.
+[ "$(curl -s --retry 20 --retry-delay 1 --retry-all-errors -o /dev/null -w '%{http_code}' "$url/v1/admin/databases")" = 401 ] || bad "no 401"
 ! curl -s -m 3 http://localhost:8420/ || bad "port 8420 is open"
 
 step "Two computers share saves and a file through it"
