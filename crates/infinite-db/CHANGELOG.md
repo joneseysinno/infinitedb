@@ -19,6 +19,9 @@ May need a change in your code:
 
 Also new:
 
+- `Database::commits_from` lists the commits in order, and
+  `Database::commit_claims` reads the claims of one, so that a sync can send whole
+  saves (D-050-101).
 - `Database::backup` copies an open database, with commits waiting only for the
   copy of its logs. `backup::verify` and `backup::restore` check every file
   against the backup's manifest (D-050-95, SES feedback F-24).

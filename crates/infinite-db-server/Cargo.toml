@@ -1,0 +1,31 @@
+[package]
+name = "infinite-db-server"
+version = "0.1.0"
+authors = ["Jonesey's Innovation"]
+edition = "2024"
+rust-version = "1.85"
+description = "Keeps the shared copies of many infinite-db databases, for programs that work offline and sync."
+license = "MIT"
+# Nothing is published until the format has been in real use.
+publish = false
+readme = "README.md"
+repository = "https://github.com/joneseysinno/infinitedb.git"
+
+[[bin]]
+name = "infinite-db-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+blake3 = "1"
+fs4 = { version = "0.13.1", default-features = false, features = ["sync"] }
+infinite-db = { path = "../infinite-db", version = "0.8.0" }
+infinite-db-sync = { path = "../infinite-db-sync", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+# The tests let computers die in the middle of things.
+infinite-db = { path = "../infinite-db", features = ["fault-injection"] }
+tempfile = "3"

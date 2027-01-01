@@ -1525,18 +1525,37 @@ impl Database {
         cursor: &VersionVector,
         filter: FeedFilter,
     ) -> Result<FeedStream, FeedError> {
-        let source = LedgerFeed {
-            filter,
-            watermarks: Arc::clone(&self.watermarks),
-            indexes: Arc::clone(&self.indexes.inner),
-            resolver: self.feed_resolver(),
-        };
+        let source = self.ledger_feed(filter);
         let batch = source.after(cursor)?;
         Ok(FeedStream::following(
             cursor.clone(),
             batch,
             Box::new(source),
         ))
+    }
+
+    fn ledger_feed(&self, filter: FeedFilter) -> LedgerFeed {
+        LedgerFeed {
+            filter,
+            watermarks: Arc::clone(&self.watermarks),
+            indexes: Arc::clone(&self.indexes.inner),
+            resolver: self.feed_resolver(),
+        }
+    }
+
+    /// The claims of one commit, in the order they were written (D-050-101).
+    /// `commit` is one that [`Self::commits_from`] named.
+    pub fn commit_claims(&self, commit: &crate::CommitSpan) -> Result<Vec<Claim>, FeedError> {
+        let feed = self.ledger_feed(FeedFilter::default());
+        feed.catch_up()?;
+        let keys = feed
+            .indexes
+            .global
+            .newest()
+            .feed
+            .within(commit.session, commit.first, commit.last)
+            .map_err(|oldest_available| FeedError::BehindRetention { oldest_available })?;
+        Ok(feed.resolver.resolve(&keys))
     }
 
     pub fn bootstrap(&self, cut: &SealedCut) -> Result<(Vec<Claim>, FeedStream), FeedError> {
@@ -1620,15 +1639,20 @@ struct LedgerFeed {
 }
 
 impl LedgerFeed {
-    fn after(&self, cursor: &VersionVector) -> Result<Batch, FeedError> {
-        // The vector first: a commit is submitted to the indexes before it
-        // is stable, so waiting afterwards covers all the vector admits.
-        let stable = self.watermarks.capture_version_vector();
+    /// Wait until the feed holds every batch submitted so far.
+    fn catch_up(&self) -> Result<(), FeedError> {
         let deadline_at = Instant::now() + Duration::from_secs(30);
         self.indexes
             .cut(deadline_at)
             .and_then(|cut| wait_applied(&self.indexes.global.progress, cut.at, deadline_at))
-            .map_err(|_| FeedError::NotCaughtUp)?;
+            .map_err(|_| FeedError::NotCaughtUp)
+    }
+
+    fn after(&self, cursor: &VersionVector) -> Result<Batch, FeedError> {
+        // The vector first: a commit is submitted to the indexes before it
+        // is stable, so waiting afterwards covers all the vector admits.
+        let stable = self.watermarks.capture_version_vector();
+        self.catch_up()?;
         let keys = self
             .indexes
             .global
