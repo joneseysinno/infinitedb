@@ -39,8 +39,11 @@ has() { grep -qx "$2" <<< "$(target/release/examples/notes "$work/$1")" || bad "
 sync() { "$sync" sync "$url" "$work/$1.login" shared "$work/$1"; }
 
 build() {
-  cp target/release/infinite-db-server deploy/
-  docker build -q -t "$IDB_TEST" "$@" deploy
+  # Not in deploy/, where root would leave a file that nobody else can replace.
+  rm -rf "$work/image"
+  cp -r deploy "$work/image"
+  cp target/release/infinite-db-server "$work/image/"
+  docker build -q -t "$IDB_TEST" "$@" "$work/image"
 }
 
 step "Install"
