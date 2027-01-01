@@ -61,6 +61,11 @@ main() {
 
   say "Done"
   infinite-db status
+  if [ -e /var/run/reboot-required ]; then
+    echo
+    echo "RESTART IT NOW, so that the security updates count: sudo reboot"
+    echo "Everything starts again by itself."
+  fi
   echo
   echo "The administrator's login is $store/admin/admin.login. It opens everything, so"
   echo "never send it to anyone. What you can do from here: infinite-db help"
@@ -74,6 +79,8 @@ system() {
   # A new machine is often busy with its own first updates.
   local apt=(apt-get -q -o DPkg::Lock::Timeout=600)
   "${apt[@]}" update
+  # The machine may be made from an old image with known holes in it.
+  "${apt[@]}" -y -o Dpkg::Options::=--force-confold full-upgrade
   "${apt[@]}" install -y docker.io docker-compose-v2 curl unattended-upgrades
   systemctl enable --now docker
   cat > /etc/apt/apt.conf.d/52infinite-db <<'E'
