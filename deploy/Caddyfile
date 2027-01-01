@@ -1,0 +1,4 @@
+# HTTPS for the sync server. Caddy gets and renews the certificate by itself.
+{$IDB_HOST} {
+	reverse_proxy server:8420
+}

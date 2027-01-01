@@ -1,0 +1,36 @@
+# The sync server, and Caddy in front of it for HTTPS.
+# Lives in /opt/infinite-db on the machine. Settings are in .env beside it.
+name: infinite-db
+
+x-logs: &logs
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  server:
+    image: ${IDB_IMAGE:-ghcr.io/joneseysinno/infinite-db-server:latest}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - type: bind
+        source: ${IDB_STORE:?run setup.sh first}
+        target: /store
+        # Without the disk it must not start on an empty folder.
+        bind: { create_host_path: false }
+    # Only Caddy reaches it: it speaks plain HTTP.
+    expose: ["8420"]
+    logging: *logs
+
+  web:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      IDB_HOST: ${IDB_HOST:?run setup.sh first}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    logging: *logs
+
+volumes:
+  caddy:

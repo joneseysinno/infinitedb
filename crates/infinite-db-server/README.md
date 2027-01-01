@@ -19,7 +19,8 @@ and within a day. Programs can do the same over HTTP: the requests are listed in
 [`protocol.rs`](../infinite-db-sync/src/protocol.rs).
 
 **It speaks plain HTTP.** Put something that speaks HTTPS in front of it, such as
-Caddy, on the same machine, and let nothing else reach it.
+Caddy, on the same machine, and let nothing else reach it. [`deploy`](../../deploy)
+does that, with backups and updates, on one small server.
 
 ## What it checks
 
