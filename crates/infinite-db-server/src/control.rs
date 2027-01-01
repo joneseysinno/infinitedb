@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use infinite_db_sync::files::{hex, random, read_if_there, write_atomic};
-use infinite_db_sync::protocol::{Access, Id, Login, NewCode};
+use infinite_db_sync::protocol::{Access, Id, Login, NewCode, group};
 use serde::{Deserialize, Serialize};
 
 /// A secret as it is kept. Secrets are 32 random bytes, so there is nothing
@@ -50,6 +50,29 @@ pub(crate) struct Control {
     pub databases: BTreeSet<String>,
     pub logins: BTreeMap<String, LoginRecord>,
     codes: Vec<CodeRecord>,
+}
+
+impl LoginRecord {
+    /// What it may do in `name`: what it was given for that one, or for the
+    /// smallest group it is in.
+    pub fn access(&self, name: &str) -> Option<&Access> {
+        if let Some(own) = self.databases.get(name) {
+            return Some(own);
+        }
+        let groups = self.databases.iter();
+        let groups = groups.filter_map(|(key, access)| Some((group(key)?, access)));
+        let within = groups.filter(|(start, _)| name.starts_with(start));
+        let smallest = within.max_by_key(|(start, _)| start.len());
+        smallest.map(|(_, access)| access)
+    }
+
+    /// Whether it looks after a group that `name` is in.
+    pub fn manages(&self, name: &str) -> bool {
+        self.databases.iter().any(|(key, access)| {
+            let within = group(key).is_some_and(|start| name.starts_with(start));
+            within && access.write && access.is_whole()
+        })
+    }
 }
 
 impl Control {

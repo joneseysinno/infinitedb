@@ -3,7 +3,12 @@
 //!
 //! | Request | Does |
 //! | --- | --- |
+//! | `GET /v1/db` | `[`[`DatabaseInfo`]`]`: those the login may open |
 //! | `GET /v1/db/{name}` | [`DbInfo`] |
+//! | `PUT /v1/db/{name}` | makes it, by a login for the group it is in |
+//! | `POST /v1/db/{name}/codes` | takes [`Invite`], answers [`CodeMade`]; by such a login |
+//! | `GET /v1/db/{name}/logins` | `[`[`Guest`]`]`; by such a login |
+//! | `DELETE /v1/db/{name}/logins/{id}` | shuts a guest out; by such a login |
 //! | `POST /v1/db/{name}/saves` | takes a [`crate::wire::Push`], answers [`Receipt`] |
 //! | `GET /v1/db/{name}/saves?edition=&after=&wait=&skip=` | a [`crate::wire::Page`] |
 //! | `PUT`, `GET /v1/db/{name}/files/{sha256}` | a file's bytes |
@@ -194,6 +199,35 @@ pub fn is_db_name(name: &str) -> bool {
         && plain(name.as_bytes()[0])
 }
 
+/// The start of every name in the group `name` stands for: `acme-*` is all
+/// databases whose names start with `acme-`. A login given a group to write
+/// makes databases in it and lets others into one of them. So each company
+/// looks after its own, and sees nothing of another's.
+pub fn group(name: &str) -> Option<&str> {
+    let start = name.strip_suffix('*')?;
+    (start.ends_with('-') && is_db_name(start)).then_some(start)
+}
+
+/// Let somebody into one database, and nothing else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invite {
+    /// Who it is for, for people to read.
+    pub name: String,
+    pub write: bool,
+    /// A day when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_for_ms: Option<u64>,
+}
+
+/// Somebody who was let into a database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub id: String,
+    pub name: String,
+    pub write: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrol {
@@ -307,6 +341,14 @@ mod tests {
             "", "..", "a/b", "a\\b", ".a", "-a", "A", "a.b", "ä", "a\0", &long,
         ] {
             assert!(!is_db_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_a_whole_word_and_a_star() {
+        assert_eq!(group("acme-*"), Some("acme-"));
+        for bad in ["*", "-*", "acme*", "acme-", "Acme-*", "a/b-*", "**"] {
+            assert_eq!(group(bad), None, "{bad}");
         }
     }
 
