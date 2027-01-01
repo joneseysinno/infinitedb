@@ -22,6 +22,14 @@ Also new:
 - `Database::backup` copies an open database, with commits waiting only for the
   copy of its logs. `backup::verify` and `backup::restore` check every file
   against the backup's manifest (D-050-95, SES feedback F-24).
+- Fixed: a crash, a restart and then a power cut could lose commits that had
+  returned, or leave a database that did not open. So could one failed fsync.
+  0.7.0 has this (D-050-98).
+- Fixed: two sessions that saved the same ids at the same moment could leave a
+  mix of both. Claims of one `assert_claims` call have one time (D-050-100).
+- Fixed: one connection to the server could take over ids that another had
+  queued, stop its threads, and use memory without limit. There are limits now,
+  such as `ServerConfig::max_uncommitted_bytes` (D-050-99).
 - The `server` feature builds with Rust 1.85, as the crate says it does.
 - `Database::repair_branch_logs` opens a database again that one damaged branch
   log kept shut (D-050-96).
