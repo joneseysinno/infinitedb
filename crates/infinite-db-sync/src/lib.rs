@@ -37,5 +37,5 @@ pub mod wire;
 
 pub use connector::{Connector, Remote};
 pub use error::SyncError;
-pub use link::{Link, Refused, SyncReport};
+pub use link::{Choice, Link, Refused, SharedJournal, SyncReport};
 pub use transport::{Http, Method, Request, Response, Transport};
