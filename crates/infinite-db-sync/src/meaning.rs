@@ -78,6 +78,7 @@ pub struct Field {
     pub list: bool,
     /// The field brings its own names: it is `[["span", "load"], {0: 12, 1: 3}]`,
     /// where a whole number as a key, at any depth, is a place in the list.
+    /// Of a `list`, each item does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyed: bool,
 }

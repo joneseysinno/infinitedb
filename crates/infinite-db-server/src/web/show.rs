@@ -106,9 +106,12 @@ fn named(value: Cbor, fields: Option<&Fields>) -> Option<Value> {
         };
         let inner = Some(&known.fields).filter(|fields| !fields.is_empty());
         let value = match value {
-            value if known.keyed => named(with_keys(value)?, inner)?,
+            value if known.keyed && !known.list => named(with_keys(value)?, inner)?,
             Cbor::Array(items) if known.list => {
-                let items = items.into_iter().map(|item| named(item, inner));
+                let items = items.into_iter().map(|item| match known.keyed {
+                    true => named(with_keys(item)?, inner),
+                    false => named(item, inner),
+                });
                 Value::Array(items.collect::<Option<_>>()?)
             }
             value => named(value, inner)?,
@@ -207,6 +210,14 @@ mod tests {
         let expected = serde_json::json!({"input": {"span": "a", "loads": [{"span": 1.5}]}});
         assert_eq!(shown, Some(expected));
         assert!(read(&names, Cbor::Map(vec![at(2, Cbor::Null)])).is_none());
+        // A list in which each item brings its own.
+        let mut each = meaning.clone();
+        each.fields.get_mut("0").unwrap().list = true;
+        let item = Cbor::Array(vec![names.clone(), Cbor::Map(vec![at(0, text("a"))])]);
+        let record = Cbor::Array(vec![Cbor::Array(vec![item])]);
+        let shown = value(&cbor(&record), &each).unwrap();
+        let shown: Value = serde_json::from_str(shown.get()).unwrap();
+        assert_eq!(shown, serde_json::json!({"input": [{"span": "a"}]}));
         let long = Cbor::Array(vec![text(&"x".repeat(100_000))]);
         let often = Cbor::Array(vec![Cbor::Map(vec![at(0, Cbor::Null)]); 1000]);
         assert!(read(&long, often).is_none());
