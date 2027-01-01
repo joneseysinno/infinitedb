@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use common::{DB, commits, contents, note};
 use infinite_db::{CommitNote, InfiniteDb};
 use infinite_db_sync::protocol::{Code, Login};
-use infinite_db_sync::{Connector, Http, Link, Remote, SyncError};
+use infinite_db_sync::{Connector, Http, Link, Method, Remote, Request, SyncError, Transport};
+use serde_json::{Value, json};
 
 struct Running {
     dir: tempfile::TempDir,
@@ -244,4 +245,143 @@ fn a_login_is_not_sent_in_the_clear() {
     ] {
         assert!(Http::new(url).is_ok(), "{url}");
     }
+}
+
+/// A program sends each save until it hears that it is done, while the server
+/// is killed again and again. Every save is there, once.
+#[test]
+fn a_program_saves_once_while_the_server_is_killed() {
+    let mut running = Running::start();
+    let token = running.admin(&["token", "script", &format!("{DB}:web")]);
+    let address = running.url.strip_prefix("http://").unwrap().to_string();
+    let url = running.url.clone();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..3)
+            .map(|who| {
+                let (url, token) = (url.clone(), token.clone());
+                scope.spawn(move || {
+                    let http = Http::new(&url).unwrap();
+                    for n in 0..60 {
+                        let body = json!({"retry_key": format!("{who} {n}"), "changes": [
+                            {"space": 1, "kind": "row", "bytes": ""},
+                            {"space": 1, "kind": "row", "bytes": ""}]});
+                        let request = Request {
+                            method: Method::Post,
+                            path: format!("/v1/db/{DB}/changes"),
+                            token: Some(token.clone()),
+                            body: body.to_string().into_bytes(),
+                        };
+                        loop {
+                            match http.send(&request).map(|answer| answer.status) {
+                                Ok(200) => break,
+                                Ok(503) | Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                                Ok(status) => panic!("{status}"),
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                })
+            })
+            .collect();
+        while !workers.iter().all(|worker| worker.is_finished()) {
+            std::thread::sleep(Duration::from_millis(250));
+            running.child.kill().unwrap();
+            running.child.wait().unwrap();
+            running.child = launch(running.dir.path(), &address).0;
+        }
+    });
+    let answer = Http::new(&url).unwrap().send(&Request {
+        method: Method::Get,
+        path: format!("/v1/db/{DB}/records?space=1&limit=1000"),
+        token: Some(token),
+        body: Vec::new(),
+    });
+    let all: Value = serde_json::from_slice(&answer.unwrap().body).unwrap();
+    let records = all["records"].as_array().unwrap();
+    assert_eq!(records.len(), 360);
+    let moment = all["moment"].as_str().unwrap();
+    assert!(moment.ends_with(".180"), "{moment}");
+}
+
+/// `examples/infinite_db.py` beside a computer that syncs: they read the same.
+#[test]
+fn a_python_script_reads_and_saves() {
+    let python = |args: &[&str], token: &str, url: &str| {
+        let mut python = Command::new("python3");
+        python
+            .args(args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples"));
+        python
+            .env("INFINITE_DB_URL", url)
+            .env("INFINITE_DB_TOKEN", token);
+        python.env("PYTHONDONTWRITEBYTECODE", "1").output()
+    };
+    if python(&["-c", ""], "", "").is_err() {
+        eprintln!("skipped: no python3 here");
+        return;
+    }
+    let running = Running::start();
+    let run = |args: &[&str], token: &str| {
+        let done = python(args, token, &running.url).unwrap();
+        let err = String::from_utf8_lossy(&done.stderr).to_string();
+        (
+            String::from_utf8(done.stdout)
+                .unwrap()
+                .replace("\r\n", "\n"),
+            err,
+        )
+    };
+    let (ann, mut anns) = running.pc("ann");
+    let writer = running.admin(&["token", "script", &format!("{DB}:web"), "--spaces", "7"]);
+    let reader = running.admin(&["token", "sheet", &format!("{DB}:read"), "--kinds", "beam"]);
+    let script = format!(
+        r#"
+from infinite_db import Conflict, Database
+db = Database("{DB}")
+db.describe(7, "beam", "json", tags={{"1": "floor"}})
+beam = {{"space": 7, "kind": "beam", "value": {{"mark": "B1", "size": "W10x22"}}, "tags": {{"floor": 2}}}}
+saved = db.save([beam, dict(beam, value={{"mark": "B2", "size": "=W12x26"}})], note="from a script")
+b1 = db.record(saved[0]["id"])
+new = dict(beam, id=b1["id"], based_on=b1["revision"], value=dict(b1["value"], size="W10x30"))
+db.save([new])
+try:
+    db.save([new])
+    print("nobody was told")
+except Conflict as told:
+    assert told.current == db.record(b1["id"])["revision"]
+print(sorted((r["value"]["mark"], r["value"]["size"]) for r in db.records(7, "beam", tag="floor", value=2)))
+"#
+    );
+    let (out, err) = run(&["-c", &script], &writer);
+    assert_eq!(out, "[('B1', 'W10x30'), ('B2', '=W12x26')]\n", "{err}");
+
+    let (table, err) = run(&["infinite_db.py", DB, "7", "beam"], &reader);
+    let mut rows: Vec<&str> = table.lines().skip(1).collect();
+    rows.sort_by_key(|row| row.contains("B2"));
+    assert!(
+        table.starts_with("\u{feff}id,mark,size,floor\n"),
+        "{table}{err}"
+    );
+    assert!(rows[0].ends_with(",B1,W10x30,2") && rows[1].ends_with(",B2,'=W12x26,2"));
+    only(&mut anns).sync().unwrap();
+    for row in rows {
+        let (id, rest) = row.split_once(',').unwrap();
+        let id = infinite_db::NodeId::from_raw(u128::from_str_radix(id, 16).unwrap());
+        let claim = ann.fetch_latest(id, infinite_db::ReadView::Live).unwrap();
+        let value: Value = serde_json::from_slice(claim.payload()).unwrap();
+        let text = |name: &str| value[name].as_str().unwrap().to_string();
+        let size = text("size").replace('=', "'=");
+        assert_eq!(rest, format!("{},{size},2", text("mark")));
+    }
+    // Nothing of another kind, and no word that it is there.
+    save(&ann, 1, "private");
+    only(&mut anns).sync().unwrap();
+    let (out, _) = run(&["infinite_db.py", DB, "1", "note"], &reader);
+    assert_eq!(out, "\u{feff}id\n");
+
+    let logins = running.admin(&["logins"]);
+    assert!(
+        logins.contains(&format!("script  {DB}:web (a part)")),
+        "{logins}"
+    );
 }

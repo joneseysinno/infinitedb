@@ -13,6 +13,10 @@ infinite-db databases            the databases it has
 infinite-db create NAME          make a database
 infinite-db code WHO NAME...     let a computer in: prints a code that works once,
                                  within a day. NAME:read lets it only read
+infinite-db token WHO NAME:read  let a program without a copy in, such as a script
+                                 or Excel: prints what it signs in with. NAME:web
+                                 lets it save too. --spaces 1,2 and --kinds a,b
+                                 show it only those
 infinite-db logins               who can get in, and to what
 infinite-db revoke LOGIN-ID      shut a computer out, at once
 infinite-db backup               back up every database (every night by itself)
@@ -194,10 +198,19 @@ code() {
   echo "  infinite-db-sync enrol $(url) $made LOGIN-FILE"
 }
 
+token() {
+  local made
+  made=$(admin token "$@")
+  echo "Address: $(url)"
+  echo "Token:   $made"
+  echo "Keep it like a password. It is not shown again, and works until you revoke it."
+}
+
 case "$1" in
   status) status ;;
   databases | create | logins | revoke | recovered) admin "$@" ;;
   code) shift; code "$@" ;;
+  token) shift; token "$@" ;;
   backup) alone; backup_all ;;
   restore) alone; restore "${2:-}" ;;
   after-snapshot) alone; after_snapshot ;;

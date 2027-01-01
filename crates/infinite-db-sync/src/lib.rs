@@ -31,6 +31,7 @@ mod error;
 pub mod files;
 pub mod journal;
 mod link;
+pub mod meaning;
 pub mod protocol;
 mod transport;
 pub mod wire;

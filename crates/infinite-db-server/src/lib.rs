@@ -13,6 +13,7 @@ mod hosted;
 pub mod http;
 mod limits;
 mod server;
+mod web;
 
 pub use hosted::Hosted;
 pub use server::{Answer, Options, Refusal, Server, restore};

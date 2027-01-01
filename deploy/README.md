@@ -39,6 +39,10 @@ infinite-db code "Ann's laptop" project-1042
 The code works once, within a day. What Ann types is printed with it. Her computer
 gets a login of its own, and `infinite-db revoke` shuts out that computer alone.
 
+A script, Excel or a program in another language needs no copy of its own. Give it a
+token: `infinite-db token "Beam list" project-1042:read`. What it can ask is in
+[WEB.md](../crates/infinite-db-server/WEB.md).
+
 `infinite-db help` lists the rest.
 
 ## When things go wrong
