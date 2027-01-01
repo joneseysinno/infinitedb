@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Try the whole kit on this machine, with a real server and real clients. It
-# needs Docker, root, free ports 80 and 443, and the programs:
+# needs Docker, root, and the programs:
 #
 #   cargo build --release -p infinite-db-server -p infinite-db-sync --bins --example notes
 #   sudo bash deploy/test.sh
@@ -13,6 +13,9 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 export IDB_TEST=infinite-db-server:next IDB_IMAGE=infinite-db-server:test IDB_HOME=$work/home IDB_STORE=$work/store
 export IDB_KEEP_BACKUPS=2 IDB_WAIT=20
+# Something else may have 80 and 443: on some of GitHub's machines, 443 is taken.
+export IDB_HTTP_PORT=18080 IDB_HTTPS_PORT=18443
+url=http://localhost:18080
 sync=$PWD/target/release/infinite-db-sync
 
 clean() {
@@ -29,11 +32,11 @@ bad() { echo "$*" >&2; exit 1; }
 join() {
   local code
   code=$(infinite-db code "$1" shared | sed -n 's/^Code: //p')
-  "$sync" enrol http://localhost "$code" "$work/$1.login"
+  "$sync" enrol "$url" "$code" "$work/$1.login"
 }
 note() { target/release/examples/notes "$work/$1" "$2" >/dev/null; }
 has() { grep -qx "$2" <<< "$(target/release/examples/notes "$work/$1")" || bad "$1 does not have: $2"; }
-sync() { "$sync" sync http://localhost "$work/$1.login" shared "$work/$1"; }
+sync() { "$sync" sync "$url" "$work/$1.login" shared "$work/$1"; }
 
 build() {
   cp target/release/infinite-db-server deploy/
@@ -46,7 +49,7 @@ IDB_HOST=http://localhost bash deploy/setup.sh
 [ "$(stat -c %a "$IDB_STORE/admin/admin.login")" = 600 ] || bad "others can read the login"
 
 step "A stranger gets nothing, and the server cannot be reached around Caddy"
-[ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/v1/admin/databases)" = 401 ] || bad "no 401"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/v1/admin/databases")" = 401 ] || bad "no 401"
 ! curl -s -m 3 http://localhost:8420/ || bad "port 8420 is open"
 
 step "Two computers share saves and a file through it"
@@ -58,8 +61,8 @@ sync ann
 sync bob
 has bob "from ann"
 head -c 20000000 /dev/urandom > "$work/plan.pdf"
-id=$("$sync" put http://localhost "$work/ann.login" shared "$work/ann" "$work/plan.pdf")
-"$sync" get http://localhost "$work/bob.login" shared "$work/bob" "$id" "$work/copy.pdf"
+id=$("$sync" put "$url" "$work/ann.login" shared "$work/ann" "$work/plan.pdf")
+"$sync" get "$url" "$work/bob.login" shared "$work/bob" "$id" "$work/copy.pdf"
 cmp "$work/plan.pdf" "$work/copy.pdf"
 
 step "Backups, and only the newest two are kept"
@@ -112,7 +115,7 @@ infinite-db wait
 step "HTTPS"
 infinite-db address localhost
 for _ in $(seq 30); do
-  https=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/v1/admin/databases || true)
+  https=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:18443/v1/admin/databases || true)
   [ "$https" != 401 ] || break
   sleep 1
 done
