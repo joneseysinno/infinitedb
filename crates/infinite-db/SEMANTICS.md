@@ -2256,3 +2256,14 @@ commit was whole. `InfiniteDb::assert_claims` and a merge now give all their cla
 one time and tell them apart by their sequence, so one writer's are all newer
 (D-050-93). Claims queued by separate calls still have separate times: a session may
 have read something in between.
+
+### D-050-101 — Commits can be listed and read one by one
+
+Imported one commit at a time, a history is the same on every copy: `cut_for_revision`
+shows each save as it was. A page of the feed cannot be sent that way, because it may
+end inside a commit, and several commits in one import become one.
+`Database::commits_from` gives the spans of the commit log in order, and
+`Database::commit_claims` exactly the claims of one. A position in that list is good
+until the database closes, because recovery may order commits that overlapped in
+another way. What has to remember a place for longer keeps its own list of spans, as
+`infinite-db-sync` does.

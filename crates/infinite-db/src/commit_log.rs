@@ -74,7 +74,8 @@ enum Cmd {
     Rewrite(Vec<CommitRecord>, mpsc::Sender<io::Result<()>>),
     Find(SessionId, RevisionId, mpsc::Sender<Option<CommitRecord>>),
     Records(mpsc::Sender<Vec<CommitRecord>>),
-    Spans(mpsc::Sender<Vec<Span>>),
+    /// The spans of the records from a position on.
+    Spans(usize, mpsc::Sender<Vec<Span>>),
     VectorsAt(Vec<usize>, mpsc::Sender<Vec<VersionVector>>),
     Shutdown,
 }
@@ -186,8 +187,13 @@ impl CommitLog {
 
     /// The revisions each record covers, in commit order.
     pub(crate) fn spans(&self) -> io::Result<Vec<Span>> {
+        self.spans_from(0)
+    }
+
+    /// [`Self::spans`] without the first `skip`.
+    pub(crate) fn spans_from(&self, skip: usize) -> io::Result<Vec<Span>> {
         let (done_tx, done_rx) = mpsc::channel();
-        self.send(Cmd::Spans(done_tx))?;
+        self.send(Cmd::Spans(skip, done_tx))?;
         done_rx.recv().map_err(|_| broken())
     }
 
@@ -313,9 +319,10 @@ impl Worker for LogWorker {
                 let out = records_to_public(records);
                 let _ = done.send(out);
             }
-            Cmd::Spans(done) => {
+            Cmd::Spans(skip, done) => {
                 let out = records
                     .iter()
+                    .skip(skip)
                     .map(|record| (record.session, record.first, record.last))
                     .collect();
                 let _ = done.send(out);

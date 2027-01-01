@@ -267,6 +267,34 @@ impl FeedIndex {
         }))
     }
 
+    /// Keys of `session` from `first` to `last`, both included, in order.
+    /// `Err` when some of them may be behind the retention floor.
+    pub(crate) fn within(
+        &self,
+        session: SessionId,
+        first: RevisionId,
+        last: RevisionId,
+    ) -> Result<Vec<FeedEntry>, VersionVector> {
+        let floor = self.floor.get(&session.0);
+        if floor.is_some_and(|floor| first <= *floor) {
+            return Err(self.floor_vector());
+        }
+        let before = match first.stamp().pack().checked_sub(1) {
+            Some(packed) => RevisionId::from_stamp(crate::hlc::HlcStamp::unpack(packed)),
+            None => RevisionId::ZERO,
+        };
+        let held = self.by_session.get(&session.0).into_iter();
+        let mut entries: Vec<FeedEntry> = held
+            .flat_map(|revisions| revisions.after(before).take_while(|at| at.revision <= last))
+            .collect();
+        if let Some(saved) = &self.saved {
+            entries.extend(saved.feed_within(session, before, last));
+            entries.sort_by_key(|entry| entry.revision);
+            entries.dedup_by_key(|entry| entry.revision);
+        }
+        Ok(entries)
+    }
+
     /// Keys the cut admits, in feed order. This is the stored feed, not a
     /// second copy rebuilt from every shard.
     pub fn admitted(&self, admits: impl Fn(SessionId, RevisionId) -> bool) -> Vec<FeedEntry> {

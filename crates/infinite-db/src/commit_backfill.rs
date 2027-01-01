@@ -34,6 +34,14 @@ pub struct CommitSpan {
 }
 
 impl CommitSpan {
+    fn from_span((session, first, last): crate::scope_commit::Span) -> Self {
+        Self {
+            session,
+            first,
+            last,
+        }
+    }
+
     pub fn covers(&self, session: SessionId, revision: RevisionId) -> bool {
         self.session == session && self.first <= revision && revision <= self.last
     }
@@ -72,6 +80,19 @@ impl Database {
             .collect();
         out.sort_unstable();
         Ok(out)
+    }
+
+    /// The commits after the first `position`, in the order they were made
+    /// (D-050-101). Start at 0, and add the length of each answer to go on.
+    /// An import is one commit for each writer it brought new claims of.
+    ///
+    /// A position is good until the database closes: after a crash, commits
+    /// that overlapped may come in another order. To remember a place for
+    /// longer, keep the commits themselves. [`Self::record_past_commits`]
+    /// moves positions too.
+    pub fn commits_from(&self, position: usize) -> Result<Vec<CommitSpan>, EngineError> {
+        let spans = self.commits.spans_from(position)?;
+        Ok(spans.into_iter().map(CommitSpan::from_span).collect())
     }
 
     /// Where the unrecorded commits probably began and ended: a new one
@@ -157,15 +178,7 @@ impl Database {
     }
 
     fn recorded_spans(&self) -> Result<Vec<CommitSpan>, EngineError> {
-        let spans = self.commits.spans()?;
-        Ok(spans
-            .into_iter()
-            .map(|(session, first, last)| CommitSpan {
-                session,
-                first,
-                last,
-            })
-            .collect())
+        self.commits_from(0)
     }
 
     fn check_past_commits(&self, spans: &[CommitSpan]) -> Result<(), EngineError> {

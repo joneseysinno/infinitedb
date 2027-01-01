@@ -803,6 +803,37 @@ impl Saved {
         })
     }
 
+    /// The feed's entries of `session` after `before`, up to `last`. Not in
+    /// order.
+    pub fn feed_within(
+        &self,
+        session: SessionId,
+        before: RevisionId,
+        last: RevisionId,
+    ) -> Vec<FeedEntry> {
+        let mut out = Vec::new();
+        let prefix = session.0.to_be_bytes();
+        let from = [&prefix[..], &revision_bytes(before)].concat();
+        for part in self.bases().flat_map(|base| &base.parts) {
+            let newest = part.catalogue.summary().newest.get(&session.0);
+            if newest.is_none_or(|newest| *newest <= before) {
+                continue;
+            }
+            out.extend(part.read(FEED, &from, |key, value, out| {
+                if !key.starts_with(&prefix) {
+                    return Ok(false);
+                }
+                let entry = feed_of(key, value)?;
+                let within = entry.revision <= last;
+                if within && entry.revision > before {
+                    out.push(entry);
+                }
+                Ok(within)
+            }));
+        }
+        out
+    }
+
     /// The feed's entries that are newer than what `seen` says of their
     /// session. Not in order.
     pub fn feed_after(&self, seen: impl Fn(SessionId) -> RevisionId) -> Vec<FeedEntry> {

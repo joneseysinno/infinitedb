@@ -6,6 +6,8 @@ members = [
     "crates/infinite-db-reader",
     "crates/infinite-db-ifcbench",
     "crates/infinite-db-stress",
+    "crates/infinite-db-sync",
+    "crates/infinite-db-server",
 ]
 default-members = [
     "crates/infinite-db",

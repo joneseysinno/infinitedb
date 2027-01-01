@@ -94,6 +94,10 @@ such as one on a laptop, create a new database and fill it with `export_batch` a
 
 ## Working offline
 
+[`infinite-db-sync`](../crates/infinite-db-sync) and
+[`infinite-db-server`](../crates/infinite-db-server) do what this section describes,
+with the transport and the checks. Read on to do it yourself.
+
 1. The laptop has a database of its own, created there.
 2. When there is a connection, each side sends `export_batch` and the other calls
    `import_batch`. Sending something twice does no harm.
