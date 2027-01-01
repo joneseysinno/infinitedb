@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use common::{World, latest, note};
+use infinite_db::replica::ReplicaId;
 use infinite_db::{Claim, CommitNote, Database, InfiniteDb, StoredNote};
 use infinite_db_sync::protocol::{Access, Login, NewCode};
 use infinite_db_sync::{Choice, Link, Method, Remote, SharedJournal, SyncError};
@@ -46,7 +47,12 @@ impl Choice for Part {
         Ok(sent)
     }
 
-    fn receive(&mut self, _: &Database, save: Vec<Claim>) -> Result<Vec<Claim>, SyncError> {
+    fn receive(
+        &mut self,
+        _: &Database,
+        _: ReplicaId,
+        save: Vec<Claim>,
+    ) -> Result<Vec<Claim>, SyncError> {
         Ok(save
             .into_iter()
             .filter(|c| StoredNote::from_claim(c).is_some() || self.has(c))

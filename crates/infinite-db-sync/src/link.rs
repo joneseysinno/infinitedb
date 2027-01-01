@@ -30,9 +30,15 @@ pub trait Choice: Send {
     /// what is answered, only what was written here is sent.
     fn send(&mut self, db: &Database, save: Vec<Claim>) -> Result<Vec<Claim>, SyncError>;
 
-    /// A save that came: the claims of it to store. What is left out is not
-    /// asked for again.
-    fn receive(&mut self, db: &Database, save: Vec<Claim>) -> Result<Vec<Claim>, SyncError>;
+    /// A save that came, and who wrote it: the claims of it to store. What is
+    /// left out is not asked for again. The server has made sure that `from`
+    /// wrote it, unless it was put back from a backup since.
+    fn receive(
+        &mut self,
+        db: &Database,
+        from: ReplicaId,
+        save: Vec<Claim>,
+    ) -> Result<Vec<Claim>, SyncError>;
 }
 
 /// The journal of a local database that several links share.
@@ -477,7 +483,11 @@ impl Link {
             for save in page.saves {
                 let mut save = Save::decode(&save)?;
                 if let Some(choice) = &mut self.choice {
-                    save.claims = choice.receive(self.db.inner(), save.claims)?;
+                    let writer = save.claims.first();
+                    let writer = writer.and_then(|claim| save.writers.get(&claim.session()));
+                    let from = writer
+                        .ok_or_else(|| SyncError::Protocol("a save without its writer".into()))?;
+                    save.claims = choice.receive(self.db.inner(), from.replica, save.claims)?;
                 }
                 if !save.claims.is_empty() {
                     save.import(self.db.inner(), source)?;
