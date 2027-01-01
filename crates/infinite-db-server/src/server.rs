@@ -13,7 +13,8 @@ use infinite_db_sync::files::{
 };
 use infinite_db_sync::protocol::{
     Access, BackupMade, ChangeDatabase, ChangeLogin, Code, CodeMade, DatabaseInfo, DbInfo, Enrol,
-    ErrorBody, Id, Limits, Login, LoginInfo, NewCode, NewDatabase, is_db_name,
+    ErrorBody, Guest, Id, Invite, Limits, Login, LoginInfo, NewCode, NewDatabase, group,
+    is_db_name,
 };
 use infinite_db_sync::wire::Push;
 use serde::Serialize;
@@ -405,8 +406,85 @@ impl Server {
     fn access(&self, login: &str, name: &str) -> Result<(LoginRecord, Access), Refusal> {
         let control = self.control();
         let record = control.login(login).ok_or_else(Refusal::unauthorized)?;
-        let access = record.databases.get(name).ok_or_else(Refusal::not_found)?;
+        let access = record.access(name).ok_or_else(Refusal::not_found)?;
         Ok((record.clone(), access.clone()))
+    }
+
+    /// `login` may make databases under this name, and let others into it.
+    fn manages(&self, login: &str, name: &str) -> Result<(), Refusal> {
+        let control = self.control();
+        let record = control.login(login).ok_or_else(Refusal::unauthorized)?;
+        match record.manages(name) {
+            true => Ok(()),
+            // It does not say whether there is such a database.
+            false => Err(match record.access(name) {
+                Some(_) => Refusal::forbidden(),
+                None => Refusal::not_found(),
+            }),
+        }
+    }
+
+    fn open_to(&self, login: &str) -> Result<Answer, Refusal> {
+        let control = self.control();
+        let record = control.login(login).ok_or_else(Refusal::unauthorized)?;
+        let names = control.databases.iter();
+        let names = names.filter(|name| record.access(name).is_some()).cloned();
+        let all: Vec<_> = names.map(|name| DatabaseInfo { name }).collect();
+        Ok(Answer::json(&all))
+    }
+
+    fn make(&self, login: &str, name: &str) -> Result<Answer, Refusal> {
+        self.manages(login, name)?;
+        self.create(name)?;
+        Ok(Answer::json(&serde_json::json!({})))
+    }
+
+    fn invite(&self, login: &str, name: &str, body: &[u8]) -> Result<Answer, Refusal> {
+        self.manages(login, name)?;
+        let invite: Invite = parse(body)?;
+        let access = Access {
+            write: invite.write,
+            ..Access::default()
+        };
+        let now = self.now_ms();
+        let expires_ms = now.saturating_add(invite.valid_for_ms.unwrap_or(DAY_MS).min(30 * DAY_MS));
+        let grant = NewCode {
+            name: invite.name,
+            databases: [(name.to_string(), access)].into(),
+            admin: false,
+            replaces: None,
+            valid_for_ms: None,
+        };
+        let code = self.change(|control| {
+            check_databases(control, grant.databases.keys())?;
+            Ok(control.add_code(grant, now, expires_ms))
+        })?;
+        Ok(Answer::json(&CodeMade { code, expires_ms }))
+    }
+
+    fn guests(&self, login: &str, name: &str) -> Result<Answer, Refusal> {
+        self.manages(login, name)?;
+        let control = self.control();
+        let logins = control.logins.iter().filter(|(_, login)| !login.revoked);
+        let guests = logins.filter_map(|(id, login)| {
+            let access = login.databases.get(name)?;
+            Some(Guest {
+                id: id.clone(),
+                name: login.name.clone(),
+                write: access.write,
+            })
+        });
+        Ok(Answer::json(&guests.collect::<Vec<_>>()))
+    }
+
+    fn shut_out(&self, login: &str, name: &str, guest: &str) -> Result<Answer, Refusal> {
+        self.manages(login, name)?;
+        self.change(|control| {
+            let guest = control.logins.get_mut(guest);
+            let was = guest.and_then(|guest| guest.databases.remove(name));
+            was.map(|_| ()).ok_or_else(Refusal::not_found)
+        })?;
+        Ok(Answer::json(&serde_json::json!({})))
     }
 
     /// The number of saves in `name`, and when it changes.
@@ -467,7 +545,14 @@ impl Server {
     ) -> Result<Answer, Refusal> {
         let parts: Vec<&str> = path.split('/').skip(1).collect();
         match (method, &parts[..]) {
+            (Method::Get, ["v1", "db"]) => self.open_to(login),
             (Method::Get, ["v1", "db", name]) => self.info(login, name),
+            (Method::Put, ["v1", "db", name]) => self.make(login, name),
+            (Method::Post, ["v1", "db", name, "codes"]) => self.invite(login, name, body),
+            (Method::Get, ["v1", "db", name, "logins"]) => self.guests(login, name),
+            (Method::Delete, ["v1", "db", name, "logins", guest]) => {
+                self.shut_out(login, name, guest)
+            }
             (Method::Post, ["v1", "db", name, "saves"]) => self.push(login, name, body),
             (Method::Get, ["v1", "db", name, "saves"]) => self.pull(login, name, query),
             (Method::Put, ["v1", "db", name, "files", hash]) => {
@@ -708,7 +793,7 @@ fn check_databases<'a>(
     control: &Control,
     mut names: impl Iterator<Item = &'a String>,
 ) -> Result<(), Refusal> {
-    match names.find(|name| !control.databases.contains(*name)) {
+    match names.find(|name| !control.databases.contains(*name) && group(name).is_none()) {
         Some(name) => Err(Refusal::new(
             Code::NotFound,
             format!("there is no database {name}"),

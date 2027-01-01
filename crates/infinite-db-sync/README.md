@@ -29,6 +29,22 @@ for (name, outcome) in connector.sync_all() {
 - **Files.** `put_file` and `get_file` carry the bytes. Which files to fetch, and
   where to keep them, is up to the program.
 
+## One local database, several on the server
+
+A program may keep everything in one database here and have parts of it in
+databases of their own on the server, for example one for each project, so that a
+project can be shared without the rest. Open each link with `Link::open_part` and
+give it a `Choice`, which the program writes:
+
+- **`send`** is given each save and answers which claims of it belong in that
+  part. It may add earlier claims, for a record that joins the part later.
+- **`receive`** is given each save that comes and answers which claims to store.
+  Refuse there whatever the part should not touch: others can write to it.
+
+All links of one database share one `SharedJournal`, and each has a folder of its
+own. Only what this computer wrote is sent, so what came for one part never goes
+on to another. A save that is in several parts is one save in each.
+
 ## What it takes care of
 
 - **A save travels whole**, is stored whole, and is one save in the history of

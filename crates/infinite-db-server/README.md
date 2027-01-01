@@ -22,6 +22,20 @@ and within a day. Programs can do the same over HTTP: the requests are listed in
 Caddy, on the same machine, and let nothing else reach it. [`deploy`](../../deploy)
 does that, with backups and updates, on one small server.
 
+## Letting a company look after its own
+
+A name that ends in `-*` is a group: every database whose name starts so, those
+made later too.
+
+```sh
+infinite-db-server admin https://sync.example.com admin.login code "Acme's office" 'acme-*'
+```
+
+A login that may write a group can, without an administrator, make databases in
+it (`PUT /v1/db/acme-project-7`), let somebody into one of them
+(`POST /v1/db/acme-project-7/codes`), list who was let in, and shut them out. It
+cannot see that other databases exist.
+
 ## What it checks
 
 1. **One login per computer or program.** The server keeps a digest of the secret.
