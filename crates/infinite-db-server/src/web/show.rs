@@ -1,0 +1,169 @@
+//! Payloads as JSON.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ciborium::Value as Cbor;
+use infinite_db_sync::meaning::{Fields, Format, Meaning};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+
+use super::EXACT;
+
+/// The most CBOR that is put into words. In memory it takes many times its
+/// size, so a larger payload is shown as its bytes.
+const MAX_CBOR: usize = 1 << 20;
+
+pub(super) fn base64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub(super) fn from_base64(text: &str) -> Option<Vec<u8>> {
+    STANDARD.decode(text).ok()
+}
+
+/// `payload` as `meaning` reads it. `None` when it does not.
+pub(super) fn value(payload: &[u8], meaning: &Meaning) -> Option<Box<RawValue>> {
+    let payload = payload.get(meaning.skip..)?;
+    match meaning.format? {
+        // As it was written: no number loses a digit here.
+        Format::Json => serde_json::from_slice(payload).ok(),
+        Format::Text => raw(&std::str::from_utf8(payload).ok()?),
+        Format::Cbor if payload.len() > MAX_CBOR => None,
+        Format::Cbor => {
+            let mut rest = payload;
+            let value: Cbor = ciborium::from_reader(&mut rest).ok()?;
+            let value = named(
+                value,
+                Some(&meaning.fields).filter(|fields| !fields.is_empty()),
+            )?;
+            rest.is_empty().then(|| raw(&value))?
+        }
+    }
+}
+
+pub(super) fn raw(value: &impl serde::Serialize) -> Option<Box<RawValue>> {
+    serde_json::value::to_raw_value(value).ok()
+}
+
+fn whole(n: i128) -> Value {
+    match (u64::try_from(n), i64::try_from(n)) {
+        (Ok(n), _) if n <= EXACT => n.into(),
+        (_, Ok(n)) if n.unsigned_abs() <= EXACT => n.into(),
+        _ => n.to_string().into(),
+    }
+}
+
+/// `None` for what JSON has no place for.
+fn named(value: Cbor, fields: Option<&Fields>) -> Option<Value> {
+    let field = |at: String, value: Cbor| {
+        let Some(known) = fields.and_then(|fields| fields.get(&at)) else {
+            return Some((at, named(value, None)?));
+        };
+        let inner = Some(&known.fields).filter(|fields| !fields.is_empty());
+        let value = match value {
+            Cbor::Array(items) if known.list => {
+                let items = items.into_iter().map(|item| named(item, inner));
+                Value::Array(items.collect::<Option<_>>()?)
+            }
+            value => named(value, inner)?,
+        };
+        Some((known.name.clone(), value))
+    };
+    Some(match value {
+        Cbor::Integer(n) => whole(n.into()),
+        Cbor::Bytes(bytes) => serde_json::json!({ "bytes": base64(&bytes) }),
+        // JSON has no NaN and no infinity.
+        Cbor::Float(n) if !n.is_finite() => n.to_string().into(),
+        Cbor::Float(n) => n.into(),
+        Cbor::Text(text) => text.into(),
+        Cbor::Bool(b) => b.into(),
+        Cbor::Null => Value::Null,
+        Cbor::Tag(_, inner) => named(*inner, fields)?,
+        Cbor::Array(items) if fields.is_some() => {
+            let items = items.into_iter().enumerate();
+            let items = items.map(|(at, item)| field(at.to_string(), item));
+            Value::Object(items.collect::<Option<Map<_, _>>>()?)
+        }
+        Cbor::Array(items) => {
+            let items = items.into_iter().map(|item| named(item, None));
+            Value::Array(items.collect::<Option<_>>()?)
+        }
+        Cbor::Map(entries) => {
+            let entries = entries.into_iter().map(|(key, value)| match key {
+                Cbor::Text(key) => field(key, value),
+                Cbor::Integer(key) => field(i128::from(key).to_string(), value),
+                _ => None,
+            });
+            Value::Object(entries.collect::<Option<Map<_, _>>>()?)
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cbor(value: &Cbor) -> Vec<u8> {
+        let mut out = vec![0xC5, 1];
+        ciborium::into_writer(value, &mut out).unwrap();
+        out
+    }
+
+    fn text(text: &str) -> Cbor {
+        Cbor::Text(text.into())
+    }
+
+    #[test]
+    fn numbered_fields_get_their_names() {
+        let meaning = Meaning::of(Format::Cbor)
+            .skipping(2)
+            .field("0", "name")
+            .list("1", "props", [("0", "key"), ("1", "value")])
+            .part("2", "shape", [("0", "size")]);
+        let prop = Cbor::Array(vec![text("grade"), text("A992")]);
+        let record = Cbor::Array(vec![
+            text("B1"),
+            Cbor::Array(vec![prop]),
+            Cbor::Map(vec![(Cbor::Integer(0.into()), text("W10x22"))]),
+            Cbor::Integer(u64::MAX.into()),
+            Cbor::Float(f64::NAN),
+            Cbor::Bytes(vec![1]),
+        ]);
+        let shown = value(&cbor(&record), &meaning).unwrap();
+        let shown: Value = serde_json::from_str(shown.get()).unwrap();
+        let expected = serde_json::json!({
+            "name": "B1",
+            "props": [{"key": "grade", "value": "A992"}],
+            "shape": {"size": "W10x22"},
+            "3": "18446744073709551615",
+            "4": "NaN",
+            "5": {"bytes": "AQ=="},
+        });
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn what_does_not_read_is_not_guessed() {
+        let meaning = Meaning::of(Format::Cbor).skipping(2);
+        let good = cbor(&text("a"));
+        assert!(value(&good, &meaning).is_some());
+        assert!(value(&[&good[..], &[0]].concat(), &meaning).is_none());
+        assert!(value(&good[..3], &meaning).is_none());
+        assert!(value(&good[..1], &meaning).is_none());
+        // A list in a list, a million deep, and one that says it is endless.
+        assert!(value(&[0x81; 1 << 20], &meaning).is_none());
+        let huge = [0xC5, 1, 0x9b, 0x7f, 255, 255, 255, 255, 255, 255, 255];
+        assert!(value(&huge, &meaning).is_none());
+        for meaning in [Meaning::of(Format::Json), Meaning::of(Format::Text)] {
+            assert!(value(&[0xff], &meaning).is_none());
+        }
+    }
+
+    #[test]
+    fn json_keeps_every_digit() {
+        let meaning = Meaning::of(Format::Json);
+        let written = br#"{"a":0.1000000000000000055,"b":12345678901234567890123}"#;
+        assert_eq!(value(written, &meaning).unwrap().get().as_bytes(), written);
+    }
+}

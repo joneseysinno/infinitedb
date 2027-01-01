@@ -283,6 +283,7 @@ fn a_login_for_a_part_stays_in_it() {
 
     let part = Access {
         write: true,
+        web: false,
         spaces: Some([1].into()),
         kinds: None,
     };

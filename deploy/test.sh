@@ -135,3 +135,11 @@ infinite-db revoke "$(infinite-db logins | awk '$2 == "bob" { print $1 }')"
 note ann "still here"
 sync ann
 infinite-db status
+
+step "A script reads the records, until it is shut out"
+token=$(infinite-db token script shared:read | sed -n 's/^Token: *//p')
+ask() { curl -s -H "Authorization: Bearer $token" "$@" "$url/v1/db/shared/records?space=1"; }
+ask | grep -q '"records":\[' || bad "no records: $(ask)"
+! infinite-db token script shared 2>/dev/null || bad "a token that does not say what it is for"
+infinite-db revoke "$(infinite-db logins | awk '$2 == "script" { print $1 }')"
+[ "$(ask -o /dev/null -w '%{http_code}')" = 401 ] || bad "the script still gets in"

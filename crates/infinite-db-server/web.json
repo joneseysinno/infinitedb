@@ -1,0 +1,1015 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "infinite-db over the web",
+  "version": "1",
+  "description": "Read and save records of a database on an infinite-db-server, as JSON. For programs without a database of their own. Nothing is ever overwritten: a save adds a revision, and every earlier moment can still be read. Requests in `/v1` keep their meaning. Answers may get more fields, so pass over those you do not know."
+ },
+ "security": [
+  {
+   "login": []
+  }
+ ],
+ "paths": {
+  "/v1/db/{db}/records": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "listRecords",
+    "summary": "Records of a space, by id.",
+    "parameters": [
+     {
+      "name": "space",
+      "in": "query",
+      "description": "Which space. Every record is in one.",
+      "schema": {
+       "type": "integer"
+      },
+      "required": true
+     },
+     {
+      "name": "kind",
+      "in": "query",
+      "description": "Only of this kind.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "tag",
+      "in": "query",
+      "description": "Only those with this tag: a number, or its name if `kind` is given. Needs `value`.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "value",
+      "in": "query",
+      "description": "The value of the tag.",
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "after",
+      "in": "query",
+      "description": "The `next` of the answer before. Give its `moment` as `at` too, and nothing comes twice or is missed.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "description": "100 when left out.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Records, and `next` when there are more.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Records"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/records/{id}": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getRecord",
+    "summary": "One record. A deleted one has `deleted`. One that the login may not see is answered like one that never was.",
+    "parameters": [
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The record.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "moment": {
+           "$ref": "#/components/schemas/Moment"
+          },
+          "record": {
+           "$ref": "#/components/schemas/Record"
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/records/{id}/history": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getHistory",
+    "summary": "Every revision of a record, newest first.",
+    "parameters": [
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "skip",
+      "in": "query",
+      "description": "The `next` of the answer before.",
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "description": "100 when left out.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The revisions.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Records"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/records/{id}/links": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getLinks",
+    "summary": "The records that link to this one.",
+    "parameters": [
+     {
+      "name": "kind",
+      "in": "query",
+      "description": "Only of this kind.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "after",
+      "in": "query",
+      "description": "The `next` of the answer before. Give its `moment` as `at` too, and nothing comes twice or is missed.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "description": "100 when left out.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Records, and `next` when there are more.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Records"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/records/{id}/around": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getAround",
+    "summary": "A record and everything attached to it, in one request. One step goes from a record to those it links to and those that link to it.",
+    "parameters": [
+     {
+      "name": "depth",
+      "in": "query",
+      "description": "How many steps; 2 when left out. From a beam, 1 is its connections, and 2 is also what they connect to.",
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 6
+      }
+     },
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "description": "1000 when left out.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 10000
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Records, nearest first, each with its `distance`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "moment": {
+           "$ref": "#/components/schemas/Moment"
+          },
+          "records": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Record"
+           }
+          },
+          "truncated": {
+           "type": "boolean",
+           "description": "There is more within this distance than fits."
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/kinds": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "listKinds",
+    "summary": "What the kinds of records in a space mean, as far as their programs wrote it down.",
+    "parameters": [
+     {
+      "name": "space",
+      "in": "query",
+      "description": "Which space. Every record is in one.",
+      "schema": {
+       "type": "integer"
+      },
+      "required": true
+     },
+     {
+      "name": "at",
+      "in": "query",
+      "description": "Read as it was then: the `moment` of an earlier answer, or a time in Unix milliseconds. A time means all saves before the first one dated later. Left out: now.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The descriptions.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "moment": {
+           "$ref": "#/components/schemas/Moment"
+          },
+          "kinds": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Kind"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/changes": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "save",
+    "summary": "Save changes: all of them, or none when one is refused. For a login that was given `web`.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "changes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+         "retry_key": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Any text that is new for each save. When no answer comes, send the same request again with the same key: it is saved once, and both are answered the same. Use one always."
+         },
+         "note": {
+          "type": "string",
+          "description": "Why, for people who read the history. About 500 bytes."
+         },
+         "changes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+           "$ref": "#/components/schemas/Change"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Saved, and on the disk.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "moment": {
+           "$ref": "#/components/schemas/Moment"
+          },
+          "saved": {
+           "type": "array",
+           "description": "In the order of `changes`.",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "$ref": "#/components/schemas/Id"
+             },
+             "revision": {
+              "type": "string",
+              "description": "Base the next change of the record on this."
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/db/{db}/kinds/{kind}": {
+   "parameters": [
+    {
+     "name": "db",
+     "in": "path",
+     "required": true,
+     "description": "The name of the database.",
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "kind",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "put": {
+    "operationId": "describeKind",
+    "summary": "Write down what the records of a kind mean. For a login that was given `web`.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "space": {
+          "$ref": "#/components/schemas/Wide"
+         },
+         "encoding": {
+          "enum": [
+           "json",
+           "utf-8",
+           "cbor"
+          ]
+         },
+         "skip": {
+          "type": "integer",
+          "description": "Bytes before the value."
+         },
+         "fields": {
+          "type": "object",
+          "description": "Names for numbered fields.",
+          "additionalProperties": {
+           "$ref": "#/components/schemas/Field"
+          }
+         },
+         "tags": {
+          "type": "object",
+          "description": "Names of tags, by number.",
+          "additionalProperties": {
+           "type": "string"
+          }
+         },
+         "description": {
+          "type": "string"
+         },
+         "owner": {
+          "type": "string"
+         },
+         "roles": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "direction": {
+          "enum": [
+           "free",
+           "directed",
+           "undirected"
+          ]
+         }
+        },
+        "required": [
+         "space",
+         "encoding"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Written down.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "default": {
+      "description": "What went wrong. `message` is for people, `code` for programs.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "login": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "Made by `infinite-db token WHO NAME:read` on the server."
+   }
+  },
+  "schemas": {
+   "Id": {
+    "type": "string",
+    "pattern": "^[0-9a-f]{32}$"
+   },
+   "Wide": {
+    "description": "A whole number of 64 bits. Above 9007199254740991 it is text, because many JSON readers would round it. Both are taken.",
+    "type": [
+     "integer",
+     "string"
+    ]
+   },
+   "Moment": {
+    "type": "string",
+    "description": "What the database was when this was read. Give it as `at` to read the same again, at any later time. Changes when the server was put back from a backup; then the code is `edition`."
+   },
+   "Tags": {
+    "type": "object",
+    "description": "Small numbers to search by. The keys are names where the kind's description has them, else numbers. Answers have the values as text.",
+    "additionalProperties": {
+     "$ref": "#/components/schemas/Wide"
+    }
+   },
+   "Link": {
+    "type": "object",
+    "required": [
+     "role",
+     "record"
+    ],
+    "properties": {
+     "role": {
+      "type": "string",
+      "description": "What the other record is to this one, such as `beam` or `support`."
+     },
+     "record": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "end": {
+      "enum": [
+       "tail",
+       "head"
+      ],
+      "description": "Only when the record is `directed`: from the tails to the heads."
+     },
+     "revision": {
+      "type": "string",
+      "description": "The link is to exactly this revision, and stays there when the record changes."
+     },
+     "tags": {
+      "$ref": "#/components/schemas/Tags"
+     }
+    }
+   },
+   "Record": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "space": {
+      "$ref": "#/components/schemas/Wide"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "revision": {
+      "type": "string",
+      "description": "Name of this state of the record, the same on every computer. Compare it, and do not take it apart."
+     },
+     "saved_ms": {
+      "type": "integer",
+      "description": "When, in Unix milliseconds, by the clock of who saved it."
+     },
+     "writer": {
+      "type": "string",
+      "description": "The database it was written in."
+     },
+     "deleted": {
+      "type": "boolean"
+     },
+     "state": {
+      "enum": [
+       "pending",
+       "blank"
+      ],
+      "description": "Instead of a value. `pending`: nobody has said yet. `blank`: left empty on purpose."
+     },
+     "denied": {
+      "type": "boolean",
+      "description": "The record says that there is no such thing."
+     },
+     "value": {
+      "description": "What it says, when its kind is described."
+     },
+     "bytes": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "What it says, when nobody described how to read it, or it does not read so."
+     },
+     "tags": {
+      "$ref": "#/components/schemas/Tags"
+     },
+     "directed": {
+      "type": "boolean"
+     },
+     "links": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Link"
+      }
+     },
+     "more": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "What else it has, that a change over the web does not keep."
+     },
+     "distance": {
+      "type": "integer"
+     }
+    }
+   },
+   "Records": {
+    "type": "object",
+    "properties": {
+     "moment": {
+      "$ref": "#/components/schemas/Moment"
+     },
+     "records": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Record"
+      }
+     },
+     "next": {
+      "type": "string",
+      "description": "Only when there are more."
+     }
+    }
+   },
+   "Change": {
+    "type": "object",
+    "required": [
+     "space",
+     "kind"
+    ],
+    "additionalProperties": false,
+    "description": "The record as it will be. What is left out is gone from it.",
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id",
+      "description": "Left out: a new record. It gets its id from the `retry_key`."
+     },
+     "space": {
+      "$ref": "#/components/schemas/Wide"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "based_on": {
+      "type": "string",
+      "description": "The `revision` that was read. When the record has another one by now, nothing is saved and the code is `conflict`. Left out: there is no such record yet."
+     },
+     "delete": {
+      "type": "boolean"
+     },
+     "value": {
+      "description": "For a kind described as `json`, or a text for one described as `utf-8`."
+     },
+     "bytes": {
+      "type": "string",
+      "contentEncoding": "base64"
+     },
+     "state": {
+      "enum": [
+       "pending",
+       "blank"
+      ]
+     },
+     "tags": {
+      "$ref": "#/components/schemas/Tags"
+     },
+     "directed": {
+      "type": "boolean"
+     },
+     "links": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Link"
+      }
+     },
+     "drop_more": {
+      "type": "boolean",
+      "description": "Save although the record has `more`, which is gone then."
+     }
+    }
+   },
+   "Field": {
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "about": {
+      "type": "string",
+      "description": "For people: what it says, and in which unit."
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": {
+       "$ref": "#/components/schemas/Field"
+      }
+     },
+     "list": {
+      "type": "boolean",
+      "description": "It is a list, and `fields` is about each item."
+     }
+    }
+   },
+   "Kind": {
+    "type": "object",
+    "properties": {
+     "space": {
+      "$ref": "#/components/schemas/Wide"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "encoding": {
+      "type": "string",
+      "description": "`json`, `utf-8` and `cbor` are read by the server. Others are shown as `bytes`."
+     },
+     "skip": {
+      "type": "integer",
+      "description": "Bytes before the value."
+     },
+     "fields": {
+      "type": "object",
+      "description": "Names for numbered fields.",
+      "additionalProperties": {
+       "$ref": "#/components/schemas/Field"
+      }
+     },
+     "tags": {
+      "type": "object",
+      "description": "Names of tags, by number.",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "description": {
+      "type": "string"
+     },
+     "owner": {
+      "type": "string"
+     },
+     "roles": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "direction": {
+      "enum": [
+       "free",
+       "directed",
+       "undirected"
+      ]
+     }
+    }
+   },
+   "Error": {
+    "type": "object",
+    "required": [
+     "code",
+     "message"
+    ],
+    "properties": {
+     "code": {
+      "type": "string",
+      "description": "Such as `conflict`, `not_found`, `outside_grant`, `forbidden`, `malformed`, `edition`, `slow_down` or `unavailable`."
+     },
+     "message": {
+      "type": "string"
+     },
+     "change": {
+      "type": "integer",
+      "description": "Which of the changes, from 0."
+     },
+     "current": {
+      "type": "string",
+      "description": "The revision that the record has now."
+     },
+     "retry_after_ms": {
+      "type": "integer"
+     }
+    }
+   }
+  }
+ }
+}

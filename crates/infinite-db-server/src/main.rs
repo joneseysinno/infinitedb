@@ -1,6 +1,6 @@
 //! The server as a program, and what its administrator does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +36,11 @@ From anywhere, as an administrator (URL such as https://sync.example.com):
   infinite-db-server admin URL LOGIN-FILE code WHO [NAME | NAME:read]...
       [--admin] [--replaces LOGIN-ID]
       Make a code that a computer trades for a login, once, within a day.
+  infinite-db-server admin URL LOGIN-FILE token WHO [NAME:read | NAME:web]...
+      [--spaces 1,2] [--kinds a,b]
+      Make a login for a program without a database of its own, and print what
+      it sends behind `Bearer `. With :web it may save too. It sees only the
+      spaces and kinds that are named, when there are some.
   infinite-db-server admin URL LOGIN-FILE revoke LOGIN-ID
 ";
 
@@ -142,6 +147,15 @@ fn put_back(data: &str, name: &str, backup: &str) -> Outcome {
     Ok(())
 }
 
+/// `NAME` to sync with, `NAME:read` or `NAME:web`.
+fn granted(arg: &str) -> (String, Access) {
+    match arg.rsplit_once(':') {
+        Some((name, "read")) => (name.to_string(), Access::read()),
+        Some((name, "web")) => (name.to_string(), Access::web()),
+        _ => (arg.to_string(), Access::write()),
+    }
+}
+
 fn admin(url: &str, login_file: &Path, args: &[&str]) -> Outcome {
     let login = serde_json::from_slice(&std::fs::read(login_file)?)?;
     let remote = Remote::connect(url, &login)?;
@@ -183,7 +197,11 @@ fn admin(url: &str, login_file: &Path, args: &[&str]) -> Outcome {
                 what.extend(login.revoked.then(|| "revoked".into()));
                 what.extend(login.admin.then(|| "administrator".into()));
                 for (name, access) in login.databases {
-                    let how = if access.write { "" } else { ":read" };
+                    let how = match (access.write, access.web) {
+                        (true, _) => "",
+                        (false, true) => ":web",
+                        (false, false) => ":read",
+                    };
                     let part = if access.is_whole() { "" } else { " (a part)" };
                     what.push(format!("{name}{how}{part}"));
                 }
@@ -196,13 +214,7 @@ fn admin(url: &str, login_file: &Path, args: &[&str]) -> Outcome {
             let count = rest.len();
             rest.retain(|arg| *arg != "--admin");
             let admin = rest.len() < count;
-            let databases: BTreeMap<String, Access> = rest
-                .iter()
-                .map(|arg| match arg.strip_suffix(":read") {
-                    Some(name) => (name.to_string(), Access::read()),
-                    None => (arg.to_string(), Access::write()),
-                })
-                .collect();
+            let databases = rest.iter().map(|arg| granted(arg)).collect();
             let code = NewCode {
                 name: who.to_string(),
                 databases,
@@ -212,6 +224,35 @@ fn admin(url: &str, login_file: &Path, args: &[&str]) -> Outcome {
             };
             let made: CodeMade = remote.call(Method::Post, "/v1/admin/codes", &code)?;
             println!("{}", made.code);
+        }
+        ["token", who, rest @ ..] => {
+            let mut rest = rest.to_vec();
+            let list = |text: &str| text.split(',').map(str::to_string).collect::<Vec<_>>();
+            let spaces = flag(&mut rest, "--spaces")?.map(list);
+            let spaces = spaces.map(|all| all.iter().map(|n| n.parse()).collect());
+            let spaces: Option<BTreeSet<u64>> = spaces.transpose()?;
+            let kinds = flag(&mut rest, "--kinds")?.map(list);
+            let kinds: Option<BTreeSet<String>> = kinds.map(|all| all.into_iter().collect());
+            let mut databases = BTreeMap::new();
+            for arg in rest {
+                let (name, mut access) = granted(arg);
+                if access.write {
+                    let why = "say what it may do, as in";
+                    return Err(format!("{arg}: {why} {arg}:read or {arg}:web").into());
+                }
+                access.spaces.clone_from(&spaces);
+                access.kinds.clone_from(&kinds);
+                databases.insert(name, access);
+            }
+            let code = NewCode {
+                name: who.to_string(),
+                databases,
+                admin: false,
+                replaces: None,
+                valid_for_ms: None,
+            };
+            let made: CodeMade = remote.call(Method::Post, "/v1/admin/codes", &code)?;
+            println!("{}", Remote::enrol(url, &made.code)?.token());
         }
         ["revoke", id] => {
             let path = format!("/v1/admin/logins/{id}");

@@ -22,6 +22,15 @@ and within a day. Programs can do the same over HTTP: the requests are listed in
 Caddy, on the same machine, and let nothing else reach it. [`deploy`](../../deploy)
 does that, with backups and updates, on one small server.
 
+## Programs without a database of their own
+
+A script, a spreadsheet or a program in another language reads and saves records as
+JSON, over the same address. [WEB.md](WEB.md) shows how.
+
+```sh
+infinite-db-server admin https://sync.example.com admin.login token "Beam list" project-1042:read
+```
+
 ## Letting a company look after its own
 
 A name that ends in `-*` is a group: every database whose name starts so, those
@@ -80,4 +89,5 @@ does not check in whose name a save is, so do not leave it that way.
 `three_computers` lets three computers edit at random, crash, lose answers and have
 wrong clocks, on a server that crashes too. `INFINITE_DB_SYNC_SEEDS=1-100` runs
 more of them. `attacks` sends what a forger would, `recovery` stops the server in
-the middle of things, and `network` runs the real program.
+the middle of things, and `network` runs the real program. `web` is for programs
+without a database: what they see, what they may not, and two that save at once.

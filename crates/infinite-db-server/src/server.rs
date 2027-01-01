@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use crate::control::{Control, LoginRecord};
 use crate::hosted::{self, Hosted, Sender, Step};
 use crate::limits::{Buckets, Rate};
+use crate::web;
 
 /// Databases one login may have made for one database here, one after another.
 const MAX_REPLICAS: usize = 1000;
@@ -110,11 +111,11 @@ impl Refusal {
         refusal
     }
 
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::new(Code::NotFound, "no such thing, or not for this login")
     }
 
-    fn forbidden() -> Self {
+    pub(crate) fn forbidden() -> Self {
         Self::new(Code::Forbidden, "this login may not do that")
     }
 
@@ -123,7 +124,12 @@ impl Refusal {
             Code::Unauthorized => 401,
             Code::NotFound => 404,
             Code::Forbidden | Code::ForeignWriter | Code::OutsideGrant => 403,
-            Code::Edition | Code::Copied | Code::ReplicaTaken | Code::Behind | Code::Twin => 409,
+            Code::Edition
+            | Code::Copied
+            | Code::ReplicaTaken
+            | Code::Behind
+            | Code::Twin
+            | Code::Conflict => 409,
             Code::TooLarge => 413,
             Code::SlowDown => 429,
             Code::Unavailable => 503,
@@ -153,7 +159,7 @@ pub struct Answer {
 }
 
 impl Answer {
-    fn json(value: &impl Serialize) -> Self {
+    pub(crate) fn json(value: &impl Serialize) -> Self {
         Self {
             status: 200,
             json: true,
@@ -231,7 +237,7 @@ pub fn restore(dir: &Path, name: &str, backup: &Path) -> Result<PathBuf, EngineE
     hosted::restore(&database_dir(dir, name), backup, (options.clock)())
 }
 
-fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
+pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
     serde_json::from_slice(body).map_err(|err| Refusal::new(Code::Malformed, err.to_string()))
 }
 
@@ -395,7 +401,7 @@ impl Server {
     pub(crate) fn body_limit(&self, path: &str) -> usize {
         let rest = path.strip_prefix("/v1/db/").unwrap_or_default();
         match rest.split('/').nth(1) {
-            Some("saves") => self.options.push_bytes,
+            Some("saves" | "changes") => self.options.push_bytes,
             Some("files") => self.options.file_bytes,
             _ => 1 << 20,
         }
@@ -559,6 +565,25 @@ impl Server {
                 self.put_file(login, name, hash, body)
             }
             (Method::Get, ["v1", "db", name, "files", hash]) => self.get_file(login, name, hash),
+            (Method::Get, ["v1", "openapi.json"]) => Ok(web::description()),
+            (method, ["v1", "db", name, rest @ ..]) => {
+                let (record, access) = self.access(login, name)?;
+                let hosted = self.database(name)?;
+                let who = web::Who {
+                    login,
+                    name: &record.name,
+                    access: &access,
+                };
+                web::answer(
+                    &hosted,
+                    &who,
+                    self.options.page_bytes,
+                    method,
+                    rest,
+                    query,
+                    body,
+                )
+            }
             (method, ["v1", "admin", rest @ ..]) => {
                 let admin = self.control().login(login).is_some_and(|login| login.admin);
                 match admin {

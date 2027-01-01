@@ -12,6 +12,8 @@
 //! | `POST /v1/db/{name}/saves` | takes a [`crate::wire::Push`], answers [`Receipt`] |
 //! | `GET /v1/db/{name}/saves?edition=&after=&wait=&skip=` | a [`crate::wire::Page`] |
 //! | `PUT`, `GET /v1/db/{name}/files/{sha256}` | a file's bytes |
+//! | `GET`, `POST`, `PUT` of `/v1/db/{name}/records`, `changes`, `kinds` | for programs without a copy: see `web.json` of infinite-db-server |
+//! | `GET /v1/openapi.json` | those, described for programs |
 //! | `POST /v1/enrol` | takes [`Enrol`], answers [`Login`] |
 //! | `GET`, `POST /v1/admin/databases` | lists, or takes [`NewDatabase`] |
 //! | `POST /v1/admin/databases/{name}` | takes [`ChangeDatabase`] |
@@ -67,6 +69,12 @@ pub struct Access {
     /// Whether it may send, and not only receive.
     #[serde(default)]
     pub write: bool,
+    /// Whether it may save over the web, without a database of its own. Such
+    /// saves name only what they change: nobody but the server checks them
+    /// against the program's rules. So it is given by itself, and a login
+    /// that may send does not have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
     /// Only claims in these spaces. `None` is all of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spaces: Option<BTreeSet<u64>>,
@@ -83,6 +91,14 @@ impl Access {
     pub fn write() -> Self {
         Self {
             write: true,
+            ..Self::default()
+        }
+    }
+
+    /// Reads, and saves over the web.
+    pub fn web() -> Self {
+        Self {
+            web: true,
             ..Self::default()
         }
     }
@@ -157,6 +173,9 @@ pub enum Code {
     OutsideGrant,
     /// A different claim is stored under the same id and revision.
     Twin,
+    /// Somebody changed the record since the revision the change is based on,
+    /// or a retry key was used for something else. See `change` and `current`.
+    Conflict,
     Malformed,
     TooLarge,
     /// Too many requests, or too much data. See `retry_after_ms`.
@@ -176,6 +195,12 @@ pub struct ErrorBody {
     /// or only saves before this one; send those again without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save: Option<u32>,
+    /// Which change of a save over the web it is about. None of them is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<u32>,
+    /// The revision the record has now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
 }
@@ -186,6 +211,8 @@ impl ErrorBody {
             code,
             message: message.into(),
             save: None,
+            change: None,
+            current: None,
             retry_after_ms: None,
         }
     }

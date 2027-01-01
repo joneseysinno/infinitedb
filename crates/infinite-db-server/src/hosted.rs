@@ -14,17 +14,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use infinite_db::catalog::CatalogSnapshot;
 use infinite_db::replica::{ReplicaId, Writer};
 use infinite_db::validate::{ValidateError, validate_claim};
 use infinite_db::{
     Claim, CommitSpan, EngineError, HlcStamp, InfiniteDb, NOTE_SCOPE, OpenOptions, RevisionId,
-    SessionId,
+    SealedCut, SessionId, VersionVector,
 };
 use infinite_db_sync::SyncError;
 use infinite_db_sync::files::{random_id, read_if_there, sync_dir, write_atomic};
-use infinite_db_sync::journal::Journal;
+use infinite_db_sync::journal::{Entry, Journal};
 use infinite_db_sync::protocol::{Access, ChangeDatabase, Code, Id, Receipt};
 use infinite_db_sync::wire::{Page, Push, Save};
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,13 @@ pub(crate) fn restore(dir: &Path, backup: &Path, now_ms: u64) -> Result<PathBuf,
 pub(crate) struct Sender<'a> {
     pub login: &'a str,
     pub access: &'a Access,
+}
+
+/// A state of the database that stays what it is.
+pub(crate) struct Moment {
+    /// What [`Hosted::moment`] takes: the edition, and how many saves.
+    pub name: String,
+    pub cut: SealedCut,
 }
 
 /// Called before each step of storing a push, so that a test can stop there.
@@ -271,6 +279,109 @@ impl Hosted {
         self.broken.fetch_or(published.is_err(), Ordering::SeqCst);
         published?;
         changed
+    }
+
+    /// The state after the save that `at` names, as [`Moment::name`] has it, or
+    /// as it was at a time in Unix milliseconds. Now, when `at` is `None`.
+    ///
+    /// The place in the journal is the name, so the server remembers nothing
+    /// for who reads, and the same name reads the same after a restart.
+    pub(crate) fn moment(&self, at: Option<&str>) -> Result<Moment, Refusal> {
+        let unclear = || {
+            Refusal::new(
+                Code::Malformed,
+                "`at` is the `moment` of an answer, or Unix milliseconds",
+            )
+        };
+        let edition = self.state().edition;
+        let (number, span, newest) = {
+            let journal = self.journal.read().unwrap_or_else(|e| e.into_inner());
+            let head = journal.len();
+            let number = match at.map(|at| at.split_once('.').ok_or(at)) {
+                None => head,
+                Some(Ok((place, number))) => {
+                    let place = Id::parse(place).ok_or_else(unclear)?;
+                    if place != edition {
+                        return Err(Refusal::edition());
+                    }
+                    number.parse().map_err(|_| unclear())?
+                }
+                Some(Err(ms)) => {
+                    let ms: u64 = ms.parse().map_err(|_| unclear())?;
+                    let later = |entry: &Entry| {
+                        let spans = entry.spans();
+                        spans.iter().any(|s| s.last.stamp().physical_ms > ms)
+                    };
+                    let first = journal.after(0).iter().position(later);
+                    first.map_or(head, |before| before as u64)
+                }
+            };
+            if number > head {
+                return Err(Refusal::new(Code::NotFound, "no such moment"));
+            }
+            let entry = number.checked_sub(1).map(|n| &journal.after(n)[0]);
+            let span = entry.and_then(|entry| entry.spans().last().copied());
+            (number, span, number == head)
+        };
+        let cut = match span {
+            None => SealedCut::from_vector(VersionVector::default()),
+            Some(span) => match self.db.cut_for_revision(span.session, span.last) {
+                // A crash took the record of this commit.
+                Err(EngineError::CommitNotRecorded { .. }) if newest => {
+                    self.db.seal(Duration::from_secs(5))?
+                }
+                Err(EngineError::CommitNotRecorded { .. }) => {
+                    return Err(Refusal::new(
+                        Code::NotFound,
+                        "a crash took what there was to know of this moment; ask for a later one",
+                    ));
+                }
+                cut => cut?,
+            },
+        };
+        Ok(Moment {
+            name: format!("{edition}.{number}"),
+            cut,
+        })
+    }
+
+    /// The save that `revision` is in: its name as a moment, and its claims.
+    pub(crate) fn save_of(
+        &self,
+        session: SessionId,
+        revision: RevisionId,
+    ) -> Result<(String, Vec<Claim>), Refusal> {
+        let within = |span: &CommitSpan| {
+            span.session == session && span.first <= revision && revision <= span.last
+        };
+        let (number, spans) = {
+            let journal = self.journal.read().unwrap_or_else(|e| e.into_inner());
+            let entries = journal.after(0);
+            let found = entries.iter().rposition(|e| e.spans().iter().any(within));
+            let found = found.ok_or_else(Refusal::unavailable)?;
+            (found + 1, entries[found].spans())
+        };
+        let mut claims = Vec::new();
+        for span in &spans {
+            let found = self.db.inner().commit_claims(span);
+            claims.extend(found.map_err(|err| std::io::Error::other(err.to_string()))?);
+        }
+        Ok((format!("{}.{number}", self.state().edition), claims))
+    }
+
+    /// What a revision is called outside of this database: who wrote it, and
+    /// its stamp there. It is called the same on every computer that has it.
+    pub(crate) fn revision_name(&self, revision: RevisionId) -> Result<String, EngineError> {
+        let stamp = revision.stamp();
+        let writer = self.db.inner().writer_of(SessionId(stamp.session))?;
+        Ok(format!(
+            "{}.{}.{}.{}.{}",
+            Id(writer.replica.0),
+            writer.session.0,
+            stamp.physical_ms,
+            stamp.logical,
+            stamp.sequence
+        ))
     }
 
     /// Store a push: all of it, or a part before the save it refuses.
@@ -587,13 +698,13 @@ fn sender_key(login: &str, replica: Id) -> String {
     format!("{login}/{replica}")
 }
 
-fn is_note(claim: &Claim) -> bool {
+pub(crate) fn is_note(claim: &Claim) -> bool {
     claim.scope() == NOTE_SCOPE && claim.kind().as_str() == "idb:commit_note"
 }
 
 /// Whether `claim` is in the part that `access` opens. The engine's own
 /// kinds decide for the whole database, so they have to be named.
-fn covers(access: &Access, claim: &Claim) -> bool {
+pub(crate) fn covers(access: &Access, claim: &Claim) -> bool {
     let kind = claim.kind().as_str();
     let space = access.spaces.as_ref();
     let named = access.kinds.as_ref().map(|kinds| kinds.contains(kind));
