@@ -36,7 +36,9 @@ if report.damaged.is_empty() {
 ```
 
 The database stays open. Reads never wait, and commits wait a few milliseconds
-while the logs are copied. The backup holds every commit that had returned.
+while the logs are copied. The wait grows with what is not sealed yet: right after
+a 177 MB IFC model was imported (78 MB, nothing sealed) it was 0.25 seconds. The
+backup holds every commit that had returned.
 
 - Give each backup a new name. One that was interrupted leaves a folder that ends
   in `.partial`; delete it.
