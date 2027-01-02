@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 | Path | Answers |
 | --- | --- |
-| `records?space=` with `kind=`, `tag=` and `value=` | a list |
+| `records?space=` with `kind=`, `tag=` and `value=` | a list, without the descriptions of kinds |
 | `records/{id}` | one record |
 | `records/{id}/history` | all its revisions |
 | `records/{id}/links` | what links to it |
@@ -61,14 +61,14 @@ read, and the server then answers everybody with names and values:
 ```
 
 Without that, the record has `bytes` in base64. A program over the web describes its
-own kind with `PUT kinds/{kind}`:
+own kinds with `PUT kinds`:
 
 ```json
-{"space": 7, "encoding": "json", "tags": {"1": "floor"}, "description": "One beam."}
+[{"space": 7, "kind": "beam", "encoding": "json", "tags": {"1": "floor"}, "description": "One beam."}]
 ```
 
-A program that embeds infinite-db saves the description in its own database, and it
-syncs like any record: see [`meaning.rs`](../infinite-db-sync/src/meaning.rs). That
+A program that embeds infinite-db can send the same, or save the description in its
+own database, where it syncs like any record: see [`meaning.rs`](../infinite-db-sync/src/meaning.rs). That
 also names the numbered fields of CBOR. Those are read only: `value` can be saved for
 `json` and `utf-8`. CBOR over 1 MiB is shown as `bytes`.
 

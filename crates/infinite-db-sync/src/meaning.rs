@@ -76,6 +76,58 @@ pub struct Field {
     /// The field is a list, and `fields` is about each item of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub list: bool,
+    /// The field brings its own names: it is `[["span", "load"], {0: 12, 1: 3}]`,
+    /// where a whole number as a key, at any depth, is a place in the list.
+    /// Of a `list`, each item does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyed: bool,
+}
+
+/// What records of a kind in a space are, for the server to write down:
+/// `PUT /v1/db/{name}/kinds` takes a list of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Described {
+    /// A number, or one as text.
+    #[serde(deserialize_with = "wide")]
+    pub space: u64,
+    pub kind: String,
+    pub encoding: Format,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skip: usize,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    pub fields: Fields,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Free,
+    Directed,
+    Undirected,
+}
+
+fn wide<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wide {
+        Number(u64),
+        Text(String),
+    }
+    match Wide::deserialize(deserializer)? {
+        Wide::Number(n) => Ok(n),
+        Wide::Text(text) => text.parse().map_err(serde::de::Error::custom),
+    }
 }
 
 /// How to read the payload of a kind, and what its tags are called.
