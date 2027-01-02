@@ -24,7 +24,8 @@ Also new:
   `Database::commit_claims` reads the claims of one, so that a sync can send whole
   saves (D-050-101).
 - Importing many saves one by one no longer gets slower with each: an import adds
-  to the list of writers instead of writing it again (D-050-102).
+  to the list of writers instead of writing it again (D-050-102), and
+  looks a claim up instead of reading its whole history (D-050-103).
 - A database no longer keeps about 1.5 KB in memory for every session that ever
   wrote while it was open.
 - `Database::backup` copies an open database, with commits waiting only for the

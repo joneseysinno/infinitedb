@@ -2283,3 +2283,12 @@ byte sector of zeros in it. Anything else that fails its check is an error, as b
 A file from before is read as it is. The first import that adds to it writes it again
 as a log, and then an older build refuses the database. One that never imports stays as
 it was.
+
+### D-050-103 — An import looks a claim up, whatever its history
+
+To skip a claim that is stored already, an import read every revision of its id. A
+program that saves the same records again and again has long histories, so each save
+took longer to send than the one before. Rows are in time order, so an import now finds
+the rows of the claim's time, at most one for each writer, and reads only the one by
+its writer. It also no longer goes through the writer's sessions, of which there is
+one for every import (D-050-65).
