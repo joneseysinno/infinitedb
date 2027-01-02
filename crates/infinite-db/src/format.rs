@@ -193,8 +193,11 @@ pub(crate) fn check_state_files(root: &(impl Root + ?Sized)) -> io::Result<()> {
         root.path().join("branches").join("registry.bin"),
         root.path().join("meta").join(SYSTEM_KINDS_FILE),
         crate::replica::replica_path(root),
-        crate::replica::WriterMap::path(root),
     ];
+    let writers = crate::writer_map::WriterMap::path(root);
+    if writers.exists() && !crate::writer_map::WriterMap::is_log(&fs::read(&writers)?) {
+        paths.push(writers);
+    }
     paths.extend(crate::snapshot_store::snapshot_paths(root)?);
     for path in paths {
         if path.exists() {

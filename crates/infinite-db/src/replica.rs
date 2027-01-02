@@ -29,6 +29,7 @@ use crate::claim_order::ClaimOrder;
 use crate::engine_error::EngineError;
 use crate::hlc::{HlcStamp, SessionId};
 use crate::ids::{NodeId, RevisionId};
+use crate::writer_map::WriterMap;
 
 /// One database, wherever its copies go. Random, minted at first use and
 /// never changed.
@@ -66,109 +67,6 @@ pub(crate) fn restamp(revision: RevisionId, session: SessionId) -> RevisionId {
         session: session.0,
         ..stamp
     })
-}
-
-const MAGIC: &[u8; 4] = b"IDWM";
-/// Every writer has one local session.
-const VERSION_ONE_EACH: u8 = 1;
-/// A writer may have several (D-050-65). Same layout.
-const VERSION_SEVERAL: u8 = 2;
-
-/// Which writer each local session minted by an import stands for. A writer
-/// has one session per import that brought new claims of it (D-050-65).
-/// Saved whole at `meta/writers.bin` before any claim that needs a new
-/// entry is written.
-#[derive(Debug, Default)]
-pub(crate) struct WriterMap {
-    /// Oldest first.
-    to_local: HashMap<Writer, Vec<SessionId>>,
-    to_writer: HashMap<SessionId, Writer>,
-}
-
-impl WriterMap {
-    pub(crate) fn path(root: &(impl Root + ?Sized)) -> PathBuf {
-        root.path().join("meta").join("writers.bin")
-    }
-
-    pub(crate) fn load(root: &(impl Root + ?Sized)) -> io::Result<Self> {
-        let bytes = match crate::format::read_state(root, &Self::path(root)) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err),
-        };
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "meta/writers.bin is corrupt");
-        if bytes.len() < 13 || &bytes[..4] != MAGIC {
-            return Err(bad());
-        }
-        let version = bytes[4];
-        if version != VERSION_ONE_EACH && version != VERSION_SEVERAL {
-            return Err(bad());
-        }
-        let count = u64::from_le_bytes(bytes[5..13].try_into().expect("8")) as usize;
-        let body = &bytes[13..];
-        if body.len() != count.checked_mul(24).ok_or_else(bad)? {
-            return Err(bad());
-        }
-        let mut map = Self::default();
-        for entry in body.chunks_exact(24) {
-            let writer = Writer {
-                replica: ReplicaId(u128::from_le_bytes(entry[..16].try_into().expect("16"))),
-                session: SessionId(u32::from_le_bytes(entry[16..20].try_into().expect("4"))),
-            };
-            let local = SessionId(u32::from_le_bytes(entry[20..24].try_into().expect("4")));
-            let again = map.to_local.contains_key(&writer);
-            if map.to_writer.contains_key(&local) || (again && version == VERSION_ONE_EACH) {
-                return Err(bad());
-            }
-            map.insert(writer, local);
-        }
-        Ok(map)
-    }
-
-    pub(crate) fn save(&self, root: &(impl Root + ?Sized)) -> io::Result<()> {
-        let mut entries: Vec<(&Writer, &SessionId)> = self
-            .to_local
-            .iter()
-            .flat_map(|(writer, locals)| locals.iter().map(move |local| (writer, local)))
-            .collect();
-        // Session ids only grow, so this keeps each writer's oldest first.
-        entries.sort();
-        let version = if self.to_local.values().all(|locals| locals.len() == 1) {
-            VERSION_ONE_EACH
-        } else {
-            VERSION_SEVERAL
-        };
-        let mut out = Vec::with_capacity(13 + entries.len() * 24);
-        out.extend_from_slice(MAGIC);
-        out.push(version);
-        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-        for (writer, local) in entries {
-            out.extend_from_slice(&writer.replica.0.to_le_bytes());
-            out.extend_from_slice(&writer.session.0.to_le_bytes());
-            out.extend_from_slice(&local.0.to_le_bytes());
-        }
-        crate::format::write_state(root, &Self::path(root), &out)
-    }
-
-    /// The local sessions imports minted for `writer`, oldest first.
-    pub(crate) fn locals(&self, writer: &Writer) -> &[SessionId] {
-        self.to_local.get(writer).map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn writer(&self, local: SessionId) -> Option<Writer> {
-        self.to_writer.get(&local).copied()
-    }
-
-    /// The order of the claims of a ledger with these writers.
-    pub(crate) fn order(&self, here: Option<ReplicaId>) -> ClaimOrder {
-        let imported = self.to_writer.iter();
-        ClaimOrder::new(here, imported.map(|(local, writer)| (*local, *writer)))
-    }
-
-    pub(crate) fn insert(&mut self, writer: Writer, local: SessionId) {
-        self.to_local.entry(writer).or_default().push(local);
-        self.to_writer.insert(local, writer);
-    }
 }
 
 /// A revision as its writer numbered it, the same on every replica. The
@@ -470,10 +368,7 @@ impl crate::write::Database {
                 claims.push(restamped.with_origin(origin));
             }
             self.with_writers(|map| {
-                for (writer, session) in &landing {
-                    map.insert(*writer, *session);
-                }
-                map.save(&self.root)?;
+                map.add(&self.root, &landing)?;
                 self.claim_order.note_imported(&landing);
                 Ok(())
             })?;

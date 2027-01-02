@@ -240,7 +240,7 @@ pub(crate) struct Recovered {
     /// This database's id, if it has needed one, the writers its imports
     /// brought, and the order of its claims, which follows from both.
     pub replica: Option<crate::replica::ReplicaId>,
-    pub writers: crate::replica::WriterMap,
+    pub writers: crate::writer_map::WriterMap,
     pub order: crate::claim_order::ClaimOrder,
 }
 
@@ -349,7 +349,7 @@ pub(crate) fn recover(
     let ids: Vec<u16> = router.leaves().iter().map(|leaf| leaf.shard).collect();
     // Before anything that asks which revision is newer (D-050-93).
     let replica = crate::replica::load_replica(root)?;
-    let writers = crate::replica::WriterMap::load(root)?;
+    let writers = crate::writer_map::WriterMap::load(root)?;
     let order = writers.order(replica);
     let catalogues = options.saved_catalogue.then_some(&order);
     let mut blocks = load_blocks(root, &ids, Some(cache), threads, catalogues)?;
