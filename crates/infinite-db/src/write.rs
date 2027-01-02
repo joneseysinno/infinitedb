@@ -117,7 +117,7 @@ pub struct Database {
     /// This database's replica id and its foreign-writer map, loaded at
     /// first use (CF2, D-050-62).
     pub(crate) replica: Mutex<Option<crate::replica::ReplicaId>>,
-    pub(crate) writers: Mutex<crate::replica::WriterMap>,
+    pub(crate) writers: Mutex<crate::writer_map::WriterMap>,
     /// Which revision of an id is its latest (D-050-93).
     pub(crate) claim_order: ClaimOrder,
     /// The threads every shard's I/O runs on (D-050-55).

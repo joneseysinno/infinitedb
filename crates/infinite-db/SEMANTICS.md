@@ -2267,3 +2267,19 @@ end inside a commit, and several commits in one import become one.
 until the database closes, because recovery may order commits that overlapped in
 another way. What has to remember a place for longer keeps its own list of spans, as
 `infinite-db-sync` does.
+
+### D-050-102 — An import writes only its own writers
+
+Each import mints sessions of its own (D-050-65), and `meta/writers.bin`, which says
+whose they are, was written whole for each. So the first sync of a ledger with many
+saves took longer with every save: with 216,000 it was 5 MB of writing for each. The
+file is now a log: an import adds one record with a check, and waits for the disk once.
+
+The record is on the disk before any claim that needs it. So a last record that a crash
+cut off belongs to an import that stored nothing, and is left out. It is told from
+damage by what a crash can leave: a file that ends inside the record, or a whole 512
+byte sector of zeros in it. Anything else that fails its check is an error, as before.
+
+A file from before is read as it is. The first import that adds to it writes it again
+as a log, and then an older build refuses the database. One that never imports stays as
+it was.

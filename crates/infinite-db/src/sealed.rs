@@ -59,6 +59,7 @@ pub(crate) enum FileKind {
     BranchLog = 5,
     Block = 6,
     Catalogue = 7,
+    WriterLog = 8,
 }
 
 pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -394,6 +395,11 @@ pub(crate) fn name_of(root: &Path, path: &Path) -> io::Result<String> {
 
 pub(crate) fn is_sealed(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
+}
+
+/// What the sealed file that begins with `bytes` holds, as it says.
+pub(crate) fn kind_of(bytes: &[u8]) -> Option<u8> {
+    is_sealed(bytes).then(|| bytes.get(9).copied()).flatten()
 }
 
 /// `err` with the file it is about in front.

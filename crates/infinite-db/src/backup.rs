@@ -23,6 +23,7 @@ use crate::copy::{files_under, number, partial_path, refused};
 use crate::engine_error::EngineError;
 use crate::routing::Router;
 use crate::sealed::{DbRoot, Root};
+use crate::writer_map::WriterMap;
 use crate::{block_codec, branch_overlay, checkpoint, commit_log, folder_lock, shard_log};
 
 pub(crate) const MANIFEST: &str = "backup.manifest";
@@ -301,6 +302,7 @@ impl Copying<'_> {
                 let id = crate::branch::BranchId(number(log, ".ovl")?);
                 return Ok(branch_overlay::check_log(&self.new, id));
             }
+            ["meta", "writers.bin"] => WriterMap::load(&self.new).map(drop),
             _ if name == COMMITS => commit_log::check(&self.new, len),
             _ => Ok(()),
         };

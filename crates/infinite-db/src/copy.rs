@@ -19,6 +19,7 @@ use crate::folder_lock::{self, FolderLock};
 use crate::sealed::{self, DbRoot, Root};
 use crate::storage_error::StorageError;
 use crate::write::Database;
+use crate::writer_map::WriterMap;
 use crate::{
     OpenOptions, backup, block_codec, branch_overlay, checkpoint, commit_log, format, shard_log,
 };
@@ -292,16 +293,14 @@ fn copy_file(old: &DbRoot, new: &DbRoot, name: &str, path: &Path) -> Result<Left
         }
         ["counters.bin"]
         | ["branches", "registry.bin"]
-        | [
-            "meta",
-            "system_kinds.bin" | "replica_id.bin" | "writers.bin",
-        ]
+        | ["meta", "system_kinds.bin" | "replica_id.bin"]
         | ["snapshots", _] => {
             let bytes = format::read_state(old, path)?;
             let copy = new.path().join(name);
             format::write_state(new, &copy, &bytes)?;
             same(format::read_state(new, &copy)? == bytes)?;
         }
+        ["meta", "writers.bin"] => same(WriterMap::copy(old, new)?)?,
         ["meta", "commits.bin"] => same(commit_log::copy(old, new)?)?,
         ["shards", log] if log.ends_with(".log") => {
             let shard: u16 = number(log, ".log")?;

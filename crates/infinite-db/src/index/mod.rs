@@ -25,10 +25,6 @@
 //! that number. So a batch is seen whole or not at all, and a read waits
 //! only for its own partition. A sealed read returns an error if the
 //! deadline passes first.
-//!
-//! ```compile_fail
-//! use infinite_db::derivation::DerivationBus;
-//! ```
 
 pub mod chart;
 pub mod feed;
@@ -52,8 +48,6 @@ use infinite_db_vkey::{BoxQuery, VectorKey};
 
 use crate::claim::Claim;
 use crate::claim_order::ClaimOrder;
-use crate::derivation::event::ClaimEvent;
-use crate::derivation::{DerivationBackpressurePolicy, DerivationBus};
 use crate::feed::{Batch, FeedError, FeedFilter, FeedStream, Source};
 use crate::ids::NodeId;
 use crate::index_recipe::Select;
@@ -69,8 +63,9 @@ use crate::task_pool::{Step, Task, TaskPool, Worker};
 use crate::write::{Database, FeedResolver};
 use crate::write::{ShardViews, ViewSource};
 
-/// The bus subscribers. The id index lives with the blocks and is not one of these.
-pub const CLOSED_SUBSCRIBERS: [&str; 4] = crate::derivation::CLOSED_SUBSCRIBERS;
+/// The indexes derivation keeps. The id index lives with the blocks and is
+/// not one of these.
+pub const CLOSED_SUBSCRIBERS: [&str; 4] = ["incidence", "chart", "judgment", "feed"];
 
 #[derive(Clone)]
 struct IndexState {
@@ -676,7 +671,6 @@ impl Indexes {
             inbox: global_inbox,
             policy: inner.policy.load_full(),
             charts: Arc::new(Select::All),
-            bus: DerivationBus::new(DerivationBackpressurePolicy::default()),
             working: IndexState::empty(&reading),
             seq: 0,
             held: HashMap::new(),
@@ -906,7 +900,6 @@ struct GlobalWorker {
     inbox: Inbox,
     policy: Arc<ReverseIndex>,
     charts: Arc<Select<NodeId>>,
-    bus: DerivationBus,
     working: IndexState,
     seq: u64,
     /// Of the claims whose rows are in memory.
@@ -1026,7 +1019,6 @@ impl GlobalWorker {
             }
         }
         self.inner.dispatched.note_applied(self.seq);
-        apply_bus(&mut self.bus, claims);
         self.working.admit_global(claims);
         self.inner.global.publish(self.seq, &self.working, false);
     }
@@ -1253,14 +1245,6 @@ impl Worker for PartitionWorker {
     }
 }
 
-fn apply_bus(bus: &mut DerivationBus, claims: &[Claim]) {
-    for claim in claims {
-        let event = ClaimEvent::from_claim(claim);
-        let _ = bus.check_backpressure(event.session, event.revision);
-        bus.begin(&event);
-        bus.retire(&event);
-    }
-}
 impl Database {
     /// How many incidence partitions this database derives into (D-050-47).
     pub fn index_partitions(&self) -> usize {

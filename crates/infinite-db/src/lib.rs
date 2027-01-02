@@ -119,8 +119,7 @@ pub mod void {
 pub mod watermark;
 pub mod write;
 pub mod write_queue;
-
-pub(crate) mod derivation;
+pub(crate) mod writer_map;
 
 #[cfg(feature = "server")]
 pub mod server;

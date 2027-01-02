@@ -3,7 +3,8 @@
 ## 0.8.0
 
 For databases on a server. Works with `infinite-db-vkey` 0.6.1;
-`infinite-db-reader` 0.4.0 requires it. The files keep their format.
+`infinite-db-reader` 0.4.0 requires it. The files keep their format, but
+a database that imports cannot be opened by 0.7.0 afterwards (D-050-102).
 [INFINITEDB_ON_A_SERVER.md](https://github.com/joneseysinno/infinitedb/blob/main/docs/INFINITEDB_ON_A_SERVER.md)
 says how to run one.
 
@@ -22,6 +23,10 @@ Also new:
 - `Database::commits_from` lists the commits in order, and
   `Database::commit_claims` reads the claims of one, so that a sync can send whole
   saves (D-050-101).
+- Importing many saves one by one no longer gets slower with each: an import adds
+  to the list of writers instead of writing it again (D-050-102).
+- A database no longer keeps about 1.5 KB in memory for every session that ever
+  wrote while it was open.
 - `Database::backup` copies an open database, with commits waiting only for the
   copy of its logs. `backup::verify` and `backup::restore` check every file
   against the backup's manifest (D-050-95, SES feedback F-24).
