@@ -467,6 +467,14 @@ fn only_who_was_given_it_saves() {
         assert_ne!(moment(), before);
     }
     assert_eq!(part.get("kinds?space=1")["kinds"][0]["encoding"], "utf-8");
+    // It is not one of the records.
+    let listed = |query: &str| {
+        let whole = Program::new(&world, Access::read());
+        let found = whole.get(&format!("records?space=1{query}"));
+        let ids = found["records"].as_array().unwrap().iter();
+        ids.filter(|r| r["kind"] == "idb:kind_definition").count()
+    };
+    assert_eq!((listed(""), listed("&kind=idb:kind_definition")), (0, 2));
     let other = Program {
         world: &world,
         login: world.admin.clone(),

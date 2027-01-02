@@ -344,7 +344,12 @@ impl<'a> View<'a> {
             Some((tag, value)) => db.find_by_tag(space, kind.as_ref(), tag, value, self.cut()),
             None => db.live_ids(space, kind.as_ref(), self.cut()),
         };
-        self.some(ids, after, limit, |_| true)
+        // What the records mean is not one of them, unless it is asked for.
+        let names = db.inner().system_kind_names();
+        let meaning = names.kind_for(SystemKind::KindDefinition);
+        self.some(ids, after, limit, |claim| {
+            kind.is_some() || *claim.kind() != meaning
+        })
     }
 
     pub fn history(&self, id: NodeId, ask: &Query) -> Result<Answer, Refusal> {

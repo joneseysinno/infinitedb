@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 | Path | Answers |
 | --- | --- |
-| `records?space=` with `kind=`, `tag=` and `value=` | a list |
+| `records?space=` with `kind=`, `tag=` and `value=` | a list, without the descriptions of kinds |
 | `records/{id}` | one record |
 | `records/{id}/history` | all its revisions |
 | `records/{id}/links` | what links to it |
