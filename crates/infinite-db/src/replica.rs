@@ -69,6 +69,14 @@ pub(crate) fn restamp(revision: RevisionId, session: SessionId) -> RevisionId {
     })
 }
 
+/// The local sessions that may hold claims of one writer.
+#[derive(Debug, Clone, Copy)]
+struct Locals {
+    /// The one to name when a revision is not stored.
+    first: Option<SessionId>,
+    several: bool,
+}
+
 /// A revision as its writer numbered it, the same on every replica. The
 /// writer is `None` for a session 0 revision, which imports leave alone.
 type TrueRevision = (Option<Writer>, RevisionId);
@@ -239,8 +247,8 @@ impl crate::write::Database {
             crate::validate::check_envelope(claim)?;
             sessions_of(claim, &mut sessions);
         }
-        // The local sessions that may hold claims of each writer named.
-        let mut locals: HashMap<Writer, Vec<SessionId>> = HashMap::new();
+        // Where claims of each writer named may be.
+        let mut locals: HashMap<Writer, Locals> = HashMap::new();
         for session in &sessions {
             let writer = *batch
                 .writers
@@ -267,35 +275,26 @@ impl crate::write::Database {
             order.push(key);
             incoming.insert(key, claim);
         }
-        let mut stored_writers: HashMap<SessionId, Writer> = HashMap::new();
-        let mut stored_by = |session: SessionId| -> Result<Writer, EngineError> {
-            if let Some(writer) = stored_writers.get(&session) {
-                return Ok(*writer);
-            }
-            let writer = self.writer_of(session)?;
-            stored_writers.insert(session, writer);
-            Ok(writer)
-        };
-        let ids: std::collections::BTreeSet<NodeId> = order
-            .iter()
-            .filter(|(_, (writer, _))| writer.is_none_or(|writer| !locals[&writer].is_empty()))
-            .map(|(id, _)| *id)
-            .collect();
         // Where the batch's claims that are already here are stored.
         let mut stored_at: HashMap<(NodeId, TrueRevision), RevisionId> = HashMap::new();
-        for id in ids {
-            for stored in self.claims_for(id) {
-                let key = (id, true_revision(stored.revision(), &mut stored_by)?);
-                let Some(claim) = incoming.get(&key) else {
-                    continue;
-                };
-                if true_form(&stored, &mut stored_by)? != true_form(claim, &mut sent_by)? {
+        for key in &order {
+            let (id, truth) = *key;
+            if truth
+                .0
+                .is_some_and(|writer| locals[&writer].first.is_none())
+            {
+                continue;
+            }
+            for stored in self.stored_as(id, truth)? {
+                let same = true_form(&stored, &mut |session| self.writer_of(session))?
+                    == true_form(&incoming[key], &mut sent_by)?;
+                if !same {
                     return Err(EngineError::TwinRevision {
                         id,
                         revision: stored.revision(),
                     });
                 }
-                stored_at.insert(key, stored.revision());
+                stored_at.insert(*key, stored.revision());
             }
         }
         order.retain(|key| !stored_at.contains_key(key));
@@ -316,7 +315,7 @@ impl crate::write::Database {
         }
         for session in pointed_at {
             let writer = sent_by(session)?;
-            if locals[&writer].is_empty() {
+            if locals[&writer].first.is_none() {
                 wanted.insert(writer);
             }
         }
@@ -341,7 +340,7 @@ impl crate::write::Database {
                     let (Some(writer), _) = truth else {
                         return Ok(revision);
                     };
-                    let known = &locals[&writer];
+                    let known = locals[&writer];
                     let session = match used {
                         RevisionUse::Own => landing[&writer],
                         // A bound in the claim's own order moves with it.
@@ -353,14 +352,14 @@ impl crate::write::Database {
                             }
                         }
                         // With one session, that is where it is or would be.
-                        RevisionUse::Of(node) if known.len() > 1 => {
-                            match self.stored_revision(node, truth, known)? {
+                        RevisionUse::Of(node) if known.several => {
+                            match self.stored_revision(node, truth)? {
                                 Some(at) => return Ok(at),
-                                None => known[0],
+                                None => known.first.expect("it has several"),
                             }
                         }
                         RevisionUse::Of(_) | RevisionUse::Bound => {
-                            known.first().copied().unwrap_or_else(|| landing[&writer])
+                            known.first.unwrap_or_else(|| landing[&writer])
                         }
                     };
                     Ok::<_, EngineError>(restamp(revision, session))
@@ -384,36 +383,46 @@ impl crate::write::Database {
         }
     }
 
-    /// Every local session that may hold claims of `writer`, the one to
-    /// name when a revision of it is not stored first.
-    fn locals_of(&self, writer: Writer) -> Result<Vec<SessionId>, EngineError> {
+    /// The local sessions that may hold claims of `writer`.
+    fn locals_of(&self, writer: Writer) -> Result<Locals, EngineError> {
         let own = (writer.replica == self.replica_id()?).then_some(writer.session);
         self.with_writers(|map| {
-            Ok(own
-                .into_iter()
-                .chain(map.locals(&writer).iter().copied())
-                .collect())
+            let imported = map.locals(&writer);
+            Ok(Locals {
+                first: own.or_else(|| imported.first().copied()),
+                several: usize::from(own.is_some()) + imported.len() > 1,
+            })
         })
     }
 
+    /// The stored claims of `node` whose true revision is `truth`: one, or
+    /// none. A writer may have a session here for each import (D-050-65) and
+    /// a claim a long history, so neither is walked (D-050-103).
+    fn stored_as(&self, node: NodeId, truth: TrueRevision) -> Result<Vec<Claim>, EngineError> {
+        let layout = self.layout();
+        let view = layout.shards[layout.router.route(node)].view();
+        let Some(history) = view.history(node) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for row in history.tied_with(truth.1) {
+            let revision = row.revision();
+            if true_revision(revision, &mut |session| self.writer_of(session))? == truth {
+                out.extend(crate::shard_view::claim_at(&view, node, revision));
+            }
+        }
+        Ok(out)
+    }
+
     /// The local revision of the stored claim of `node` whose true revision
-    /// is `truth`, looking in its writer's local sessions `locals`.
+    /// is `truth`.
     fn stored_revision(
         &self,
         node: NodeId,
         truth: TrueRevision,
-        locals: &[SessionId],
     ) -> Result<Option<RevisionId>, EngineError> {
-        Ok(self
-            .claims_for(node)
-            .iter()
-            .map(Claim::revision)
-            .find(|stored| {
-                locals.contains(&SessionId(stored.session()))
-                    && truth
-                        .0
-                        .is_some_and(|writer| restamp(*stored, writer.session) == truth.1)
-            }))
+        let stored = self.stored_as(node, truth)?;
+        Ok(stored.first().map(Claim::revision))
     }
 
     /// The stored revision of `node` that `revision` names: itself when it
@@ -429,15 +438,8 @@ impl crate::write::Database {
         node: NodeId,
         revision: RevisionId,
     ) -> Result<Option<RevisionId>, EngineError> {
-        if revision.is_global_legacy() {
-            let mut stored = self.claims_for(node).into_iter();
-            return Ok(stored
-                .any(|claim| claim.revision() == revision)
-                .then_some(revision));
-        }
         let truth = true_revision(revision, &mut |session| self.writer_of(session))?;
-        let writer = truth.0.expect("not a session 0 revision");
-        self.stored_revision(node, truth, &self.locals_of(writer)?)
+        self.stored_revision(node, truth)
     }
 
     /// The claim as its writer wrote it: every revision back in the

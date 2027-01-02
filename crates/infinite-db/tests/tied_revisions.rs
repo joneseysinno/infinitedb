@@ -7,8 +7,8 @@ use infinite_db::claim::Endpoint;
 use infinite_db::kind::{Directionality, KIND_PLACE, Polarity, Role};
 use infinite_db::replica::{ImportBatch, ReplicaId, Writer};
 use infinite_db::{
-    Claim, Database, HlcStamp, Kind, NodeId, OpenOptions, ReadView, RevisionId, SessionId, SpaceId,
-    TagId, TagSet, WriteSession,
+    Claim, Database, EngineError, HlcStamp, Kind, NodeId, OpenOptions, ReadView, RevisionId,
+    SessionId, SpaceId, TagId, TagSet, WriteSession,
 };
 use infinite_db_vkey::VectorKey;
 use infinite_db_vkey::key::Lane;
@@ -383,4 +383,56 @@ fn the_same_claims_in_any_order_give_the_same_answers() {
             }
         }
     }
+}
+
+/// Revision `time` of claim 1 by one of two writers whose clocks agree.
+fn at_the_same_time(writer: u128, time: u32, payload: &[u8]) -> ImportBatch {
+    let session = SessionId(5);
+    let stamp = HlcStamp {
+        physical_ms: 1_700_000_000_000 + u64::from(time),
+        logical: 0,
+        session: session.0,
+        sequence: 1,
+    };
+    let claim = Claim::new(
+        id(1),
+        RevisionId::from_stamp(stamp),
+        SCOPE,
+        Kind::new("member"),
+    )
+    .with_payload(payload.to_vec());
+    let writer = Writer {
+        replica: ReplicaId(writer),
+        session,
+    };
+    ImportBatch {
+        source: writer.replica,
+        writers: [(session, writer)].into(),
+        claims: vec![claim],
+    }
+}
+
+/// An import finds a claim in a long history by its time, and by its writer
+/// where times are equal (D-050-103).
+#[test]
+fn each_of_two_writers_is_found_among_equal_times() {
+    let db = Db::new();
+    for time in 0..40 {
+        db.import_batch(at_the_same_time(70, time, b"seventy"))
+            .unwrap();
+        db.import_batch(at_the_same_time(71, time, b"seventy-one"))
+            .unwrap();
+    }
+    assert_eq!(db.claims_for(id(1)).len(), 80);
+    for time in 0..40 {
+        db.import_batch(at_the_same_time(71, time, b"seventy-one"))
+            .unwrap();
+        db.import_batch(at_the_same_time(70, time, b"seventy"))
+            .unwrap();
+        for writer in [70, 71] {
+            let twin = db.import_batch(at_the_same_time(writer, time, b"another"));
+            assert!(matches!(twin, Err(EngineError::TwinRevision { .. })));
+        }
+    }
+    assert_eq!(db.claims_for(id(1)).len(), 80);
 }

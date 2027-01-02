@@ -44,6 +44,7 @@ fn main() {
         .map(|a| a.parse::<usize>().expect("a number"));
     let saves = args.next().unwrap_or(8_000);
     let part = args.next().unwrap_or(saves);
+    let ids = args.next().unwrap_or(1_000);
     let dir = std::env::temp_dir().join(format!("first-sync-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let admin = Server::init(dir.join("server")).unwrap();
@@ -63,15 +64,15 @@ fn main() {
     let open = |name: &str| Arc::new(InfiniteDb::open(dir.join(name)).unwrap());
     let db = open("here");
     let mut link = Link::open(remote.clone(), "first-many", db.clone(), dir.join("link")).unwrap();
+    let session = db.open_session().unwrap();
     let mut made = 0;
     while made < saves {
         let started = Instant::now();
         for _ in 0..part.min(saves - made) {
             made += 1;
-            // As SES does it: a session for each save.
-            let session = db.open_session().unwrap();
+            // One session writes them all, over records it has written before.
             let claims = (0..3).map(|i| {
-                let id = NodeId::from_raw((made / 4 * 10 + i) as u128 + 1);
+                let id = NodeId::from_raw((made % ids * 10 + i) as u128 + 1);
                 let claim = Claim::new(id, RevisionId::ZERO, SpaceId(1), Kind::new("note"));
                 claim.with_payload(vec![7; 200])
             });

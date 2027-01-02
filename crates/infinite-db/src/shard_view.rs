@@ -111,6 +111,16 @@ impl RevisionList {
             .find(|at| from(at) == Some(revision))
     }
 
+    /// The rows of the same time as `revision`, at most one for each writer.
+    pub(crate) fn tied_with(&self, revision: RevisionId) -> impl Iterator<Item = &RevisionMeta> {
+        let start = self
+            .0
+            .partition_point(|meta| rough(meta.revision(), revision).is_lt());
+        self.0
+            .iter_from(start)
+            .take_while(move |meta| rough(meta.revision(), revision).is_eq())
+    }
+
     /// Point `revision` at block `block`. Seal calls this for each claim
     /// it moves out of the tail. Returns whether the revision was found.
     pub fn relocate(&mut self, revision: RevisionId, block: u64) -> bool {

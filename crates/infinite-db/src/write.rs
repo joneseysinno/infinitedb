@@ -503,7 +503,7 @@ impl Database {
     }
 
     /// The current router and shard queues, loaded together.
-    fn layout(&self) -> Arc<Layout> {
+    pub(crate) fn layout(&self) -> Arc<Layout> {
         self.layout.load_full()
     }
 
@@ -1515,8 +1515,8 @@ impl Database {
         if self.rewrite_commits.load(Ordering::SeqCst) {
             self.rebuild_commits_from_wals()?;
             self.rewrite_commits.store(false, Ordering::SeqCst);
+            self.sync_commits()?;
         }
-        self.sync_commits()?;
         crate::checkpoint::write(
             &self.root,
             &crate::checkpoint::CheckpointRecord {
